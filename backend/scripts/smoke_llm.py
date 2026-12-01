@@ -4,7 +4,8 @@
     cd backend
     python3 scripts/smoke_llm.py
 
-依赖：backend/.env 里配好 provider 的 API Key 与模型（当前默认 minimax）。
+依赖：backend/.env 里配好智谱配置（LLM_PROVIDER=zhipu、ZHIPU_API_KEY，
+默认 https://open.bigmodel.cn/api/paas/v4 + glm-5.3-flash）。
 """
 from __future__ import annotations
 

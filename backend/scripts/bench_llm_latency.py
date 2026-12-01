@@ -1,4 +1,4 @@
-"""LLM 延迟 A/B 压测：火山方舟 vs MiniMax，用后端真实业务提示词。
+"""LLM 延迟压测：智谱 BigModel，用后端真实业务提示词。
 
 测的是后端最慢的那一步——「方案设计」阶段：8.5KB 的 report_plan.md 系统提示词
 + 一轮用户需求，输出结构化 JSON。指标：
@@ -7,15 +7,13 @@
     总耗时    整段完成（后端目前是非流式，用户实际等的就是它）
     JSON 合规 输出能否解析成合法 plan_candidate（结构化修复重试的触发条件）
 
+配置读取顺序与应用一致：环境变量 > backend/.env > 代码默认
+（ZHIPU_BASE_URL=https://open.bigmodel.cn/api/paas/v4，ZHIPU_MODEL=glm-5.3-flash）。
+请求体与应用相同：temperature 用 LLM_TEMPERATURE，思考强度设为 max。
+
 用法：
     cd backend
-    # 1) MiniMax 走开放平台（OpenAI 兼容，推荐）：
-    MINIMAX_API_KEY=sk-api-xxx python3 scripts/bench_llm_latency.py --rounds 3
-    # 2) 换模型 / 换端点：
-    MINIMAX_MODEL=MiniMax-M3.1-Flash MINIMAX_BASE_URL=https://api.minimax.cn/v1 \
-        python3 scripts/bench_llm_latency.py --rounds 3
-    # 3) 只跑一家：
-    python3 scripts/bench_llm_latency.py --rounds 3 --only volc
+    python3 scripts/bench_llm_latency.py --rounds 3
 
 依赖：只用标准库。凭据从 backend/.env 与环境变量读取，不打印。
 """
@@ -44,7 +42,7 @@ _USER_MESSAGE = (
 
 
 def _load_env() -> dict[str, str]:
-    """读取 backend/.env（不覆盖已存在的环境变量）。"""
+    """读取 backend/.env（不覆盖已存在的环境变量），与应用的 dotenv 行为一致。"""
     env: dict[str, str] = {}
     env_file = _BACKEND_DIR / ".env"
     if env_file.exists():
@@ -64,11 +62,6 @@ def _cfg(name: str, default: str = "") -> str:
     return os.environ.get(name) or _ENV.get(name, default)
 
 
-# --------------------------------------------------------------------------
-# 两个供应商的调用封装
-# --------------------------------------------------------------------------
-
-
 def _stream_openai(
     base_url: str,
     api_key: str,
@@ -77,12 +70,13 @@ def _stream_openai(
     user: str,
     timeout: float,
     extra: dict | None = None,
+    temperature: float = 0.2,
 ) -> tuple[int, int, str]:
-    """OpenAI 兼容协议（方舟 / MiniMax 开放平台）。返回 (ttft_ms, total_ms, text)。"""
+    """OpenAI 兼容协议（智谱 BigModel）。返回 (ttft_ms, total_ms, text)。"""
     url = f"{base_url.rstrip('/')}/chat/completions"
     body = {
         "model": model,
-        "temperature": 0.2,
+        "temperature": temperature,
         "max_tokens": 8000,
         "stream": True,
         "messages": [
@@ -125,69 +119,6 @@ def _stream_openai(
     return ttft, round((time.perf_counter() - t0) * 1000), "".join(chunks)
 
 
-def _stream_anthropic(
-    base_url: str,
-    api_key: str,
-    model: str,
-    system: str,
-    user: str,
-    timeout: float,
-    extra: dict | None = None,
-) -> tuple[int, int, str]:
-    """Anthropic Messages 协议。返回 (ttft_ms, total_ms, text)。"""
-    url = f"{base_url.rstrip('/')}/messages"
-    body = {
-        "model": model,
-        "max_tokens": 8000,
-        "stream": True,
-        "system": system,
-        "messages": [{"role": "user", "content": user}],
-    }
-    if extra:
-        body.update(extra)
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "anthropic-version": "2023-06-01",
-        "Content-Type": "application/json",
-    }
-    req = urllib.request.Request(
-        url, data=json.dumps(body).encode(), headers=headers, method="POST"
-    )
-    t0 = time.perf_counter()
-    ttft = -1
-    chunks: list[str] = []
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        for raw in resp:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                break
-            try:
-                data = json.loads(payload)
-            except json.JSONDecodeError:
-                continue
-            if data.get("type") != "content_block_delta":
-                continue
-            delta = data.get("delta") or {}
-            if delta.get("type") != "text_delta":
-                continue
-            text = delta.get("text")
-            if text:
-                if ttft < 0:
-                    ttft = round((time.perf_counter() - t0) * 1000)
-                chunks.append(text)
-    return ttft, round((time.perf_counter() - t0) * 1000), "".join(chunks)
-
-
-def _run_minimax(base_url: str, api_key: str, model: str, system: str, user: str, timeout: float,
-                 extra: dict | None = None):
-    if "/messages" in base_url:
-        return _stream_anthropic(base_url, api_key, model, system, user, timeout, extra)
-    return _stream_openai(base_url, api_key, model, system, user, timeout, extra)
-
-
 # --------------------------------------------------------------------------
 # 方案契约检查（复刻 app/schemas/report_plan.py 的关键硬规则）
 # --------------------------------------------------------------------------
@@ -199,8 +130,8 @@ _DISPLAY_INTENTS = {"total", "trend", "comparison", "composition", "records"}
 def _strip_thinking(text: str) -> tuple[str, bool]:
     """剥掉内联的 <think>...</think>。返回 (干净文本, 是否含思考)。
 
-    MiniMax 默认把思考过程内联在 content 里，直接 json.loads 会炸；
-    迁移时后端必须做同样的剥离（或改用 reasoning_split / thinking disabled）。
+    应用请求里已用 extra_body 显式关思考；这里保留剥离逻辑，
+    用于在供应商行为变化时**发现**内联思考，而不是依赖它。
     """
     had = "<think>" in text or "</think>" in text
     return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip(), had
@@ -297,57 +228,36 @@ def _bench(label: str, call, rounds: int, timeout: float) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="LLM 延迟 A/B 压测")
-    parser.add_argument("--rounds", type=int, default=3, help="每家跑几轮（默认 3）")
+    parser = argparse.ArgumentParser(description="LLM 延迟压测（智谱 BigModel）")
+    parser.add_argument("--rounds", type=int, default=3, help="跑几轮（默认 3）")
     parser.add_argument("--timeout", type=float, default=180.0, help="单次请求超时秒数")
-    parser.add_argument("--only", choices=["volc", "minimax"], help="只跑其中一家")
     args = parser.parse_args()
+
+    api_key = _cfg("ZHIPU_API_KEY") or _cfg("LLM_API_KEY")
+    if not api_key:
+        print("跳过：ZHIPU_API_KEY 未配置（backend/.env 或环境变量）")
+        print("  用法：ZHIPU_API_KEY=你的key python3 scripts/bench_llm_latency.py")
+        return 1
+    base_url = _cfg("LLM_BASE_URL") or _cfg(
+        "ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4"
+    )
+    model = _cfg("LLM_MODEL") or _cfg("ZHIPU_MODEL", "glm-5.3-flash")
+    temperature = float(_cfg("LLM_TEMPERATURE", "0.2") or "0.2")
+    extra = {"thinking": {"type": "enabled"}, "reasoning_effort": "max"}
 
     system = _PROMPT_PATH.read_text(encoding="utf-8")
     user = _USER_MESSAGE
-    print(f"提示词：{_PROMPT_PATH.name}（{len(system)} 字符），每家 {args.rounds} 轮\n")
+    print(f"提示词：{_PROMPT_PATH.name}（{len(system)} 字符），{args.rounds} 轮")
+    print(f"模型：{model} @ {base_url}（temperature={temperature}，reasoning_effort=max）\n")
 
-    volc_key = _cfg("VOLC_API_KEY")
-    volc_base = _cfg("VOLC_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
-    volc_model = _cfg("VOLC_MODEL", "doubao-seed-2-1-lite-260915")
-    mm_key = _cfg("MINIMAX_API_KEY")
-    mm_base = _cfg("MINIMAX_BASE_URL", "https://api.minimax.cn/v1")
-    mm_model = _cfg("MINIMAX_MODEL", "MiniMax-M3")
-    # 额外请求参数，例如 {"thinking": {"type": "disabled"}} 或 {"reasoning_split": true}
-    mm_extra_raw = _cfg("MINIMAX_EXTRA_BODY", "")
-    mm_extra: dict = {}
-    if mm_extra_raw:
-        try:
-            mm_extra = json.loads(mm_extra_raw)
-        except json.JSONDecodeError:
-            print(f"MINIMAX_EXTRA_BODY 不是合法 JSON，已忽略：{mm_extra_raw!r}")
-    mm_thinking = mm_extra.get("thinking", {}).get("type") if isinstance(mm_extra.get("thinking"), dict) else None
-
-    if args.only != "minimax":
-        if not volc_key:
-            print("跳过方舟：VOLC_API_KEY 未配置")
-        else:
-            print(f"-> 方舟 {volc_model} @ {volc_base}")
-            _bench(
-                f"方舟 {volc_model}",
-                lambda: _stream_openai(volc_base, volc_key, volc_model, system, user, args.timeout),
-                args.rounds,
-                args.timeout,
-            )
-
-    if args.only != "volc":
-        if not mm_key:
-            print("\n跳过 MiniMax：MINIMAX_API_KEY 未配置")
-            print("  用法：MINIMAX_API_KEY=sk-api-xxx python3 scripts/bench_llm_latency.py")
-        else:
-            print(f"\n-> MiniMax {mm_model} @ {mm_base}"
-                  f"{'（thinking=' + str(mm_thinking) + '）' if mm_thinking else ''}")
-            _bench(
-                f"MiniMax {mm_model}",
-                lambda: _run_minimax(mm_base, mm_key, mm_model, system, user, args.timeout, mm_extra),
-                args.rounds,
-                args.timeout,
-            )
+    _bench(
+        f"智谱 {model}",
+        lambda: _stream_openai(
+            base_url, api_key, model, system, user, args.timeout, extra, temperature
+        ),
+        args.rounds,
+        args.timeout,
+    )
     return 0
 
 

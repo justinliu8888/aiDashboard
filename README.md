@@ -2,7 +2,7 @@
 
 通过自然语言生成、修改、确认和预览结构化报表的 AI-first 原型。当前第一版聚焦“机房耗电量日报”，用于验证从用户需求到报表草稿、确定性校验和可视化预览的完整闭环。
 
-> 当前处于本地原型和接口联调阶段。模型可以接入真实火山方舟服务，但业务数据、编译、发布和导出仍有 Mock 或未接入部分，不应直接用于生产环境。
+> 当前处于本地原型和接口联调阶段。模型可以接入真实智谱 BigModel 服务，但业务数据、编译、发布和导出仍有 Mock 或未接入部分，不应直接用于生产环境。
 
 ## 项目简介
 
@@ -31,14 +31,14 @@
 - **流式响应与过程追踪**：工作台通过 SSE 展示回复增量、执行阶段、路由决策和耗时。
 - **会话管理**：支持会话创建、搜索、恢复、改名和删除，并持久化消息、草稿快照和待确认计划。
 - **确定性校验与预览**：后端校验报表结构和字段，并使用 ECharts 渲染当前的模拟业务数据。
-- **双 Agent 模式**：默认使用规则驱动的 `FakeReportAgent`，也可切换到 AgentScope 和火山方舟真实模型。
+- **双 Agent 模式**：默认使用规则驱动的 `FakeReportAgent`，也可切换到 AgentScope 和智谱真实模型。
 
 ## 当前范围
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
 | 机房能耗日报生成 | 已实现 | 支持草稿生成、确认、编辑、校验和预览主链路。 |
-| 自然语言模型 | 可选接入 | `fake` 可离线运行；`agentscope` 需要火山方舟 API Key。 |
+| 自然语言模型 | 可选接入 | `fake` 可离线运行；`agentscope` 需要智谱 API Key。 |
 | 会话持久化 | 已实现 | 默认使用本地 SQLite。 |
 | 前端联调工作台 | 已实现 | 由 FastAPI 同源提供静态页面和 API。 |
 | v1-v3 静态原型 | 已实现 | 用于产品方案演进和页面演示，不等同于当前联调工作台。 |
@@ -55,7 +55,7 @@
 - Python 3.10+，推荐 Python 3.11+
 - Node.js（运行前端自检脚本时需要）
 - 可访问页面所使用的 CDN 资源
-- 火山方舟 API Key（仅 `AGENT_IMPL=agentscope` 时需要）
+- 智谱 API Key（仅 `AGENT_IMPL=agentscope` 时需要）
 
 ### 安装
 
@@ -92,17 +92,17 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 ```dotenv
 AGENT_IMPL=agentscope
-LLM_PROVIDER=minimax
-MINIMAX_API_KEY=your-api-key-here
-MINIMAX_BASE_URL=https://api.minimax.cn/v1
-MINIMAX_MODEL=MiniMax-M3
+LLM_PROVIDER=zhipu
+ZHIPU_API_KEY=your-api-key-here
+ZHIPU_BASE_URL=https://open.bigmodel.cn/api/paas/v4
+ZHIPU_MODEL=glm-5.3-flash
 LLM_TEMPERATURE=0.2
 LLM_TIMEOUT=30
 ```
 
-`LLM_PROVIDER` 决定用哪家模型，当前默认 `minimax`。显式切回火山方舟：改成
-`LLM_PROVIDER=volcengine`，其余读 `VOLC_*`（`VOLC_API_KEY` / `VOLC_BASE_URL` /
-`VOLC_MODEL`）。**不会自动回退** —— provider 没配好就明确失败，不悄悄换一家继续跑。
+`LLM_PROVIDER` 决定用哪家模型，当前**唯一**受支持的真实模型路径是 `zhipu`
+（智谱 BigModel 的 OpenAI 兼容接口）。配置其他取值会**明确失败**，
+不静默换一家继续跑。
 
 `base_url` 一律填 **API 根地址**（不带 `/chat/completions`），OpenAI SDK 自己拼路径。
 
@@ -170,16 +170,16 @@ ai功能/
 
 ## 配置说明
 
-运行配置从 `backend/.env` 和环境变量读取。
+运行配置从 `backend/.env` 和环境变量读取。智谱请求统一开启思考，思考强度为 `max`。
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `AGENT_IMPL` | `fake` | Agent 实现，可选 `fake` 或 `agentscope`。 |
-| `LLM_PROVIDER` | `minimax` | 用哪家模型，可选 `minimax` 或 `volcengine`（显式切回方舟）。 |
-| `MINIMAX_API_KEY` | 空 | MiniMax API Key。 |
-| `MINIMAX_BASE_URL` | `https://api.minimax.cn/v1` | MiniMax API 根地址（不带 `/chat/completions`）。 |
-| `MINIMAX_MODEL` | `MiniMax-M3` | MiniMax 模型名。 |
-| `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | 空 | 通用覆盖，优先级高于上面两个 provider，任意 provider 都吃。 |
+| `LLM_PROVIDER` | `zhipu` | 用哪家模型，当前唯一受支持的真实模型路径是 `zhipu`（智谱 BigModel）。 |
+| `ZHIPU_API_KEY` | 空 | 智谱 API Key。 |
+| `ZHIPU_BASE_URL` | `https://open.bigmodel.cn/api/paas/v4` | 智谱 API 根地址（不带 `/chat/completions`）。 |
+| `ZHIPU_MODEL` | `glm-5.3-flash` | 智谱模型名。 |
+| `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | 空 | 通用覆盖，优先级高于 `ZHIPU_*`。 |
 | `LLM_TEMPERATURE` | `0.2` | 模型温度。 |
 | `LLM_TIMEOUT` | `30` | 模型调用超时，单位为秒。 |
 | `LLM_DESIGN_TIMEOUT` | `120` | 方案设计（完整 JSON）调用超时，单位为秒。 |
@@ -187,9 +187,6 @@ ai功能/
 | `LLM_CONTEXT_ROUTER_MODEL` | 跟随当前模型 | ContextEngine 深度路由模型。 |
 | `LLM_CONTEXT_CONCIERGE_TIMEOUT` | `30` | 接待模型超时，单位为秒。 |
 | `LLM_CONTEXT_ROUTER_TIMEOUT` | `30` | 路由模型超时，单位为秒。 |
-| `VOLC_API_KEY` | 空 | 火山方舟 API Key，仅 `LLM_PROVIDER=volcengine` 时生效。 |
-| `VOLC_BASE_URL` | 方舟 OpenAI 兼容地址 | 同上。 |
-| `VOLC_MODEL` | `doubao-seed-2-1-lite-260915` | 同上。 |
 | `LLM_REPAIR_RETRIES` | `1` | 结构校验失败后的修复重试次数。 |
 | `REACT_MAX_ITERS` | `6` | 生成流程的 ReAct 最大步数。 |
 | `REACT_MAX_ITERS_EDIT` | `4` | 编辑流程的 ReAct 最大步数。 |
@@ -233,7 +230,7 @@ cd backend
 python3 scripts/smoke_e2e.py
 ```
 
-真实模型冒烟需要正确配置火山方舟：
+真实模型冒烟需要正确配置智谱 BigModel：
 
 ```bash
 cd backend
@@ -287,7 +284,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ### `fake` 和 `agentscope` 有什么区别？
 
-`fake` 使用关键词和确定性规则，适合本地开发、测试和演示；`agentscope` 调用火山方舟真实模型，适合验证自然语言理解与 ReAct 工具调用。
+`fake` 使用关键词和确定性规则，适合本地开发、测试和演示；`agentscope` 调用智谱真实模型，适合验证自然语言理解与 ReAct 工具调用。
 
 ### 接受修改后为什么还要确认报表？
 

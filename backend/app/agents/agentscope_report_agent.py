@@ -247,7 +247,7 @@ class AgentScopeReportAgent:
     # ---------- 初始化 ----------
 
     def _init_model(self):
-        """构造 AgentScope 的 OpenAI 兼容模型（当前 provider = MiniMax）。
+        """构造 AgentScope 的 OpenAI 兼容模型。
 
         Agent 实例在每次 handle 时新建（AgentScope Agent 有对话内部状态，不适合跨请求复用）。
 
@@ -275,10 +275,6 @@ class AgentScopeReportAgent:
                 ),
                 stream=False,
                 formatter=OpenAIChatFormatter(),
-                # **上下文尺寸按模型真实能力声明**（默认 128000 会让压缩阈值
-                # 落在 102400 tokens，比 MiniMax M3 的真实窗口低 5～10 倍）：
-                # 压缩一旦在**每一圈** ReAct 迭代里触发，刚拿到的「提交成功」
-                # 工具结果就会被摘要抹掉，模型会反复重提同一份方案直到预算耗尽。
                 context_size=settings.llm_context_size,
                 # 上游挂死必须有上限：没有超时的话，一次挂起的模型调用会让
                 # 整条 SSE 永远不收尾，前端一直停在「AI 思考中」。
@@ -286,9 +282,6 @@ class AgentScopeReportAgent:
                 # 这里收紧到「再试 1 次」，最坏情况有界。
                 client_kwargs={"timeout": settings.llm_agent_timeout},
                 max_retries=1,
-                # **每次请求都带上**（AgentScope 2.0 的 extra_body 逐请求下发）：
-                # MiniMax 默认把思考内联进 content，会污染 JSON 解析；
-                # 显式关思考，拿到的是纯 JSON 正文。
                 extra_body=settings.request_extra_body,
             )
             return model, None

@@ -83,7 +83,7 @@ app.add_middleware(
     DemoAccessMiddleware,
     token=settings.access_token,
     require_token=settings.require_access_token,
-    model_configured=bool(settings.volc_api_key) or settings.agent_impl == "agentscope",
+    model_configured=bool(settings.active_api_key) or settings.agent_impl == "agentscope",
 )
 # 建表放在 Demo 鉴权**之内**：未授权的请求连表都碰不到。
 app.add_middleware(_FeedbackSchemaMiddleware)

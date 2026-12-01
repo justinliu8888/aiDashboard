@@ -3,13 +3,13 @@
 测 LLM 的 TTFT（首 token 延迟）与 TPOT（每 token 输出延迟）。
 
 用法：
-    python3 llm_latency.py --model MiniMax-M3.1-Flash
-    python3 llm_latency.py --model MiniMax-M3 --repeat 3 --prompt "写一段 500 字的技术说明"
-    MINIMAX_API_KEY=sk-xxx python3 llm_latency.py
+    python3 llm_latency.py --model glm-5.3-flash
+    python3 llm_latency.py --model glm-5.3-flash --repeat 3 --prompt "写一段 500 字的技术说明"
+    ZHIPU_API_KEY=你的key python3 llm_latency.py
 
 环境变量：
-    MINIMAX_API_KEY  或  OPENAI_API_KEY（取不到就回退读 --api-key）
-    LLM_BASE_URL     默认 https://api.minimaxi.com/v1
+    ZHIPU_API_KEY    或  OPENAI_API_KEY（取不到就回退读 --api-key）
+    LLM_BASE_URL     默认 https://open.bigmodel.cn/api/paas/v4
 
 指标定义：
     TTFT = 首个内容 token 到达时刻 - 请求发出时刻
@@ -75,6 +75,7 @@ async def measure_once(
         stream_options={"include_usage": True},
         max_tokens=max_tokens,
         temperature=temperature,
+        extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
     )
 
     async for chunk in stream:
@@ -143,8 +144,8 @@ async def measure_once(
 
 async def main():
     p = argparse.ArgumentParser(description="测 LLM 的 TTFT 与 TPOT")
-    p.add_argument("--model", default="MiniMax-M3.1-Flash")
-    p.add_argument("--base-url", default=os.getenv("LLM_BASE_URL", "https://api.minimaxi.com/v1"))
+    p.add_argument("--model", default="glm-5.3-flash")
+    p.add_argument("--base-url", default=os.getenv("LLM_BASE_URL", "https://open.bigmodel.cn/api/paas/v4"))
     p.add_argument("--api-key", default=None)
     p.add_argument("--prompt", default="用中文写一段 400 字左右的说明，介绍大语言模型的基本工作原理。")
     p.add_argument("--max-tokens", type=int, default=1024)
@@ -154,12 +155,12 @@ async def main():
 
     api_key = (
         args.api_key
-        or os.getenv("MINIMAX_API_KEY")
+        or os.getenv("ZHIPU_API_KEY")
         or os.getenv("OPENAI_API_KEY")
         or ""
     )
     if not api_key:
-        print("缺少 API Key：设置 MINIMAX_API_KEY 或传 --api-key", file=sys.stderr)
+        print("缺少 API Key：设置 ZHIPU_API_KEY 或传 --api-key", file=sys.stderr)
         sys.exit(1)
 
     client = get_client(api_key, args.base_url)

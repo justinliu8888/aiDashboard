@@ -13,26 +13,11 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(_BACKEND_DIR / ".env")
 
 
-#: 支持的 LLM provider。
-PROVIDER_MINIMAX = "minimax"
-PROVIDER_VOLCENGINE = "volcengine"
-
-#: provider 取值别名。未知取值直接报错，不静默挑一个。
-_PROVIDER_ALIASES = {
-    "minimax": PROVIDER_MINIMAX,
-    "volcengine": PROVIDER_VOLCENGINE,
-    "volc": PROVIDER_VOLCENGINE,
-    "ark": PROVIDER_VOLCENGINE,
-    "doubao": PROVIDER_VOLCENGINE,
-}
+PROVIDER_ZHIPU = "zhipu"
 
 
 def _env(*names: str, default: str = "") -> str:
-    """按顺序读第一个非空的环境变量。
-
-    新的 provider 中立变量优先，旧的 ``VOLC_*`` 作为兼容回退：
-    旧 ``.env`` 不改也能跑，显式切回方舟时也不用重配。
-    """
+    """读取第一个非空的环境变量。"""
     for name in names:
         value = os.getenv(name)
         if value is not None and value.strip():
@@ -69,63 +54,30 @@ class Settings:
     # Agent 实现选择：fake / agentscope
     agent_impl: str = os.getenv("AGENT_IMPL", "fake").lower()
 
-    # ===== LLM provider 统一配置 =====
-    #
-    # 当前运行配置：``minimax`` + ``MiniMax-M3``，思考显式关闭。
-    # 显式切回火山方舟：``LLM_PROVIDER=volcengine``，其余走 ``VOLC_*``。
-    # **不自动回退**：provider 没配好就明确失败，不悄悄换一家继续跑。
-    llm_provider: str = os.getenv("LLM_PROVIDER", PROVIDER_MINIMAX).strip().lower()
+    # 智谱 BigModel 的 OpenAI 兼容接口。
+    llm_provider: str = os.getenv("LLM_PROVIDER", PROVIDER_ZHIPU).strip().lower()
+    zhipu_api_key: str = _env("ZHIPU_API_KEY")
+    zhipu_base_url: str = _env(
+        "ZHIPU_BASE_URL", default="https://open.bigmodel.cn/api/paas/v4"
+    )
+    zhipu_model: str = _env("ZHIPU_MODEL", default="glm-5.3-flash")
 
-    # 通用覆盖：任何 provider 都吃，优先级最高。
+    # 保留通用覆盖以及各阶段的可选模型覆盖。
     llm_api_key: str = _env("LLM_API_KEY")
     llm_base_url: str = _env("LLM_BASE_URL")
     llm_model: str = _env("LLM_MODEL")
-
-    # MiniMax（OpenAI 兼容协议）
-    minimax_api_key: str = _env("MINIMAX_API_KEY")
-    minimax_base_url: str = _env("MINIMAX_BASE_URL", default="https://api.minimax.cn/v1")
-    minimax_model: str = _env("MINIMAX_MODEL", default="MiniMax-M3")
-
-    # 火山方舟（保留显式切回路径；仅在 LLM_PROVIDER=volcengine 时生效）
-    volc_api_key: str = _env("VOLC_API_KEY")
-    volc_base_url: str = _env(
-        "VOLC_BASE_URL", default="https://ark.cn-beijing.volces.com/api/v3"
-    )
-    volc_model: str = _env("VOLC_MODEL", default="doubao-seed-2-1-lite-260915")
-
-    # 阶段模型覆盖：留空 = 跟随当前 provider 的默认模型。
     llm_context_concierge_model: str = _env("LLM_CONTEXT_CONCIERGE_MODEL")
     llm_context_router_model: str = _env("LLM_CONTEXT_ROUTER_MODEL")
     llm_design_model: str = _env("LLM_DESIGN_MODEL")
-    # 旧名：只作为方舟路径下的阶段覆盖。
-    volc_context_concierge_model: str = _env("VOLC_CONTEXT_CONCIERGE_MODEL")
-    volc_context_router_model: str = _env("VOLC_CONTEXT_ROUTER_MODEL")
 
-    # 通用参数（旧 ``VOLC_*`` 名继续认）
-    llm_temperature: float = _env_float("LLM_TEMPERATURE", "VOLC_TEMPERATURE", default=0.2)
-    llm_timeout: int = _env_int("LLM_TIMEOUT", "VOLC_TIMEOUT", default=30)
-    # 方案设计（#19）的专用时限。完整方案 JSON 比短问答慢得多，
-    # 复用通用超时（30 秒）会稳定超时。
-    llm_design_timeout: int = _env_int(
-        "LLM_DESIGN_TIMEOUT", "VOLC_DESIGN_TIMEOUT", default=120
-    )
-    llm_context_concierge_timeout: int = _env_int(
-        "LLM_CONTEXT_CONCIERGE_TIMEOUT", "VOLC_CONTEXT_CONCIERGE_TIMEOUT", default=30
-    )
-    llm_context_router_timeout: int = _env_int(
-        "LLM_CONTEXT_ROUTER_TIMEOUT", "VOLC_CONTEXT_ROUTER_TIMEOUT", default=30
-    )
-    # ReAct 智能体（AgentScope）的模型上下文尺寸。
-    #
-    # **这里必须按模型真实能力填**：AgentScope 的 OpenAI 兼容模型默认
-    # ``context_size=128000``，压缩阈值取它的 0.8 倍 = 102400 tokens。
-    # MiniMax M3 真实支持 1,000,000 tokens（官方保底 512,000），
-    # 按 128k 声明等于**提前 5～10 倍触发上下文压缩**。
-    #
-    # 后果不是「慢」，而是**坏**：压缩发生在每一圈 ReAct 迭代里，
-    # 刚拿到的「提交成功」工具结果被摘要抹掉，模型于是反复重提同一份
-    # 方案，直到预算耗尽（实测：同一份 SET_PAGE_LAYOUT 提交 7 次以上）。
-    # AgentScope 自带的 MiniMax 模型默认就是 1_000_000，这里跟它对齐。
+    llm_temperature: float = _env_float("LLM_TEMPERATURE", default=0.2)
+    llm_timeout: int = _env_int("LLM_TIMEOUT", default=30)
+    llm_design_timeout: int = _env_int("LLM_DESIGN_TIMEOUT", default=120)
+    llm_context_concierge_timeout: int = _env_int("LLM_CONTEXT_CONCIERGE_TIMEOUT", default=30)
+    llm_context_router_timeout: int = _env_int("LLM_CONTEXT_ROUTER_TIMEOUT", default=30)
+    # GLM-5.3-Flash 的上下文窗口为 1M。切换模型时按实际窗口覆盖：
+    # 声明得比真实窗口小会提前触发上下文压缩，压缩发生在每一圈 ReAct
+    # 迭代里时，刚拿到的工具结果会被摘要抹掉，模型会反复重提同一份方案。
     llm_context_size: int = _env_int("LLM_CONTEXT_SIZE", default=1_000_000)
     # ReAct 单轮模型调用时限。上游挂死时必须有上限：否则 SSE 永远不收尾，
     # 前端一直停在「AI 思考中」，草稿与重试入口都拿不到。
@@ -318,56 +270,32 @@ class Settings:
     @property
     def provider_name(self) -> str:
         """当前 provider 名称。未知取值直接报错，不静默挑一家。"""
-        resolved = _PROVIDER_ALIASES.get(self.llm_provider)
-        if resolved is None:
+        if self.llm_provider != PROVIDER_ZHIPU:
             raise ValueError(
-                f"未知 LLM_PROVIDER={self.llm_provider!r}，"
-                f"支持：{PROVIDER_MINIMAX} / {PROVIDER_VOLCENGINE}"
+                f"未知 LLM_PROVIDER={self.llm_provider!r}，请设置为 {PROVIDER_ZHIPU}"
             )
-        return resolved
-
-    @property
-    def provider_is_volcengine(self) -> bool:
-        return self.provider_name == PROVIDER_VOLCENGINE
+        return PROVIDER_ZHIPU
 
     @property
     def active_api_key(self) -> str:
-        if self.llm_api_key:
-            return self.llm_api_key
-        return self.volc_api_key if self.provider_is_volcengine else self.minimax_api_key
+        return self.llm_api_key or self.zhipu_api_key
 
     @property
     def active_base_url(self) -> str:
-        """模型接口的 **API 根地址**（不含 /chat/completions）。
-
-        OpenAI SDK 会自己拼路径；把完整 URL 当 base_url 传会拼出
-        ``.../chat/completions/chat/completions``。
-        """
-        if self.llm_base_url:
-            return self.llm_base_url
-        return self.volc_base_url if self.provider_is_volcengine else self.minimax_base_url
+        """模型 API 根地址，由 SDK 拼接 /chat/completions。"""
+        return self.llm_base_url or self.zhipu_base_url
 
     @property
     def active_model(self) -> str:
-        if self.llm_model:
-            return self.llm_model
-        return self.volc_model if self.provider_is_volcengine else self.minimax_model
+        return self.llm_model or self.zhipu_model
 
     @property
     def context_concierge_model(self) -> str:
-        if self.llm_context_concierge_model:
-            return self.llm_context_concierge_model
-        if self.provider_is_volcengine and self.volc_context_concierge_model:
-            return self.volc_context_concierge_model
-        return self.active_model
+        return self.llm_context_concierge_model or self.active_model
 
     @property
     def context_router_model(self) -> str:
-        if self.llm_context_router_model:
-            return self.llm_context_router_model
-        if self.provider_is_volcengine and self.volc_context_router_model:
-            return self.volc_context_router_model
-        return self.active_model
+        return self.llm_context_router_model or self.active_model
 
     @property
     def design_model(self) -> str:
@@ -375,44 +303,14 @@ class Settings:
 
     @property
     def request_extra_body(self) -> dict[str, Any]:
-        """请求体附加字段。
-
-        MiniMax 默认会把思考过程内联进 content，直接 ``json.loads`` 会炸；
-        显式 ``thinking.type=disabled`` 才是干净的纯 JSON。
-        方舟不认这个字段，所以按 provider 区分。
-        """
-        if self.provider_is_volcengine:
-            return {}
-        return {"thinking": {"type": "disabled"}}
+        """智谱模型请求统一使用最高思考强度。"""
+        return {"thinking": {"type": "enabled"}, "reasoning_effort": "max"}
 
     @property
     def real_model_mode(self) -> bool:
         """真实模型模式（不是 fake 规则实现）。"""
         return self.agent_impl == "agentscope"
 
-    # ---------- 旧名兼容 ----------
-    #
-    # 外部脚本与旧代码仍可能读这些名字，值与新的中立名一致。
-
-    @property
-    def volc_temperature(self) -> float:
-        return self.llm_temperature
-
-    @property
-    def volc_timeout(self) -> int:
-        return self.llm_timeout
-
-    @property
-    def volc_design_timeout(self) -> int:
-        return self.llm_design_timeout
-
-    @property
-    def volc_context_concierge_timeout(self) -> int:
-        return self.llm_context_concierge_timeout
-
-    @property
-    def volc_context_router_timeout(self) -> int:
-        return self.llm_context_router_timeout
 
 @lru_cache
 def get_settings() -> Settings:

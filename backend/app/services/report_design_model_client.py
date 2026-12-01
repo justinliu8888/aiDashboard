@@ -133,8 +133,6 @@ class ReportDesignModelClient:
             model=self._model,
             temperature=self._settings.llm_temperature,
             messages=messages,
-            # MiniMax 默认把思考内联进 content，会污染 JSON 解析；
-            # 显式关思考，拿到的是纯 JSON 正文。
             extra_body=self._settings.request_extra_body,
         )
         choices = getattr(response, "choices", None) or []

@@ -645,12 +645,12 @@ def test_parse_degradation_order_and_copy_unchanged():
 
 
 def test_model_is_not_replaced():
-    """本票不替换模型：用的还是配置里那个。"""
+    """本票不替换模型：用的还是配置里那个（智谱 glm-5.3-flash）。"""
     settings = get_settings()
     agent = AgentScopeReportAgent.__new__(AgentScopeReportAgent)
     agent._settings = settings
-    assert agent._settings.volc_model == settings.volc_model
-    assert agent._settings.volc_context_router_model == settings.volc_context_router_model
+    assert agent._settings.active_model == settings.active_model
+    assert agent._settings.context_router_model == settings.context_router_model
 
 
 def test_degraded_response_copy_unchanged():
