@@ -804,7 +804,7 @@ def _definition_level_changes(
                 "kind": "metadata",
                 "key": key,
                 "label": label,
-                "summary": f"{label}：{old or "（空）"} → {new}。",
+                "summary": f"{label}：{old or '（空）'} → {new}。",
             }
         )
     return changes
