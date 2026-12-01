@@ -6,3 +6,8 @@ pydantic>=2.7.0
 agentscope>=2.0.0
 openai>=1.40.0
 python-dotenv>=1.0.0
+
+# 报表导出渲染（docx / xlsx / pdf）
+python-docx>=1.2.0
+openpyxl>=3.1.5
+reportlab>=5.1.0
