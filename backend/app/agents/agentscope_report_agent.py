@@ -275,6 +275,17 @@ class AgentScopeReportAgent:
                 ),
                 stream=False,
                 formatter=OpenAIChatFormatter(),
+                # **上下文尺寸按模型真实能力声明**（默认 128000 会让压缩阈值
+                # 落在 102400 tokens，比 MiniMax M3 的真实窗口低 5～10 倍）：
+                # 压缩一旦在**每一圈** ReAct 迭代里触发，刚拿到的「提交成功」
+                # 工具结果就会被摘要抹掉，模型会反复重提同一份方案直到预算耗尽。
+                context_size=settings.llm_context_size,
+                # 上游挂死必须有上限：没有超时的话，一次挂起的模型调用会让
+                # 整条 SSE 永远不收尾，前端一直停在「AI 思考中」。
+                # SDK 默认重试 3 次 —— 挂死时会被放大成 4 倍等待，
+                # 这里收紧到「再试 1 次」，最坏情况有界。
+                client_kwargs={"timeout": settings.llm_agent_timeout},
+                max_retries=1,
                 # **每次请求都带上**（AgentScope 2.0 的 extra_body 逐请求下发）：
                 # MiniMax 默认把思考内联进 content，会污染 JSON 解析；
                 # 显式关思考，拿到的是纯 JSON 正文。
@@ -323,20 +334,24 @@ class AgentScopeReportAgent:
         )
 
     def _edit_system_prompt(self) -> str:
-        """编辑态的说明：流程规则 + **当前版本**的能力总目录。
+        """编辑态的说明：流程规则 + **能力树第一层索引**。
 
-        目录生成失败 → **明确报错**（抛出去），不静默回退到旧手写说明：
-        回退会让模型按一份已经不认识的参数去调工具。
+        重构（20261123 后台重构 04工具.md）：完整目录不再整份塞进系统提示
+        —— 模型用 ``browse_edit_capabilities`` 逐层展开，选中具体操作才
+        拿到它的参数契约。常驻提示只有编辑规则与第一层索引；工具描述与
+        参数定义按同一规则提供。树定义与注册表互相覆盖由
+        ``capability_tree.validate_tree_coverage`` 把关。
         """
-        from app.services.capability_catalog_service import (
-            catalog_text,
-            ensure_catalog_fresh,
-        )
+        from app.services.capability_tree import first_layer_index_text, validate_tree_coverage
 
-        # 核对已加载契约与目录文件；不一致就重新生成（原子替换）。
-        ensure_catalog_fresh()
-        body = catalog_text(AgentState.USER_EDITING_TEMPLATE.value)
-        return f"{self._edit_prompt}\n\n{body}"
+        problems = validate_tree_coverage()
+        if problems:
+            # 树与注册表对不上 = 模型会看到承诺了却展开不到的操作：
+            # 明确报错，不带病上线（与旧目录生成失败同一处理口径）。
+            raise RuntimeError(
+                "能力树覆盖核对失败：" + "；".join(problems[:8])
+            )
+        return f"{self._edit_prompt}\n\n{first_layer_index_text()}"
 
     def _build_react_config(self, state: AgentState):
         """按节点构造 ReAct 预算。
@@ -358,6 +373,34 @@ class AgentScopeReportAgent:
             max_iters = settings.react_max_iters_fix
         else:
             max_iters = settings.react_max_iters
+
+        # **全轮预算共享**（验收 R06）：主入口（路由/Concierge）已消耗的
+        # 模型调用从本轮额度里扣 —— 子执行拿到的是**剩余**额度。
+        # 记录消耗来源与余数，验收轨迹可查。
+        from app.services.execution_guard import (
+            charge_round_budget,
+            remaining_round_budget,
+        )
+
+        remaining = remaining_round_budget()
+        if remaining is not None and remaining < max_iters:
+            charge_round_budget(0)  # 确保账本已开户（只读检查）
+            log_info(
+                logger,
+                "[agent] 全轮预算共享：主入口已耗部分额度，子执行余 %d/%d 轮",
+                remaining,
+                max_iters,
+            )
+            max_iters = max(2, remaining)
+        # **全轮截止时间**（验收 R06）：主、子共用本轮 deadline ——
+        # 入口阶段耗光时间时子执行直接以预算耗尽收尾，不再空转。
+        from app.services.execution_guard import round_deadline_passed
+
+        if round_deadline_passed():
+            log_warning(logger, "[agent] 全轮截止时间已过：本轮直接以预算耗尽收尾")
+            return self._unavailable_edit_response(
+                request, edit_trace_service.ERR_BUDGET_EXHAUSTED
+            )
 
         return ReActConfig(
             max_iters=max_iters,
@@ -1462,6 +1505,23 @@ class AgentScopeReportAgent:
         if visible_ids:
             lines.append(f"客户可见正文卡片 ID 顺序：{', '.join(visible_ids)}")
 
+        # **最近对话装配**（验收 R06 / 02 §1）：按会话恢复最近几轮对话，
+        # 历史按时间顺序、本轮消息已经在最前面 —— 「再大一点」这类承接
+        # 不再只靠服务端锚点，模型自己也能看到上下文。取不到（新会话、
+        # 存储不可用）就安静跳过，新会话从空历史开始。
+        try:
+            from app.services.session_context import current_session_key
+            from app.services.session_service import session_service as _sessions
+
+            _key = current_session_key()
+            if _key:
+                _recent = _sessions.recent_turn_texts(_key, limit=6)
+                if _recent:
+                    lines.append("最近对话（按时间顺序，最后一行是当前输入之前的那条）：")
+                    lines.extend(f"  - {text}" for text in _recent)
+        except Exception:  # noqa: BLE001 — 历史装配尽力而为，不阻断本轮
+            pass
+
         collected = getattr(request, "collectedInfo", None)
         if collected:
             lines.append("已收集的信息：")
@@ -1889,13 +1949,35 @@ class AgentScopeReportAgent:
             summary = summarize_facts(facts) if facts else str(plan.summary or "")
         summary = sanitize_internal_ids(summary)
         definition = request.snapshots.reportDefinition
+        # **试做的草稿身份**（统一读取链）：候选的工作区版本 / 指纹用试做
+        # 时记录的那一份 —— 不再从定义的 metadata.revision 反推（页面展示
+        # 戳与工作区编辑版本是两个口径，混用会把「同一份草稿」误判成变了）。
+        identity = self._trial_draft_identity()
         revision = (
-            int((definition.metadata or {}).get("revision") or 0)
-            if definition is not None
-            else int(facts.get("baseRevision") or 0)
+            int(identity["workspaceRevision"])
+            if identity
+            else (
+                int((definition.metadata or {}).get("revision") or 0)
+                if definition is not None
+                else int(facts.get("baseRevision") or 0)
+            )
         )
         primary = str(facts.get("primaryTargetRegionId") or plan.target.regionId or "")
         operation_steps = [step.model_dump(mode="json") for step in plan.operations]
+        # 统一确认卡字段（20261123 重构 05 §修改确认卡）：「改哪儿」用报表上
+        # 的名称，「怎么改」按试做出来的实际差异说 —— 与规则路径同一张卡。
+        target_label = "整页（全部正文卡片）"
+        if primary and definition is not None:
+            for region in definition.regions or []:
+                if str(region.get("id") or "") == primary:
+                    target_label = "「{}」卡片".format(
+                        str(region.get("name") or "").strip()
+                        or str((region.get("component") or {}).get("title") or "").strip()
+                        or primary
+                    )
+                    break
+        elif primary:
+            target_label = "「要新增的卡片」"
         candidate = {
             "planId": f"plan_{uuid.uuid4().hex}",
             "draftRevision": revision,
@@ -1906,11 +1988,23 @@ class AgentScopeReportAgent:
             "editFacts": facts,
             #: 这份候选**已经过整批试做**：接受时直接整批生效，不再重新规划。
             "checked": True,
+            "planFormat": "operations",
+            "targetLabel": target_label,
+            "changeSummary": summary,
         }
+        if identity:
+            # 试做身份随候选走：登记 / 纠正 / 接受都核对还是同一个草稿、
+            # 同一个工作区版本；试做之后工作区变了按冲突处理。
+            candidate["draftId"] = str(identity.get("draftId") or "")
+            candidate["workspaceRevision"] = int(identity["workspaceRevision"])
+            candidate["basisFingerprint"] = str(identity.get("basisFingerprint") or "")
         return AgentResponse(
             conversationId=request.conversationId,
             state=AgentState.USER_EDITING_TEMPLATE,
-            reply=f"待确认的修改：\n{summary}\n接受后才会修改草稿。",
+            reply=(
+                f"待确认的修改：{summary}\n"
+                "点卡片上的「确认修改」后才会更新草稿。"
+            ),
             designSessionId=request.context.designSessionId,
             domainObjects=self._edit_domain_objects(request),
             questions=[AgentQuestion(
@@ -1936,6 +2030,51 @@ class AgentScopeReportAgent:
                 "editOutcome": "candidate",
             },
         )
+
+    @staticmethod
+    def _trial_draft_identity() -> dict[str, Any] | None:
+        """试做的**草稿身份**（统一读取链）。
+
+        优先用事项里记录的那一份（submit_edit_plan 在试做**之前**写）；
+        事项里没有（如不走提交工具的路径）再回统一读取兜底。都没有
+        （会话没绑定草稿）返回 ``None`` —— 调用方走既有兼容口径。
+        """
+        try:
+            from app.services.edit_item_service import (
+                load_edit_item,
+                read_bound_draft,
+            )
+
+            item = load_edit_item()
+            identity = (item or {}).get("draftIdentity")
+            if (
+                isinstance(identity, dict)
+                and identity.get("workspaceRevision") is not None
+            ):
+                return identity
+            bound = read_bound_draft()
+            if bound is not None:
+                return {
+                    "draftId": bound.draft_id,
+                    "workspaceRevision": int(bound.revision),
+                    "basisFingerprint": bound.basis_fingerprint,
+                }
+        except Exception:  # noqa: BLE001 — 身份读不到就按未绑定处理
+            return None
+        return None
+
+    @classmethod
+    def _trial_draft_revision(cls, definition: Any) -> int:
+        """候选的 ``draftRevision``：**工作区编辑版本**优先。
+
+        页面展示戳（``metadata.revision``）与工作区编辑版本是两个口径 ——
+        会话绑定草稿时前者可能停在 0 而后者已是 1，拿它当候选版本会让
+        登记核对误判「草稿变了」（实测 trace_da494a1de54043cd）。
+        """
+        identity = cls._trial_draft_identity()
+        if identity is not None:
+            return int(identity["workspaceRevision"])
+        return int((definition.metadata or {}).get("revision") or 0)
 
     def _assemble_edit_response(
         self, request: AgentRequest, payload: dict[str, Any]
@@ -2132,7 +2271,7 @@ class AgentScopeReportAgent:
         # 规则路径（agent_service）走同一套清洗，两边口径一致。
         summary = sanitize_internal_ids(summary)
         operation_steps = sanitize_change_set_summaries(operation_steps)
-        revision = int((definition.metadata or {}).get("revision") or 0)
+        revision = self._trial_draft_revision(definition)
         candidate = {
             "planId": f"plan_{uuid.uuid4().hex}",
             "draftRevision": revision,
@@ -2144,6 +2283,11 @@ class AgentScopeReportAgent:
             "summary": summary,
             "editPlan": plan.model_dump(mode="json"),
         }
+        identity = self._trial_draft_identity()
+        if identity:
+            candidate["draftId"] = str(identity.get("draftId") or "")
+            candidate["workspaceRevision"] = int(identity["workspaceRevision"])
+            candidate["basisFingerprint"] = str(identity.get("basisFingerprint") or "")
         return AgentResponse(
             conversationId=request.conversationId,
             state=AgentState.USER_EDITING_TEMPLATE,

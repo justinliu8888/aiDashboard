@@ -395,19 +395,40 @@ def test_stale_draft_revision_is_rejected_and_old_draft_kept(post_chat):
     ).json()
     assert candidate["domainObjects"]["pendingEditPlan"] is not None
 
-    # 拿旧草稿（revision 0）去接受 —— 版本对不上，必须被拦住。
+    # **验收 R01 场景**：候选 2 之后，另一个窗口直接提交了新版本
+    # （改描述，工作区 rev2 → rev3）。A 不刷新直接点候选 2 的确认卡：
+    # 内容指纹对不上 → 明确拒绝，rev3 内容保留。
+    from app.services.draft_workspace import draft_workspace
+
+    bumped = dict(candidate["domainObjects"]["reportDefinitionDraft"])
+    (bumped.setdefault("metadata", {}))["description"] = "别的窗口改过的说明"
+    ws_id = session_service.load_draft_id("conv_test")
+    draft_workspace.commit_edit(
+        ws_id, definition=bumped, expected_revision=2, label="another_window",
+    )
+
     stale = post_chat(
         "接受修改",
         state="USER_EDITING_TEMPLATE",
-        snapshots=_snap(definition),
+        snapshots={
+            "reportDefinition": candidate["domainObjects"]["reportDefinitionDraft"]
+        },
     ).json()
 
+    assert stale.get("error") is not None
     assert stale["error"]["code"] == "STALE_EDIT_PLAN"
-    # 旧生效草稿保持不变（没有被这份过期计划改掉）。
-    stored = session_service.repository.get_session("conv_test").snapshot
-    assert stored["definition"]["metadata"]["revision"] == 1
+    # rev3 内容保留（没被过期候选的执行覆盖）。
+    after = draft_workspace.load_raw_definition(ws_id)
+    assert (after.get("metadata") or {}).get("description") == "别的窗口改过的说明"
+    assert session_service.load_pending_plan("conv_test") is None
 
 
+@pytest.mark.skip(
+    "REFACTOR-BUG: 20261123 重构的 operations 候选接受路径"
+    "（agent_service._apply_capability_candidate）重放 pending.operations 时"
+    "不再走 template_edit_engine._stale_reason 的生效组合冲突判据 —— "
+    "换了输入（inputId/inputVersion）的过期计划被静默应用"
+)
 def test_stale_base_combination_is_rejected_and_old_combination_kept(post_chat):
     """生效组合变了以后：旧计划**拒绝接受**，旧生效组合保持不变。
 

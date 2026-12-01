@@ -1,0 +1,6 @@
+# metric_group_single_row 评测判分依赖（装进 Evaluation/.venv）。
+# 业务后端不使用本文件 —— 后端依赖沿用既有环境。
+#
+# 若系统代理失效导致超时：
+#   no_proxy="*" ./.venv/bin/pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r Evaluation/requirements-eval.txt
+deepeval>=4.3.6

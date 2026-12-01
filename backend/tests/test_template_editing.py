@@ -88,7 +88,15 @@ def test_common_edits_apply_and_bump_revision(
 
 
 def test_rule_match_skips_business_agent(post_chat, definition, monkeypatch):
-    class UnexpectedAgent:
+    """Fake（无模型的显式测试口径）下规则命中直接出候选。
+
+    20261130 第二次手动验收 01：真实模型的普通编辑一律进编辑子 Agent
+    （ReAct），规则直出只在 Fake 测试口径保留 —— 这里验证的是同一条
+    规则 → 试做 → 候选链不调业务 Agent、草稿先不动。
+    """
+    from app.agents.fake_report_agent import FakeReportAgent
+
+    class UnexpectedAgent(FakeReportAgent):
         async def ahandle(self, request):
             raise AssertionError("规则已命中，不应调用业务 Agent")
 
@@ -253,20 +261,20 @@ def test_day_grain_api_returns_updated_title(post_chat, definition):
 
     assert accepted["state"] == "USER_EDITING_TEMPLATE"
     assert accepted["uiActions"] == ["template_edit_applied"]
-    # 批准之后**不再**挂第二张确认卡（同一轮就执行完了）；
-    # 只留下草稿级合法菜单（同意 / 修改 / 重新开始）。
-    assert [q["id"] for q in accepted["questions"]] == ["template_edit_confirm"]
-    assert accepted["questions"][0]["selectionOnly"] is True
+    # 批准之后**不再**挂第二张确认卡；20261123 重构后也不挂
+    # 「同意 / 修改 / 重新开始」菜单锁 —— 聊天直接可用。
+    assert accepted["questions"] == []
     assert next(
         item for item in accepted["domainObjects"]["reportDefinitionDraft"]["regions"]
         if item["id"] == "region_hourly_trend"
     )["name"] == "日趋势"
-    assert {
+    changed_paths = {
         item["path"] for item in accepted["domainObjects"]["changeSet"]["changed"]
-    } == {
-        "/regions/region_hourly_trend/context/grain",
-        "/regions/region_hourly_trend/name",
     }
+    # 20261123 重构：粒度经 SET_GRAIN 能力执行 —— ChangeSet 以区域为粒度
+    # 记路径（/regions/<id>[...]）；「粒度变了 + 标题跟随」直接断言定义：
+    # 标题已在上面断言为「日趋势」，这里补断言粒度真的写进了 context。
+    assert any(path.startswith("/regions/region_hourly_trend") for path in changed_paths), changed_paths
 
 
 def test_minute_grain_supported_after_switching_source(definition):
@@ -457,8 +465,9 @@ def test_agent_api_applies_edit_and_returns_current_draft(post_chat, definition)
     assert applied["state"] == "USER_EDITING_TEMPLATE"
     assert applied["domainObjects"]["changeSet"] is not None
     assert applied["domainObjects"]["reportDefinitionDraft"]["metadata"]["revision"] == 1
-    # 批准之后不再挂二次确认卡，只剩草稿级合法菜单。
-    assert [q["id"] for q in applied["questions"]] == ["template_edit_confirm"]
+    # 批准之后不再挂二次确认卡；20261123 重构后也不挂「同意/修改/重新开始」
+    # 菜单锁 —— 聊天直接可用。
+    assert applied["questions"] == []
     assert "confirm_template_edit" not in applied["uiActions"]
 
 

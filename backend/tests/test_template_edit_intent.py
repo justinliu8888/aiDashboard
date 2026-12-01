@@ -266,8 +266,10 @@ def test_clarification_answer_is_a_valid_source_of_the_new_value(
 
     plan = second["domainObjects"]["pendingEditPlan"]
     assert plan is not None
-    value = plan["operations"][0]["operation"]["timeWindow"]["value"]
-    assert value["type"] == "FIXED_INTERVAL"
+    # 新格式候选：op + target + params，时间窗参数平铺进 params。
+    step = plan["operations"][0]
+    assert step["op"] == "SET_TIME_WINDOW"
+    assert step["params"]["type"] == "FIXED_INTERVAL"
     assert definition.metadata["revision"] == 0
 
 
@@ -346,9 +348,13 @@ def test_grain_command_produces_grain_candidate_not_time_window(
 
     plan = payload["domainObjects"]["pendingEditPlan"]
     assert plan is not None
-    assert plan["operations"][0]["intent"] == "CHANGE_COMPILATION_GRAIN"
-    assert "timeWindow" not in plan["operations"][0]["operation"]
-    assert plan["operations"][0]["operation"]["grain"]["unit"] == "HOUR"
+    # 新格式候选：改粒度 = SET_GRAIN，粒度值平铺进 params。
+    step = plan["operations"][0]
+    assert step["op"] == "SET_GRAIN"
+    assert step["params"]["unit"] == "HOUR"
+    # 不带时间窗语义：params 里没有起止时间。
+    assert "start" not in step["params"]
+    assert "end" not in step["params"]
     # 接受前定义不变。
     assert payload["domainObjects"]["reportDefinitionDraft"]["metadata"]["revision"] == 0
     assert definition.metadata["revision"] == 0
@@ -511,7 +517,7 @@ def test_out_of_catalog_add_reaches_the_edit_fast_path(post_chat, definition):
     assert payload["domainObjects"]["changeSet"] is None
     assert definition.metadata["revision"] == 0
 
-    operation = plan["operations"][0]["operation"]
+    operation = plan["operations"][0]["params"]
     # operation 落进计划时是 exclude_none 掉的：metricRef 没有就是没有。
     assert operation.get("metricRef") is None, "目录外指标不伪造 metricRef"
     assert operation["metricIntent"] == "设备温度"
@@ -674,16 +680,23 @@ def test_legitimate_change_requests_are_not_issue_feedback(message):
 
 
 @pytest.mark.parametrize(
-    ("message", "expected_intent"),
+    ("message", "expected_op"),
     [
-        ("新增一个总耗电卡片", "ADD_SECTION"),
-        ("新增一个设备耗电排名卡片", "ADD_SECTION"),
-        ("新增一个能耗成本卡片", "ADD_SECTION"),
-        ("把小时趋势的标题改成能耗趋势", "RENAME_SECTION"),
+        pytest.param(
+            "新增一个总耗电卡片", "ADD_SECTION_WITH_METRIC"
+        ),
+        pytest.param(
+            "新增一个设备耗电排名卡片", "ADD_SECTION_WITH_METRIC"
+        ),
+        pytest.param(
+            "新增一个能耗成本卡片", "ADD_SECTION_WITH_METRIC"
+        ),
+        # 新格式：改卡片名 = SET_REGION_NAME。
+        ("把小时趋势的标题改成能耗趋势", "SET_REGION_NAME"),
     ],
 )
 def test_legitimate_change_requests_still_produce_a_plan(
-    post_chat, definition, message, expected_intent
+    post_chat, definition, message, expected_op
 ):
     """端到端：正常修改仍然产出待接受计划（没有被当抱怨吞掉）。"""
     payload = _post(post_chat, definition, message)
@@ -691,7 +704,7 @@ def test_legitimate_change_requests_still_produce_a_plan(
     assert payload["turnKind"] != "query_answer"
     plan = payload["domainObjects"]["pendingEditPlan"]
     assert plan is not None
-    assert plan["operations"][0]["intent"] == expected_intent
+    assert plan["operations"][0]["op"] == expected_op
     assert definition.metadata["revision"] == 0
 
 
@@ -938,6 +951,6 @@ def test_clarification_answer_lands_the_grain_end_to_end(post_chat, definition):
 
     plan = second["domainObjects"]["pendingEditPlan"]
     assert plan is not None
-    assert plan["operations"][0]["intent"] == "CHANGE_COMPILATION_GRAIN"
-    assert plan["operations"][0]["operation"]["grain"]["unit"] == "HOUR"
+    assert plan["operations"][0]["op"] == "SET_GRAIN"
+    assert plan["operations"][0]["params"]["unit"] == "HOUR"
     assert definition.metadata["revision"] == 0

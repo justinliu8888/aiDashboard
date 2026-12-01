@@ -12,9 +12,11 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.access import DemoAccessMiddleware
 from app.config import get_settings
+from app.routers import acceptance as acceptance_router
 from app.routers import agent as agent_router
 from app.routers import drafts as drafts_router
 from app.routers import edit_experiences as edit_experiences_router
+from app.routers import exports as exports_router
 from app.routers import feedback as feedback_router
 from app.routers import mock_capability
 from app.routers import report as report_router
@@ -93,6 +95,13 @@ app.include_router(sessions_router.router)
 # 草稿工作区（契约 0002 §7）：打开 / 保存 / 撤销 / 重做 / 另存为。
 # 它是草稿级入口，**不替代**对话里的候选 → 接受那条提交链路。
 app.include_router(drafts_router.router)
+# 第六批：打印 / 导出（建任务、查状态、下载产物）。
+# 导出**不改草稿**：不写定义、不进撤销历史、不推进版本号。
+app.include_router(exports_router.router)
+# 第三批**验收专用**的隔离运行状态切换（/api/acceptance/*）。
+# 它只对验收命名空间里的草稿开放，**不改变任何报表业务状态**，
+# 也不进产品工作台（入口是独立的验收页面）。
+app.include_router(acceptance_router.router)
 # 反馈收件箱（20261104）：提交反馈 / 客户端事件 / 维护者管理。
 # 它**不改变**任何报表业务状态，只是往反馈自己的表里写。
 app.include_router(feedback_router.router)

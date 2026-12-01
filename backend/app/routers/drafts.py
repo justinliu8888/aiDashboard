@@ -24,6 +24,7 @@ from app.services.agent_service import (
 )
 from app.services.draft_workspace import draft_workspace
 from app.services.preview_service import (
+    PARAMETER_VALUES_KEY,
     PreviewContextError,
     build_report_preview_payload,
     resolve_preview_context,
@@ -60,6 +61,41 @@ class DraftOpenRequest(BaseModel):
 
     #: 要切到哪个草稿对象上的会话。
     sessionId: str | None = None
+
+
+class DraftInteractionRequest(BaseModel):
+    """点击交互**执行**请求（第七批）。
+
+    前端只送三样东西：**点的哪个区域**、**点的哪个动作**、
+    **点中对象的稳定身份**。字段与数值由服务端从自己生成的载荷里取，
+    不采信前端传来的任意字段。
+    """
+
+    regionId: str
+    actionType: str
+    objectId: str = ""
+    #: 请求序号（前端自增）：**迟到响应**靠它丢弃。
+    requestId: str | None = None
+    #: 基本版本检查：客户端看到的版本与服务端不一致就拒绝。
+    expectedRevision: int | None = None
+
+
+class DraftParameterApplyRequest(BaseModel):
+    """参数面板**应用**请求（第五批 P01）。
+
+    ``values`` 是面板上当前的取值；``regionId`` 说明是哪个面板发的
+    （用于定位它的目标区域）；``applyMode`` 说明是点「应用」还是变化后
+    自动应用。
+    """
+
+    values: dict[str, Any] = Field(default_factory=dict)
+    regionId: str | None = None
+    applyMode: str | None = None
+    #: 请求序号（前端自增）：**迟到响应**靠它丢弃 ——
+    #: 序号小的响应不覆盖序号大的已提交选择。
+    requestId: str | None = None
+    #: 基本版本检查：客户端看到的版本与服务端不一致就拒绝。
+    expectedRevision: int | None = None
 
 
 def _state_payload(state: Any) -> dict[str, Any]:
@@ -102,11 +138,19 @@ def _session_id_of(state: Any) -> str | None:
     return str(session_id) if session_id else None
 
 
-def _build_preview(definition: Any, session_id: str | None) -> dict[str, Any] | None:
+def _build_preview(
+    definition: Any,
+    session_id: str | None,
+    *,
+    parameter_values: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """按当前定义**重新生成**示意载荷。
 
     撤销 / 重做之后，前端要立刻看到恢复后的排版，不能等下一次对话。
     载荷不落盘（ADR 0004）：这里只是按「定义 + 冻结的时间窗」重算一份。
+
+    ``parameter_values`` 是**运行参数**（第五批）：它们跟着预览上下文走，
+    所以刷新 / 重开都保留；它们**不改**模板默认值。
     """
     if not isinstance(definition, dict) or not definition.get("regions"):
         return None
@@ -120,6 +164,9 @@ def _build_preview(definition: Any, session_id: str | None) -> dict[str, Any] | 
     existing = snapshot.get("previewContext") if isinstance(snapshot.get("previewContext"), dict) else None
     try:
         context = resolve_preview_context(definition, plan=plan, existing=existing)
+        if parameter_values is not None:
+            context = dict(context)
+            context[PARAMETER_VALUES_KEY] = dict(parameter_values)
         return build_report_preview_payload(definition, context, plan=plan)
     except (SimulatedDataError, PreviewContextError) as exc:
         logger.warning(
@@ -385,10 +432,49 @@ def _restore_session_menu(
         logger.warning("[drafts] 撤销后补发菜单失败 sessionId=%s", session_id)
 
 
+def _sync_runtime_parameters(session_id: str | None, values: Any) -> None:
+    """把**运行参数**写进会话快照的 ``previewContext``。
+
+    运行参数跟着**预览上下文**走（`previewContext.parameterValues`），
+    这样刷新 / 重开 / 下一轮对话都还带着上次应用的那组取值。
+
+    草稿对象上的 ``runtime_parameters`` 是**权威副本**；这里是它进上下文
+    的那一步。写失败不掀翻已经成功的应用 —— 运行值此刻已经落库，
+    下次重开时再从草稿对象补上即可。
+    """
+    if not session_id or not isinstance(values, dict):
+        return
+
+    def mutate(snapshot: dict[str, Any]) -> dict[str, Any]:
+        context = snapshot.get("previewContext")
+        context = dict(context) if isinstance(context, dict) else {}
+        context[PARAMETER_VALUES_KEY] = dict(values)
+        return {**snapshot, "previewContext": context}
+
+    try:
+        session_service.update_snapshot(session_id, mutate)
+    except Exception:  # noqa: BLE001 — 上下文同步失败不阻断应用
+        logger.warning(
+            "[drafts] 运行参数写进预览上下文失败 sessionId=%s", session_id
+        )
+
+
 def _respond(state: Any, *, session_id: str | None = None) -> dict[str, Any]:
     payload = _state_payload(state)
     definition = payload.get("definition")
-    payload["reportPreviewPayload"] = _build_preview(definition, session_id)
+    # 第五批：草稿上存的**运行参数**跟着预览走 ——
+    # 保存 / 重开草稿后，右侧仍然是「上次应用的那组取值」，
+    # 不是模板默认值（默认与运行是两件事）。
+    runtime_parameters = (
+        state.runtimeParameters if hasattr(state, "runtimeParameters") else None
+    )
+    payload["reportPreviewPayload"] = _build_preview(
+        definition,
+        session_id,
+        parameter_values=runtime_parameters or None,
+    )
+    if isinstance(runtime_parameters, dict):
+        payload["runtimeParameters"] = dict(runtime_parameters)
     # 主题由**服务端解析**后下发（契约 0002 §8）：前端不拼主题注册表。
     if not payload.get("resolvedTheme") and isinstance(definition, dict):
         try:
@@ -489,6 +575,223 @@ def delete_draft(draft_id: str) -> Response:
     return Response(status_code=204)
 
 
+@router.post("/drafts/{draft_id}/parameters/apply")
+def apply_draft_parameters(
+    draft_id: str, body: DraftParameterApplyRequest
+) -> dict[str, Any]:
+    """参数面板**应用**：把面板上的取值变成「本次查看所用的运行参数」。
+
+    **它不是一次修改**：
+
+    * 不改模板默认值（那要走上文的候选确认）；
+    * 不进撤销历史；
+    * 不推进版本号。
+
+    它做的是：**后台重新解析受影响的区域与依赖，重建载荷**。
+
+    **服务端再校验一次**（前端禁用不算保护）：只读参数、越界取值、
+    未登记的参数一律拒绝 —— 拒绝时**保留上一份完整结果**，页面可以继续
+    操作、可以改对了重试。
+
+    ``expectedRevision`` 对齐后仍按旧版本号来的请求 → 409
+    （别的窗口已经改过这份草稿，别把旧结果盖上去）。
+    """
+    from app.services.parameter_service import (
+        ParameterError,
+        normalize_applied_values,
+        validate_applied_values,
+    )
+
+    try:
+        state = draft_workspace.load_draft(draft_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("[drafts] 读取草稿失败 draftId=%s", draft_id)
+        raise HTTPException(status_code=500, detail="读取草稿失败") from exc
+    if state is None:
+        raise HTTPException(status_code=404, detail="这个草稿不存在。")
+    if (
+        body.expectedRevision is not None
+        and int(body.expectedRevision) != int(state.revision)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"草稿版本不一致：期望 {body.expectedRevision}，"
+                f"实际 {state.revision}。请刷新后重试。"
+            ),
+        )
+    definition = state.definition if isinstance(state.definition, dict) else {}
+    try:
+        # 提交值（只含用户显式改过的那些）与当前生效值（提交值 + 必填兜底）
+        # 分开算：运行层存的是**提交值**，默认值是读时合并进来的。
+        submitted = normalize_applied_values(definition, body.values or {})
+        applied = validate_applied_values(definition, body.values or {})
+    except ParameterError as exc:
+        raise HTTPException(status_code=422, detail=exc.message) from exc
+
+    session_id = _session_id_of(state)
+    try:
+        with draft_workspace.repo.transaction():
+            draft_workspace.require_unlocked(draft_id)
+            updated = draft_workspace.set_runtime_parameters(draft_id, submitted)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[drafts] 应用参数失败 draftId=%s code=%s errorType=%s",
+            draft_id,
+            str(getattr(exc, "code", "") or ""),
+            type(exc).__name__,
+        )
+        raise _draft_error(exc) from exc
+
+    # 运行参数进预览上下文 → 载荷按新值重算（受影响的区域跟着刷新）。
+    _sync_runtime_parameters(session_id, submitted)
+    preview = _build_preview(
+        updated.definition if isinstance(updated.definition, dict) else {},
+        session_id,
+        parameter_values=submitted or None,
+    )
+    payload = _respond(updated, session_id=session_id)
+    payload["reportPreviewPayload"] = preview
+    payload["appliedParameters"] = applied
+    payload["requestId"] = body.requestId or ""
+    return payload
+
+
+@router.post("/drafts/{draft_id}/interactions/execute")
+def execute_draft_interaction(
+    draft_id: str, body: DraftInteractionRequest
+) -> dict[str, Any]:
+    """执行一次**点击交互**（第七批）。
+
+    三类动作各自的结果：
+
+    * ``FILTER_PARAMETER`` —— 更新**运行参数**并重建载荷（**不改模板**、
+      不进撤销历史、不推进版本号）。响应里带新的 ``reportPreviewPayload``。
+    * ``DRILL_DOWN`` —— 返回**只读对象详情**（名称 / 耗电量 / 状态等）。
+    * ``REGISTERED_LINK`` —— 返回**已登记目标**与受控参数。
+
+    **失败一律 4xx 且现场不变**：交互没开、动作没配、目标没登记、
+    对象找不到 —— 都不改参数、不改定义。
+    """
+    from app.services.interaction_service import (
+        InteractionError,
+        execute_interaction,
+        interaction_of,
+    )
+    from app.services.parameter_service import (
+        ParameterError,
+        definition_parameters,
+        normalize_applied_values,
+        validate_applied_values,
+    )
+
+    try:
+        state = draft_workspace.load_draft(draft_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("[drafts] 读取草稿失败 draftId=%s", draft_id)
+        raise HTTPException(status_code=500, detail="读取草稿失败") from exc
+    if state is None:
+        raise HTTPException(status_code=404, detail="这个草稿不存在。")
+    if (
+        body.expectedRevision is not None
+        and int(body.expectedRevision) != int(state.revision)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"草稿版本不一致：期望 {body.expectedRevision}，"
+                f"实际 {state.revision}。请刷新后重试。"
+            ),
+        )
+    definition = state.definition if isinstance(state.definition, dict) else {}
+    session_id = _session_id_of(state)
+
+    region = None
+    for item in definition.get("regions") or []:
+        if not isinstance(item, dict):
+            continue
+        # 协议字段是 ``id``（ReportDefinition regions[].id）；``regionId``
+        # 是载荷层才有的键。只认 ``id`` 的话历史草稿（只有 id）会全部 404
+        # —— 两个键都认，regionId 优先（载荷形状优先）。
+        rid = str(item.get("regionId") or item.get("id") or "")
+        if rid == body.regionId:
+            region = item
+            break
+    if region is None:
+        raise HTTPException(
+            status_code=404, detail=f"区域 {body.regionId!r} 不存在这份报表里。"
+        )
+    if not interaction_of(region).get("enabled"):
+        raise HTTPException(
+            status_code=409, detail="这个区域的点击交互没有开启。"
+        )
+
+    # 服务端自己重建载荷 —— 点中对象的字段从**这份**权威载荷里取。
+    preview = _build_preview(definition, session_id)
+    try:
+        result = execute_interaction(
+            definition=definition,
+            preview_payload=preview,
+            region=region,
+            action_type=body.actionType,
+            object_id=body.objectId,
+            parameter_specs=definition_parameters(definition),
+        )
+    except InteractionError as exc:
+        raise HTTPException(
+            status_code=422, detail=f"{exc.message}（{exc.reason}）"
+        ) from exc
+
+    payload: dict[str, Any] = {
+        "kind": result.get("kind"),
+        "requestId": body.requestId or "",
+        "regionId": body.regionId,
+    }
+    if result.get("kind") == "FILTER_PARAMETER":
+        # 走**运行参数**通道：与参数面板「应用」同一条路。
+        parameter_name = str(result.get("parameter") or "")
+        value = result.get("value")
+        try:
+            submitted = normalize_applied_values(definition, {parameter_name: value})
+            applied = validate_applied_values(definition, {parameter_name: value})
+        except ParameterError as exc:
+            raise HTTPException(status_code=422, detail=exc.message) from exc
+        try:
+            with draft_workspace.repo.transaction():
+                draft_workspace.require_unlocked(draft_id)
+                updated = draft_workspace.set_runtime_parameters(draft_id, submitted)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[drafts] 交互应用参数失败 draftId=%s errorType=%s",
+                draft_id,
+                type(exc).__name__,
+            )
+            raise _draft_error(exc) from exc
+        _sync_runtime_parameters(session_id, submitted)
+        new_preview = _build_preview(
+            updated.definition if isinstance(updated.definition, dict) else {},
+            session_id,
+            parameter_values=submitted or None,
+        )
+        respond = _respond(updated, session_id=session_id)
+        respond["reportPreviewPayload"] = new_preview
+        respond["appliedParameters"] = applied
+        respond["interaction"] = result
+        respond["requestId"] = body.requestId or ""
+        return respond
+
+    payload.update(
+        {
+            "interaction": result,
+            "detail": result.get("detail") or {},
+            "target": result.get("target") or {},
+            "params": result.get("params") or {},
+        }
+    )
+    payload["reportPreviewPayload"] = preview
+    return payload
+
+
 @router.post("/drafts/{draft_id}/open")
 def open_draft(draft_id: str, body: DraftOpenRequest) -> dict[str, Any]:
     """打开一个草稿：把工作台**切到这份草稿的现场会话**。
@@ -574,6 +877,10 @@ def open_draft(draft_id: str, body: DraftOpenRequest) -> dict[str, Any]:
                 type(exc).__name__,
             )
             raise HTTPException(status_code=409, detail="切换草稿对象失败，请重试。") from exc
+    # 第五批：重开草稿 → **运行参数跟着回来**。
+    # 模板默认值没变，但「上次应用的那组取值」还在 ——
+    # 默认与运行是两件事，重开不能把运行值丢回默认值。
+    _sync_runtime_parameters(session_id, state.runtimeParameters)
     payload = _respond(state, session_id=session_id)
     # 告诉前端**切到了哪条会话**（实际用到的那条）—— 前端据此把工作台
     # 换过去（对话、待决菜单、状态一起回来）；并把现场会话也带出去，

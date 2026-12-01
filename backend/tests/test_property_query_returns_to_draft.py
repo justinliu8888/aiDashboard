@@ -38,7 +38,8 @@ def test_property_query_preserves_a_real_pending_edit(post_chat):
         "告诉我昨日能耗趋势的位置、尺寸和当前样式",
         state="USER_EDITING_TEMPLATE", snapshots=_snap(definition),
     ).json()
-    assert response["error"] is None
-    assert not response["debug"].get("queryReturnedToDraft")
+    # 20261130 第二次手动验收 03：有效候选期间底部聊天（含属性查询）被锁，
+    # 拒绝发生在咨询路由之前；候选与菜单原样。
+    assert response["error"]["code"] == "EDIT_CARD_PENDING"
     assert session_service.load_pending_plan("conv_test").model_dump(mode="json") == before
     assert session_service.load_pending_choice("conv_test") == menu

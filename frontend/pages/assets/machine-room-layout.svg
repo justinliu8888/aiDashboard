@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 320" width="640" height="320" role="img" aria-label="机房布局示意">
+  <rect x="0" y="0" width="640" height="320" fill="#f8fafc"/>
+  <rect x="16" y="16" width="608" height="288" fill="none" stroke="#cbd5e1" stroke-width="2" rx="8"/>
+  <text x="32" y="48" font-family="system-ui, sans-serif" font-size="18" fill="#334155">机房A</text>
+  <rect x="32" y="60" width="270" height="110" fill="#eef2ff" stroke="#a5b4fc" stroke-width="2" rx="6"/>
+  <rect x="60" y="86" width="96" height="58" fill="#c7d2fe" stroke="#6366f1" stroke-width="1.5" rx="4"/>
+  <text x="108" y="120" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" fill="#3730a3">空调1#</text>
+  <rect x="176" y="86" width="96" height="58" fill="#c7d2fe" stroke="#6366f1" stroke-width="1.5" rx="4"/>
+  <text x="224" y="120" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" fill="#3730a3">空调2#</text>
+  <text x="338" y="48" font-family="system-ui, sans-serif" font-size="18" fill="#334155">机房B</text>
+  <rect x="338" y="60" width="270" height="110" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2" rx="6"/>
+  <rect x="366" y="86" width="96" height="58" fill="#a7f3d0" stroke="#059669" stroke-width="1.5" rx="4"/>
+  <text x="414" y="120" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" fill="#065f46">UPS-01</text>
+  <rect x="482" y="86" width="96" height="58" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5" rx="4"/>
+  <text x="530" y="120" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" fill="#475569">配电柜</text>
+  <text x="32" y="206" font-family="system-ui, sans-serif" font-size="14" fill="#64748b">示意布局：仅用于核对版式，不代表实时状态</text>
+  <path d="M32 236 H608" stroke="#e2e8f0" stroke-width="2" stroke-dasharray="6 6"/>
+  <text x="32" y="268" font-family="system-ui, sans-serif" font-size="13" fill="#94a3b8">冷通道 / 热通道示意</text>
+  <circle cx="600" cy="262" r="10" fill="#fecaca" stroke="#ef4444" stroke-width="1.5"/>
+  <text x="586" y="266" text-anchor="end" font-family="system-ui, sans-serif" font-size="12" fill="#b91c1c">温度探头</text>
+</svg>

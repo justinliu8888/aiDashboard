@@ -877,6 +877,92 @@ def _normalize_header_path(
 # 执行实现
 # --------------------------------------------------------------------------
 
+#: 原话里出现这些词，就说明用户**确实**要动列的增减（删列 / 只留哪几列）。
+#:
+#: 认这些词不是为了猜用户心思，是为了让守卫**放行**明确说了要删列的请求 ——
+#: 守卫要拦的是「用户根本没说删列，模型却把列漏了」。
+_COLUMN_REMOVAL_WORDS: tuple[str, ...] = (
+    "删除",
+    "删掉",
+    "删",
+    "去掉",
+    "移除",
+    "去除",
+    "移走",
+    "不要",
+    "不显示",
+    "不保留",
+    "隐藏",
+    "取消",
+    "只留",
+    "只剩",
+    "只要",
+    "仅保留",
+    "只保留",
+    "只显示",
+    "换成",
+    "替换",
+    "精简",
+)
+
+
+def _request_implies_column_removal(text: str) -> bool:
+    """这一轮的原话里，用户**说了**要动列的增减吗？"""
+    return any(word in text for word in _COLUMN_REMOVAL_WORDS)
+
+
+def _guard_column_removal(
+    *,
+    ctx: OperationContext,
+    op: str,
+    region_id: str,
+    existing_columns: list[dict[str, Any]],
+    submitted_ids: list[str],
+) -> None:
+    """列清单会悄悄少掉现有列时，**当场拒绝**并说清楚该怎么交。
+
+    「给了就是全部」是这条能力的语义；模型给漏列时，用户会**无声地**丢掉
+    那些列。现场实证（第三批主链第 9 步b）：用户只说「把耗电量展示列名恢复
+    原样」，模型只交了一列（设备名称）—— **耗电量、状态两列当场消失**，
+    后面第 10 步的阈值规则全落在残缺的表上。
+
+    这里不猜用户要删列：**看得到这一轮的原话**、原话里没有删列的意思、
+    清单又要少掉现有列 —— 就拒绝，并把当前列清单告诉模型，让它**在同一次
+    提交里**把要保留的列补齐。原话里确实说了要删列时，按用户说的办。
+    """
+    request = str(getattr(ctx, "original_request", "") or "").strip()
+    if not request:
+        # 没有原话可看（接口直调 / 老链路）：不猜，按参数办事。
+        return
+    if _request_implies_column_removal(request):
+        return
+    submitted = {cid for cid in submitted_ids if cid}
+    removed = [
+        column
+        for column in existing_columns
+        if str(column.get("id") or "").strip() not in submitted
+    ]
+    if not removed:
+        return
+    current = "、".join(
+        f"{column.get('id')} {column.get('label')}"
+        f"（取值字段 {column.get('fieldRef')}）"
+        for column in existing_columns
+        if str(column.get("id") or "").strip()
+    )
+    raise CapabilityError(
+        f"这次列清单会让当前表格少掉 {len(removed)} 列（"
+        + "、".join(str(column.get("id") or "") for column in removed)
+        + f"），但用户这一轮没有说要删列。当前表格的列是：{current}。"
+        "「给了就是全部」：请把**要保留的列按当前顺序全部列出来**"
+        "（要改哪列就改哪列，其余照抄），只有用户确实说了要删列时才删。",
+        op=op,
+        target=region_id,
+        constraint="列清单必须包含要保留的列；删列要有用户原话",
+        reason="columns_would_be_removed",
+    )
+
+
 def _set_table_columns(
     ctx: OperationContext, params: SetTableColumnsParams
 ) -> CapabilityOutcome:
@@ -913,6 +999,25 @@ def _set_table_columns(
         if column_id and column_id not in by_id:
             by_id[column_id] = column
     used_ids = set(by_id)
+
+    # -- 列清单缩容守卫 --------------------------------------------------
+    #
+    # 「给了就是全部」是这条能力的语义，但**模型给漏列**时会静默把用户的列
+    # 删掉。现场实证（第三批主链第 9 步b）：用户只说「把耗电量展示列名恢复
+    # 原样」，模型却只交了一列（设备名称），**耗电量、状态两列当场消失**，
+    # 后面第 10 步的阈值规则全部落在残缺的表上。
+    #
+    # 这里不猜用户要删列：**看得到这一轮的原话**、原话里**没有**删除列的
+    # 意思、而清单又要少掉现有列 —— 就**当场拒绝**并说清楚该怎么交，
+    # 让模型在同一轮里把要保留的列补齐。原话里确实说了要删列（删除/去掉/
+    # 只留…）时按用户说的办。
+    _guard_column_removal(
+        ctx=ctx,
+        op=op,
+        region_id=region_id,
+        existing_columns=list(by_id.values()),
+        submitted_ids=[str(item.id or "").strip() for item in params.columns],
+    )
 
     new_columns: list[dict[str, Any]] = []
     changes: list[dict[str, Any]] = []
@@ -1364,6 +1469,10 @@ register(
             "**只改其中几列时，清单里其余列的相对顺序要照抄当前表格的顺序**"
             "（先按 get_current_region 给的顺序列出，再改你要改的那几项）—— "
             "**不要按 id 重排**：清单顺序就是显示顺序，按 id 排会把用户刚放好的列挪走。"
+            "**本能力改的是列的固定属性**（标题、取值字段、格式、宽度、对齐），"
+            "**不看数据**；用户说「当耗电量大于500时把这一格标红」「按规则/优先级变色」"
+            "这类**按数据值决定样式**的要求，用 SET_CONDITIONAL_STYLE"
+            "（target=CELL），不要用本能力。"
         ),
         params_schema=SetTableColumnsParams,
         executor=_set_table_columns,

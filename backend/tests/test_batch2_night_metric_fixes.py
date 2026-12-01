@@ -366,6 +366,13 @@ class _StubAgent:
 
     def handle(self, request: AgentRequest) -> AgentResponse:
         bind_tool_context(self._tool_context(request))
+        # 20261123 重构 04：提交前必须先展开要用的操作（能力树核对）。
+        from app.tools.browse_edit_capabilities_tool import run as browse
+
+        for step in self.operations:
+            op = str((step or {}).get("op") or "").strip().upper()
+            if op:
+                browse(op=op)
         bind_submission()
         try:
             result = registry.get_runner("submit_edit_plan")(
@@ -416,9 +423,14 @@ def test_failed_trial_keeps_draft_and_rebuilds_recovery_entry(post_chat, draft, 
     # 失败原因要具体，不能只给一句笼统失败。
     assert response["error"] is not None
     assert "草稿没有修改" in response["reply"] or "没有完成" in response["reply"]
-    # **恢复入口**：受限修改输入卡要真的在响应里（08-05 的核心问题）。
+    # **恢复入口**（20261123 重构：失败不重建受限输入卡 —— 不再发
+    # stepKind=edit_request 的卡把聊天锁住）：失败回复说明原因，聊天
+    # 直接可用，用户重打字即可。
     kinds = [q.get("stepKind") for q in response["questions"]]
-    assert "edit_request" in kinds, response["questions"]
+    assert "edit_request" not in kinds, response["questions"]
+    assert not any(
+        (q.get("lockScope") or "") == "input_and_menu" for q in response["questions"]
+    ), response["questions"]
 
 
 def test_normalised_operation_reaches_candidate_and_applies(post_chat, draft, monkeypatch):

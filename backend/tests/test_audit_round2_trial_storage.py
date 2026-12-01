@@ -71,17 +71,55 @@ def _business_values_in_db(harness: Any) -> list[tuple[str, str, Any]]:
     return _persisted_business_values(harness.dump_all_tables())
 
 
-def _run_template_trial(harness: Any) -> dict[str, Any]:
-    """跑完整链路：需求 → 确认方案 → 同意 → 校验 → 试运行。
-
-    返回点同意那一轮响应里的示意载荷（``reportPreviewPayload``）。
-    """
+def _template_definition(harness: Any) -> dict[str, Any]:
+    """走真实设计链路拿到**模板态**定义（``metadata.templateBinding`` 在）。"""
     plan = harness.request_plan("生成 A 机房最近 7 天能耗报表")
     confirmed = harness.confirm_plan(plan)
-    harness.agree_draft()
-    for state in ("VALIDATING", "PREVIEWING", "PREVIEW_READY"):
-        harness.advance(state)
-    return confirmed[REPORT_PREVIEW_PAYLOAD_FIELD]
+    definition = confirmed["domainObjects"]["reportDefinitionDraft"]
+    assert definition["metadata"]["templateBinding"]
+    return definition
+
+
+def _run_trial_turn(harness: Any, definition: dict[str, Any]):
+    """在仍然存在的持久化入口（``session_service.record_turn``）跑一次试运行。
+
+    20261123 重构后，「同意 → 校验 → 试运行」的接口推进链已下线
+    （点「同意」= 保存草稿工具请求，后续流程待接入）。存储隔离的语义
+    落在 ``record_turn`` 的快照装配层（``_build_snapshot`` /
+    ``_is_simulated_run``），这里直接打这个入口 —— 隔离断言原样保留。
+    """
+    from app.schemas.agent import (
+        AgentResponse,
+        AgentResponseDomainObjects,
+        AgentState,
+    )
+    from app.schemas.report_definition import ReportDefinitionDraft
+
+    preview, _record = preview_service.run_preview(
+        definitionId="def_audit_trial", definitionDraft=definition,
+    )
+    response = AgentResponse(
+        conversationId=harness.conversation_id,
+        state=AgentState.PREVIEW_READY,
+        reply="本次试运行同样使用能耗模拟数据，不是生产事实表。",
+        domainObjects=AgentResponseDomainObjects(
+            reportDefinitionDraft=ReportDefinitionDraft(**definition),
+            reportRunPreview=preview,
+        ),
+    )
+    session_service.record_turn(
+        session_id=harness.session_id,
+        user_text="试运行",
+        response=response,
+        request=None,
+    )
+    return preview
+
+
+def _trial_payload(preview: Any) -> dict[str, Any]:
+    payload = preview_service.get_result_payload(preview.reportRunId)
+    assert payload and payload.get("regions"), "试运行结果不在内存里"
+    return payload
 
 
 # --------------------------------------------------------------------------
@@ -90,7 +128,7 @@ def _run_template_trial(harness: Any) -> dict[str, Any]:
 
 
 def test_trial_run_in_template_mode_persists_no_simulated_business_value():
-    """需求 → 确认方案 → 同意 → 校验 → 试运行之后，逐表逐格扫库。
+    """模板态试运行落库之后，逐表逐格扫库。
 
     断言（事实，不是推测）：
 
@@ -100,11 +138,13 @@ def test_trial_run_in_template_mode_persists_no_simulated_business_value():
     4. 整份区域载荷也不在库里（兜住「拆开存」）。
     """
     with acceptance_harness() as harness:
-        before = _run_template_trial(harness)
+        definition = _template_definition(harness)
+        preview = _run_trial_turn(harness, definition)
+        before = _trial_payload(preview)
 
         # ① 试运行确实跑了：运行标识与运行状态**照旧保存**。
         snapshot = harness.persisted_snapshot()
-        assert snapshot["lastReportRun"]["reportRunId"]
+        assert snapshot["lastReportRun"]["reportRunId"] == preview.reportRunId
         assert snapshot["lastReportRun"]["status"] in {"SUCCEEDED", "PARTIAL"}
 
         # 扫描器自检：口径没失灵（种进去的业务数值抓得到，版面配置的数字抓不到）。
@@ -158,7 +198,8 @@ def test_template_mode_trial_payload_is_not_written_into_the_persisted_snapshot(
     下一条用例（非模板态仍然写）就是这条的反证。
     """
     with acceptance_harness() as harness:
-        _run_template_trial(harness)
+        definition = _template_definition(harness)
+        _run_trial_turn(harness, definition)
 
         snapshot = harness.persisted_snapshot()
 
@@ -182,11 +223,16 @@ def test_restored_session_regenerates_the_same_simulated_payload_after_trial():
     根据定义/上下文再生成」。
     """
     with acceptance_harness() as harness:
-        before = _run_template_trial(harness)
+        plan = harness.request_plan("生成 A 机房最近 7 天能耗报表")
+        confirmed = harness.confirm_plan(plan)
+        definition = confirmed["domainObjects"]["reportDefinitionDraft"]
+        before = confirmed[REPORT_PREVIEW_PAYLOAD_FIELD]
+        # 试运行照跑（结果只留内存，不影响示意载荷的再生成）。
+        _run_trial_turn(harness, definition)
 
         restored = harness.read_session_snapshot()
 
-        # 示意载荷在恢复响应里，且与点同意前**逐字段相等**。
+        # 示意载荷在恢复响应里，且与确认方案那轮**逐字段相等**。
         payload = restored[REPORT_PREVIEW_PAYLOAD_FIELD]
         assert payload is not None
         assert payload["regions"], "恢复出来的示意载荷是空的"
@@ -203,11 +249,14 @@ def test_restored_session_still_serves_the_trial_run_result_from_memory():
     持久化存储里不行。
     """
     with acceptance_harness() as harness:
-        _run_template_trial(harness)
+        definition = _template_definition(harness)
+        preview = _run_trial_turn(harness, definition)
+        assert _trial_payload(preview)["regions"]
 
         restored = harness.read_session_snapshot()
 
-        # 试运行结果在响应里（``previewPayload`` 仍是试运行结果的键，语义不变）。
+        # 试运行结果在响应里（``previewPayload`` 仍是试运行结果的键，语义
+        # 不变；读回层按内存里的 runId 现取，见 restore_trial_preview_payload）。
         assert restored["previewPayload"]["regions"]
         # 但库里没有它。
         assert "previewPayload" not in harness.persisted_snapshot()
@@ -225,16 +274,19 @@ def test_non_template_trial_result_is_still_persisted():
     把这个键剔掉，这条链路会一起受害。
 
     做法：造一条**历史会话**（模板态改造之前落库的会话：快照里的定义不带
-    ``metadata.templateBinding``），再跑一次试运行。服务端跑试运行时用的
-    就是库里那份定义（设计流程会用服务端自己的草稿覆盖客户端带回的快照），
-    所以这次试运行是**非模板态**的。
+    ``metadata.templateBinding``），再跑一次试运行。试运行那一轮的响应
+    不带草稿（历史链路的形态），服务端按**库里那份定义**判来源 ——
+    非模板态 → 结果照旧落 ``previewPayload``。
     """
     with acceptance_harness() as harness:
+        from app.schemas.agent import (
+            AgentResponse,
+            AgentResponseDomainObjects,
+            AgentState,
+        )
+
         plan = harness.request_plan("生成 A 机房最近 7 天能耗报表")
         harness.confirm_plan(plan)
-        harness.agree_draft()
-        harness.advance("VALIDATING")
-        harness.advance("PREVIEWING")
 
         # 把会话里那份模板态定义换成**非模板态**的定义（= 历史会话的形态）。
         snapshot = harness.persisted_snapshot()
@@ -245,8 +297,23 @@ def test_non_template_trial_result_is_still_persisted():
             snapshot=snapshot,
         )
 
-        # 这一轮服务端拿**非模板态**的定义跑试运行。
-        harness.advance("PREVIEW_READY")
+        # 这一轮服务端拿**库里那份非模板态定义**跑试运行（响应不带草稿）。
+        legacy = _legacy_definition()
+        preview, _record = preview_service.run_preview(
+            definitionId="def_legacy_audit_turn", definitionDraft=legacy,
+        )
+        response = AgentResponse(
+            conversationId=harness.conversation_id,
+            state=AgentState.PREVIEW_READY,
+            reply="预览已生成。",
+            domainObjects=AgentResponseDomainObjects(reportRunPreview=preview),
+        )
+        session_service.record_turn(
+            session_id=harness.session_id,
+            user_text="预览",
+            response=response,
+            request=None,
+        )
 
         snapshot = harness.persisted_snapshot()
 
@@ -254,7 +321,7 @@ def test_non_template_trial_result_is_still_persisted():
         assert snapshot["previewPayload"]["regions"]
         assert snapshot["previewPayload"]["regions"][0]["payload"]
         # 运行标识与运行状态也照旧保存。
-        assert snapshot["lastReportRun"]["reportRunId"]
+        assert snapshot["lastReportRun"]["reportRunId"] == preview.reportRunId
         # 读会话时拿到的也是同一份（库里那份，不是重新生成的）。
         restored = harness.read_session_snapshot()
         assert restored["previewPayload"]["regions"][0]["payload"] == (
@@ -316,7 +383,11 @@ def test_template_mode_context_definition_and_plan_are_still_persisted():
     它们不是业务数值 —— 恢复会话要靠它们把同样的数重新生成出来。
     """
     with acceptance_harness() as harness:
-        before = _run_template_trial(harness)
+        plan = harness.request_plan("生成 A 机房最近 7 天能耗报表")
+        confirmed = harness.confirm_plan(plan)
+        before = confirmed[REPORT_PREVIEW_PAYLOAD_FIELD]
+        # 试运行照跑（结果只留内存；上下文 / 定义 / 方案的落库不受影响）。
+        _run_trial_turn(harness, confirmed["domainObjects"]["reportDefinitionDraft"])
 
         snapshot = harness.persisted_snapshot()
 

@@ -692,6 +692,17 @@ class ContextEngine:
         self, request: AgentRequest, emit: EmitEvent | None = None
     ) -> RouteDecision:
         total_started = perf_counter()
+        # **全轮预算开户**（验收 R06）：主入口（路由/Concierge）与子执行
+        # （编辑 ReAct）共用本轮账本 —— 子执行拿到的迭代数 = 本轮总额
+        # - 已消耗。编辑预算来自配置（react_max_iters_edit），路由自身
+        # 最多用 2 次（Concierge + Deep Route）。
+        from app.services.execution_guard import (
+            open_round_budget,
+            open_round_deadline,
+        )
+
+        open_round_budget(int(self._settings.react_max_iters_edit) + 2)
+        open_round_deadline(float(self._settings.llm_design_timeout))
         await _emit(
             emit,
             "stage",
@@ -809,6 +820,9 @@ class ContextEngine:
             )
         else:
             concierge = await self._run_concierge(request, emit=emit)
+            from app.services.execution_guard import charge_round_budget
+
+            charge_round_budget(1)
             concierge = self._guard_direct_reply(concierge, request)
 
         await _emit(
@@ -914,6 +928,9 @@ class ContextEngine:
                 emit=emit,
                 chunk_stage="deep_route_chunk",
             )
+            from app.services.execution_guard import charge_round_budget
+
+            charge_round_budget(1)
             log_timeline_step("deep_route_done")
             decision = self._parse_decision(raw)
             self._resolve_inputs(decision, request, explicit, defaults)

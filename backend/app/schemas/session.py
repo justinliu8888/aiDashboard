@@ -144,6 +144,14 @@ class PendingEditPlan(BaseModel):
     #: 计划所基于的**生效组合快照**（结构同契约表 §2.1）。
     #: 老计划没有这一项 → 只按 ``draftRevision`` 比（既有行为，不加严）。
     baseCombination: dict[str, Any] = Field(default_factory=dict)
+    #: **草稿身份**（版本与候选确认共用链路）：候选基于哪份草稿对象、
+    #: 哪个工作区编辑版本、哪份内容指纹。随响应公开给页面 —— 前端拿它们
+    #: 与页面当前的工作区身份 / 版本比对，判断这张卡还能不能确认；
+    #: 旧候选没有这三项 → 前端走既有的 ``baseDefinitionRevision`` 兼容
+    #: 判断，后端接受时的最终核对（指纹 / 期望版本）不受影响。
+    draftId: str = ""
+    workspaceRevision: int | None = None
+    basisFingerprint: str = ""
 
 
 class EditClarification(BaseModel):

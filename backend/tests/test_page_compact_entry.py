@@ -57,13 +57,20 @@ def _definition(page: dict | None = None) -> ReportDefinitionDraft:
                 "id": "region_ranking", "name": "设备耗电排名", "role": "DETAIL",
                 "layout": {"placement": {"type": "GRID", "column": 1, "columnSpan": 12}},
                 "context": {"timeWindow": {"kind": "YESTERDAY"}, "grain": "HOUR"},
-                "component": {"type": "TABLE"},
+                # 试做的展示载荷核对要看表格列（没列会整批拒绝）。
+                "component": {"type": "TABLE", "columns": [
+                    {"id": "col_device", "label": "设备", "fieldRef": "deviceName",
+                     "format": {"kind": "TEXT"}},
+                    {"id": "col_energy", "label": "耗电量", "fieldRef": "energyKwh",
+                     "format": {"kind": "NUMBER", "unitLabel": "kWh"}},
+                ]},
             },
             {
                 "id": "region_trend", "name": "能耗趋势", "role": "DETAIL",
                 "layout": {"placement": {"type": "GRID", "column": 1, "columnSpan": 12}},
                 "context": {"timeWindow": {"kind": "YESTERDAY"}, "grain": "HOUR"},
-                "component": {"type": "CHART"},
+                # 试做的图表编码核对要看 chartKind（缺失会整批拒绝）。
+                "component": {"type": "CHART", "chartKind": "LINE"},
             },
         ],
     })
@@ -289,12 +296,20 @@ def test_workbench_ask_produces_a_candidate_instead_of_asking_which_card(post_ch
     ).json()
     pending = response["domainObjects"]["pendingEditPlan"]
     assert pending is not None, response
-    operations = pending["operations"][0]["operation"]["presentationOperations"]
-    assert operations[0]["op"] == "SET_PAGE"
-    assert operations[0]["params"]["arrangement"]["mode"] == "FLOW"
-    # 摘要里说清楚新间距与保留项。
-    assert "12" in pending["summary"]
-    assert "标题" in pending["summary"]
+    # 20261123 重构：统一 operations 格式 —— SET_PRESENTATION 包装能力，
+    # 紧凑细节（单列 FLOW、12 PX 间距）在子操作参数里，前端按参数渲染候选卡。
+    wrapper = pending["operations"][0]
+    assert wrapper["op"] == "SET_PRESENTATION"
+    sub_ops = wrapper["params"]["operations"]
+    page_ops = [item for item in sub_ops if item["op"] == "SET_PAGE"]
+    assert page_ops and page_ops[0]["params"]["arrangement"]["mode"] == "FLOW"
+    # 摘要点名目标（整页）；新间距与保留项在参数里。
+    assert pending.get("targetLabel") == "整页（全部正文卡片）"
+    assert page_ops[0]["params"]["arrangement"]["gap"]["value"] == 12
+    placements = [item for item in sub_ops if item["op"] == "SET_PLACEMENT"]
+    assert any(
+        item["params"].get("regionId") == "region_title" for item in placements
+    ), sub_ops
     # 还没接受修改：草稿不动。
     assert response["domainObjects"]["reportDefinitionDraft"] == definition
     # 不要再问「是哪一张卡片」。

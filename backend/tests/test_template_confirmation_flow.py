@@ -1,8 +1,10 @@
-"""方案确认一次到位：草稿、确认记录与下一步菜单同一次事务落库。
+"""方案确认一次到位：草稿与确认记录同一次事务落库，确认后聊天直接可用。
 
-对外成功落点是「草稿就绪 + 等待用户确认」：用户点一次「确认方案」，
-同一轮就带回报表草稿与「同意 / 修改 / 重新开始」菜单，不需要再发一句
-「确认模板」。
+对外成功落点是「草稿就绪（DRAFT_READY）+ 统一编辑态」：用户点一次
+「确认方案」，同一轮就带回报表草稿；20261123 重构 05 §1 起**不再挂**
+「同意 / 修改 / 重新开始」菜单（``template_edit_confirm`` 已下线）——
+草稿出来聊天框直接可用，修改要求从输入框直接提，「同意」保存与
+「重新生成」复位由顶部按钮触发。
 
 测试边界与工单 02 一致：走真实 JSON 聊天路由、真实编排、真实 SQLite
 落库与恢复，只替换外部模型调用。
@@ -47,8 +49,12 @@ def _confirm_template(client, template, **context):
 # --------------------------------------------------------------------------
 
 
-def test_confirm_plan_builds_draft_and_publishes_next_step_menu(client, monkeypatch):
-    """点一次「确认方案」：同一轮就带回草稿与「同意/修改/重新开始」菜单。"""
+def test_confirm_plan_builds_draft_and_unlocks_chat(client, monkeypatch):
+    """点一次「确认方案」：同一轮带回草稿，**不再挂**「同意/修改/重新开始」菜单。
+
+    20261123 重构 05 §1：草稿就绪即进入统一编辑态（USER_EDITING_TEMPLATE），
+    聊天框直接可用 —— 没有 ``template_edit_confirm`` 菜单，也没有选择锁。
+    """
     install_model(monkeypatch, RecordingModel(_candidate()))
     plan = _post(client, "生成 A 机房最近 7 天能耗报表").json()["domainObjects"]["reportPlan"]
 
@@ -56,20 +62,21 @@ def test_confirm_plan_builds_draft_and_publishes_next_step_menu(client, monkeypa
 
     assert payload["error"] is None
     assert payload["designPhase"] == "DRAFT_READY"
-    assert payload["state"] == "WAITING_USER_CONFIRM"
+    assert payload["state"] == "USER_EDITING_TEMPLATE"
     draft = payload["domainObjects"]["reportDefinitionDraft"]
     template = payload["domainObjects"]["templateDesign"]
     assert draft["metadata"]["name"] == template["title"]
     assert [r["id"] for r in draft["regions"]] == [r["id"] for r in template["regions"]]
     assert draft["defaults"]["timeWindow"]["count"] == 7
-    # 下一步菜单复用既有待确认选项契约，不新造 question id。
-    assert payload["questions"][0]["id"] == "template_edit_confirm"
-    assert [o["value"] for o in payload["questions"][0]["options"]] == ["同意", "修改", "重新开始"]
-    # 草稿、阶段与菜单同一次事务落库。
+    # 旧的「同意/修改/重新开始」菜单已下线：没有问题卡，聊天直接可用。
+    assert payload["questions"] == []
+    # 回复末尾带「可以直接输入修改要求」的提示。
+    assert "直接在下面输入修改要求" in payload["reply"]
+    # 草稿与阶段同一次事务落库；那一轮不挂选择锁。
     detail = client.get("/api/sessions/sess_tpl_1").json()
     assert detail["snapshot"]["designPhase"] == "DRAFT_READY"
     assert detail["snapshot"]["definition"] == draft
-    assert detail["pendingChoice"]["question"]["id"] == "template_edit_confirm"
+    assert detail["pendingChoice"] is None
 
 
 def test_confirm_plan_carries_the_confirmed_plan_for_the_collapsed_view(client, monkeypatch):
@@ -150,30 +157,34 @@ def test_confirm_plan_reply_states_actual_title_and_plan_revision(client, monkey
     assert "草稿已生成，请在右侧选择下一步" not in payload["reply"]
 
 
-def test_confirmed_plan_runs_legacy_validation_preview_and_publish_menu(client, monkeypatch):
-    """草稿就绪后「同意」，走既有的保存 → 校验 → 预览 → 渲染链路。"""
+def test_confirmed_plan_save_via_accept_turns_into_saved_definition(client, monkeypatch):
+    """草稿就绪后「同意」：同一轮把草稿真正落库（保存请求随轮带回）。
+
+    20261123 重构 05 §1：保存由「同意」入口直接完成（``_save_placeholder``），
+    不再走「SAVE_DEFINITION_DRAFT → VALIDATING → … → READY」的旧推进链 ——
+    校验 / 试运行是历史链路，草稿阶段右侧的示意载荷在确认那一轮就带上了。
+    """
     model, plan = _plan(client, monkeypatch)
     _confirm_plan(client, plan)
 
     saved = _post(client, "同意", message_id="save_draft").json()
-    assert saved["state"] == "SAVE_DEFINITION_DRAFT"
+    assert saved["state"] == "ANALYZING"
     assert saved["error"] is None
+    assert saved["toolRequests"][0]["type"] == "SAVE_DEFINITION_DRAFT"
+    assert saved["toolRequests"][0]["arguments"]["revision"] == 1
     definition_id = saved["toolRequests"][0]["arguments"]["definitionId"]
-    for state in ["VALIDATING", "PREVIEWING", "PREVIEW_READY", "RENDERING", "READY"]:
-        payload = _post(client, "__advance__", message_id="advance_" + state).json()
-        assert payload["error"] is None
-        assert payload["state"] == state
-        if state == "PREVIEWING":
-            assert payload["toolRequests"][0]["arguments"] == {"definitionId": definition_id, "revision": 1}
-        if state == "PREVIEW_READY":
-            assert payload["domainObjects"]["reportRunPreview"]["status"] in {"SUCCEEDED", "PARTIAL"}
+    # 草稿元信息里回填了保存结果，保存与草稿同源。
+    saved_draft = saved["domainObjects"]["reportDefinitionDraft"]
+    assert saved_draft["metadata"]["definitionId"] == definition_id
+    assert saved_draft["metadata"]["savedRevision"] == 1
+    assert "草稿已保存" in saved["reply"]
+    # 旧推进链已下线：__advance__ 不再逐段推进状态机。
+    advanced = _post(client, "__advance__", message_id="advance_after_save").json()
+    assert advanced["error"] is None
+    assert advanced["state"] == "ANALYZING"
     detail = client.get("/api/sessions/sess_tpl_1").json()
-    assert detail["snapshot"]["previewPayload"]["definitionId"] == definition_id
-    assert detail["state"] == "READY"
-    published = _post(client, "发布", message_id="publish").json()
-    assert published["state"] == "READY"
-    assert "发布流程尚未接入（Mock）" in published["reply"]
-    assert published["error"] is None
+    assert detail["state"] == "ANALYZING"
+    assert detail["snapshot"]["definition"]["metadata"]["definitionId"] == definition_id
     assert len(model.calls) == 1
 
 
@@ -208,20 +219,28 @@ def test_modify_choice_from_draft_menu_enters_template_editing(client, monkeypat
     assert payload["error"] is None
 
 
-def test_free_input_cannot_bypass_the_next_step_menu(client, monkeypatch):
-    """已有待确认菜单时，自由输入不能触发生成草稿。"""
+def test_free_input_cannot_bypass_into_redesign(client, monkeypatch):
+    """草稿就绪阶段的自由输入不触发重新生成：进入统一编辑态改草稿。
+
+    20261123 重构 05 §1：菜单没了，但「自由输入不能悄悄另起设计流」的
+    不变量还在 —— 设计类的话术在草稿阶段被当成**对当前草稿的修改要求**
+    处理（追问要改什么），原草稿与阶段原样保留。
+    """
     _, plan = _plan(client, monkeypatch)
     confirmed = _confirm_plan(client, plan)
     draft = confirmed["domainObjects"]["reportDefinitionDraft"]
 
     payload = _post(client, "再生成一版报表", message_id="free_input").json()
 
-    assert payload["uiActions"] == ["selection_required"]
-    assert payload["domainObjects"].get("reportDefinitionDraft") is None
-    # 原来的草稿没有被覆盖，菜单也还在。
+    assert payload["error"] is None
+    assert payload["uiActions"] == ["template_editing", "ask_template_edit_detail"]
+    # 带回的仍是**当前**那份草稿，没有被另起的设计覆盖。
+    assert payload["domainObjects"]["reportDefinitionDraft"] == draft
+    # 原来的草稿没有被覆盖；那一轮也不产生选择锁。
     detail = client.get("/api/sessions/sess_tpl_1").json()
     assert detail["snapshot"]["definition"] == draft
-    assert detail["pendingChoice"]["question"]["id"] == "template_edit_confirm"
+    assert detail["snapshot"]["designPhase"] == "DRAFT_READY"
+    assert detail["pendingChoice"] is None
 
 
 def test_readonly_question_does_not_create_draft(client, monkeypatch):
@@ -252,8 +271,9 @@ def test_duplicate_confirmation_reuses_the_same_draft(client, monkeypatch):
 
     assert first["domainObjects"]["reportDefinitionDraft"] == second["domainObjects"]["reportDefinitionDraft"]
     assert second["designPhase"] == "DRAFT_READY"
-    assert second["state"] == "WAITING_USER_CONFIRM"
-    assert second["questions"][0]["id"] == "template_edit_confirm"
+    assert second["state"] == "USER_EDITING_TEMPLATE"
+    # 菜单已下线：重复确认同样不挂问题卡、不落选择锁。
+    assert second["questions"] == []
     # 模板版本号没有被推高，库里也只有一份草稿。
     stored = report_design_service.repository.load("sess_tpl_1")
     assert stored["templateDesign"]["revision"] == first["domainObjects"]["templateDesign"]["revision"]
@@ -269,7 +289,7 @@ def test_duplicate_confirmation_does_not_rewind_saved_draft(client, monkeypatch)
 
     repeated = _confirm_plan(client, plan, "repeat_plan")
 
-    assert repeated["state"] == "SAVE_DEFINITION_DRAFT"
+    assert repeated["state"] == "ANALYZING"
     # 回的是**当前**那份草稿（已被保存流程接受过），不是初版。
     assert repeated["domainObjects"]["reportDefinitionDraft"] == saved
     assert client.get("/api/sessions/sess_tpl_1").json()["snapshot"]["definition"] == saved
@@ -300,9 +320,11 @@ def test_confirmation_transaction_failure_rolls_back_and_can_retry(client, monke
     """中途失败不留「已成功确认但无草稿」：确认记录、草稿、菜单一并回滚。"""
     _, plan = _plan(client, monkeypatch)
     conn = session_service.repository.conn
+    # 确认成功轮的会话状态是统一编辑态（20261123 重构 05 §1），
+    # 注入失败要拦在**同一个**写入上。
     conn.execute("""
         CREATE TRIGGER reject_confirmation BEFORE UPDATE ON sessions
-        WHEN NEW.state = 'WAITING_USER_CONFIRM'
+        WHEN NEW.state = 'USER_EDITING_TEMPLATE'
         BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END
     """)
     conn.commit()
@@ -560,14 +582,16 @@ def test_stale_template_confirmation_preserves_the_draft(client, monkeypatch, co
 
 
 def test_pue_placeholder_remains_text_without_metric_binding_in_preview(client, monkeypatch):
-    """占位区域不编造数值。
+    """占位区域不冒充真实数值。
 
     #39 之后占位板块**保留方案声明的组件类型**（这里是 ``METRIC_CARD``），
-    不再降级成纯文字区域 —— 但它**没有可执行绑定**，所以预览阶段仍然
-    只能回占位原因，绝不能给出一个数。
+    不再降级成纯文字区域。ADR 0004 口径反转之后，草稿阶段统一用**模拟
+    示意数据**渲染 —— 口径待核实的指标照常出示意数，但载荷里必须带
+    「口径待核实」的标注与 ``dataSource=simulated`` 的来源声明，
+    绝不能冒充真实取数。
 
     （用例名里的 "text" 是旧语义的历史留痕，改动前后指向同一个不变量：
-    占位区域在预览里没有数值。）
+    占位区域不许默默给出一个来路不明的数。）
     """
     _, plan = _plan(client, monkeypatch, _pue_candidate())
 
@@ -584,15 +608,16 @@ def test_pue_placeholder_remains_text_without_metric_binding_in_preview(client, 
     assert region["templateBinding"]["pendingReason"] is None
     assert "data" not in region
     assert draft["dependencies"]["metricRefs"] == []
-    _post(client, "同意", message_id="save")
-    for expected in ["VALIDATING", "PREVIEWING", "PREVIEW_READY"]:
-        assert _post(client, "__advance__", message_id="advance_" + expected).json()["state"] == expected
-    preview = client.get("/api/sessions/sess_tpl_1").json()["snapshot"]["previewPayload"]["regions"][0]
+    # 草稿阶段的示意载荷在确认那一轮就带上了（旧试运行推进链已下线）。
+    payload = client.get("/api/sessions/sess_tpl_1").json()["snapshot"]["reportPreviewPayload"]
+    preview = payload["regions"][0]
     assert preview["componentType"] == "METRIC_CARD"
-    # 预览里只有占位原因，**没有数值** —— 这条不许删。
-    assert preview["payload"]["placeholder"] is True
-    assert "口径待核实" in preview["payload"]["reason"]
-    assert "value" not in preview["payload"]
+    # 口径待核实的指标**必须明说**：模拟示意 + 口径待核实的原因逐字在载荷里。
+    metric = preview["payload"]["metrics"][0]
+    assert metric["capabilityPending"] is True
+    assert "口径待核实" in metric["pendingReason"]
+    # 数值来自模拟示意（dataSource=simulated），不是冒充真实取数 —— 这条不许删。
+    assert preview["payload"]["dataSource"] == "simulated"
 
 
 def test_confirmation_ignores_forged_snapshots_and_advance(client, monkeypatch):
@@ -613,13 +638,17 @@ def test_confirmation_ignores_forged_snapshots_and_advance(client, monkeypatch):
     assert payload["domainObjects"]["reportDefinitionDraft"]["metadata"]["name"] != "forged"
 
 
-def test_changed_data_capability_stops_at_validation_failure(client, monkeypatch):
-    """能力变化 → 校验失败，既有链路不受影响。"""
+def test_changed_data_capability_does_not_break_the_draft_turn(client, monkeypatch):
+    """能力变化不再把草稿流程打断（旧校验推进链已下线）。
+
+    旧链路里「数据能力变化 → VALIDATION_FAILED」；ADR 0004 之后草稿
+    阶段统一渲染**模拟示意数据**，能力/粒度的支持情况只影响标注，
+    不再是草稿就绪的闸门。这条用例改钉新的不变量：即便能力目录只支持
+    别的粒度，确认照样出草稿，右侧载荷如实标注数据来源是模拟示意。
+    """
     from app.services import catalog_mock_service
 
     _, plan = _plan(client, monkeypatch)
-    _confirm_plan(client, plan)
-    _post(client, "同意", message_id="save")
     original = catalog_mock_service.get_catalog
 
     def hourly_only(source_ref):
@@ -627,12 +656,16 @@ def test_changed_data_capability_stops_at_validation_failure(client, monkeypatch
         return {**catalog, "supportedGrains": ["HOUR"]} if catalog else None
 
     monkeypatch.setattr(catalog_mock_service, "get_catalog", hourly_only)
-    assert _post(client, "__advance__", message_id="validating").json()["state"] == "VALIDATING"
-    failed = _post(client, "__advance__", message_id="failed").json()
-    assert failed["state"] == "VALIDATION_FAILED"
-    assert failed["debug"]["validation"]["passed"] is False
-    assert failed["toolRequests"] == []
-    assert "previewPayload" not in client.get("/api/sessions/sess_tpl_1").json()["snapshot"]
+    payload = _confirm_plan(client, plan)
+
+    assert payload["error"] is None
+    assert payload["designPhase"] == "DRAFT_READY"
+    assert payload["domainObjects"]["reportDefinitionDraft"] is not None
+    detail = client.get("/api/sessions/sess_tpl_1").json()
+    assert detail["snapshot"]["designPhase"] == "DRAFT_READY"
+    region_payload = detail["snapshot"]["reportPreviewPayload"]["regions"][0]["payload"]
+    # 数值明确标注为模拟示意，不冒充真实取数。
+    assert region_payload["dataSource"] == "simulated"
 
 
 def test_stale_confirm_after_save_keeps_saved_state(client, monkeypatch):
@@ -645,7 +678,8 @@ def test_stale_confirm_after_save_keeps_saved_state(client, monkeypatch):
     failed = _confirm_template(client, template, baseTemplateRevision=99)
 
     assert failed["error"]["code"] == "TEMPLATE_REVISION_CONFLICT"
-    assert client.get("/api/sessions/sess_tpl_1").json()["state"] == "SAVE_DEFINITION_DRAFT"
+    # 「同意」之后会话落到 ANALYZING（保存入口直接落库，旧推进链已下线）。
+    assert client.get("/api/sessions/sess_tpl_1").json()["state"] == "ANALYZING"
 
 
 @pytest.mark.parametrize("kind", ["metric_card", "table", "line_chart", "bar_chart", "pie_chart"])
@@ -684,17 +718,15 @@ def test_device_regions_keep_device_metric_in_legacy_definition(client, monkeypa
         assert "yValues" not in original
     # 草稿侧：时间窗按方案，不再收窄到最后一天（#39）。
     assert region["context"]["timeWindow"]["value"]["count"] == 7
-    _post(client, "同意", message_id="save_devices")
-    for expected in ["VALIDATING", "PREVIEWING", "PREVIEW_READY"]:
-        assert _post(client, "__advance__", message_id="device_" + expected).json()["state"] == expected
-    preview = client.get("/api/sessions/sess_tpl_1").json()["snapshot"]["previewPayload"]["regions"][0]["payload"]
-    # 预览侧：试运行真的出数了。
+    # 示意载荷在确认那一轮就带上（旧试运行推进链已下线）。
+    payload = client.get("/api/sessions/sess_tpl_1").json()["snapshot"]["reportPreviewPayload"]["regions"][0]["payload"]
+    # 预览侧：模拟示意真的出数了。
     if kind == "metric_card":
-        assert isinstance(preview["value"], (int, float))
+        assert isinstance(payload["value"], (int, float))
     elif kind == "table":
-        assert preview["rows"]
+        assert payload["rows"]
     else:
-        assert preview["yValues"]
+        assert payload["yValues"]
 
 
 def test_modify_and_confirm_in_one_message_only_updates_plan(client, monkeypatch):
@@ -736,7 +768,14 @@ def test_confirmation_rejects_other_session_scope_without_changing_draft(client,
 
     assert failed["error"]["code"] == "SESSION_SCOPE_MISMATCH"
     after = client.get("/api/sessions/sess_tpl_1").json()
-    assert after["snapshot"] == before["snapshot"]
+
+    def _snapshot_without_draft_id(detail):
+        # draftId 是「会话 ↔ 草稿对象」的绑定指针（契约 0002 §6）：拒绝轮的
+        # 落库路径会把绑定补上（内容与快照里的定义同源），这条**既有**行为
+        # 不属于「跨范围确认改动了什么」—— 草稿本体、方案与阶段都必须不动。
+        return {k: v for k, v in detail["snapshot"].items() if k != "draftId"}
+
+    assert _snapshot_without_draft_id(after) == _snapshot_without_draft_id(before)
     assert after["state"] == before["state"]
 
 
@@ -806,30 +845,33 @@ def test_reopening_session_database_restores_confirmation_and_can_continue(clien
     after = client.get("/api/sessions/sess_tpl_1").json()
     assert after["snapshot"] == before["snapshot"]
     assert after["pendingChoice"] == before["pendingChoice"]
-    assert _post(client, "同意", message_id="save_restored").json()["state"] == "SAVE_DEFINITION_DRAFT"
-    assert _post(client, "__advance__", message_id="advance_restored").json()["state"] == "VALIDATING"
+    # 恢复后的会话还能继续：「同意」直接落库（统一编辑态契约）。
+    saved = _post(client, "同意", message_id="save_restored").json()
+    assert saved["error"] is None
+    assert saved["state"] == "ANALYZING"
+    assert saved["toolRequests"][0]["type"] == "SAVE_DEFINITION_DRAFT"
 
 
 # --------------------------------------------------------------------------
-# 6. 「重新开始」：草稿已就绪阶段复位回设计流（工单 #44）
+# 6. 「重新生成 / 重新开始」：草稿已就绪阶段的复位入口（20261123 重构 05 §1）
 # --------------------------------------------------------------------------
 #
-# 「下线网格拖拽 + 确认方案直出草稿」改造之后，草稿已就绪阶段的
-# 「重新开始」不再重置设计阶段：这个会话永远停在 DRAFT_READY，
-# 下一句需求被 design_turn 判据排除在设计流之外，再也拿不到新的
-# 文字方案。
-#
-# 修法：阶段**落库**复位回 PLAN_NEEDED（保留方案与版本号），响应带上
-# 复位后的阶段，选择锁一并清掉。
+# 20261123 重构 05 §1 之后，草稿已就绪阶段**没有菜单**了：「重新开始」
+# 这个聊天按钮随菜单一起下线。复位由**顶部「重新生成」按钮**触发
+# （designAction=RESTART）：服务端把设计阶段**落库**复位回 PLAN_NEEDED
+# （保留方案与版本号），响应带上复位后的阶段，选择锁一并清掉。
+# 聊天里说「重新开始」只指向那个按钮，不代按。
 
 
 def _restart(client, message_id="restart_1"):
-    """点草稿菜单上的「重新开始」。"""
-    return _post(client, "重新开始", message_id=message_id).json()
+    """点顶部「重新生成」按钮（designAction=RESTART）。"""
+    return _post(client, "重新生成", message_id=message_id, context={
+        "designAction": "RESTART",
+    }).json()
 
 
 def test_restart_after_draft_ready_resets_the_design_phase(client, monkeypatch):
-    """「重新开始」把设计阶段**落库**复位回「需要生成方案」。
+    """「重新生成」按钮把设计阶段**落库**复位回「需要生成方案」。
 
     工单 #44 的根因就在这里：阶段不复位，这个会话就永远停在
     DRAFT_READY。
@@ -837,7 +879,7 @@ def test_restart_after_draft_ready_resets_the_design_phase(client, monkeypatch):
     钉住四件事：
         1. 响应带复位后的阶段 —— 前端靠它把「确认方案」按钮重新放开；
         2. 阶段是**落库**的，不只是回给前端的一句话；
-        3. 选择锁清掉 —— 这份菜单已经作废；
+        3. 选择锁清掉 —— 旧菜单/锁不能留着挡下一句自由输入；
         4. 方案与版本号原样保留 —— 复位不是删历史。
     """
     model, plan = _plan(client, monkeypatch)
@@ -853,7 +895,7 @@ def test_restart_after_draft_ready_resets_the_design_phase(client, monkeypatch):
     assert stored["designPhase"] == "PLAN_NEEDED"
     detail = client.get("/api/sessions/sess_tpl_1").json()
     assert detail["snapshot"]["designPhase"] == "PLAN_NEEDED"
-    # 选择锁清掉：菜单作废，锁不能留着挡下一句自由输入。
+    # 选择锁清掉：复位之后不能有旧锁挡下一句自由输入。
     assert detail["pendingChoice"] is None
     # 方案与版本号保留：复位不是删历史。
     assert stored["reportPlan"]["id"] == plan["id"]
@@ -862,11 +904,35 @@ def test_restart_after_draft_ready_resets_the_design_phase(client, monkeypatch):
     assert len(model.calls) == 1
 
 
+def test_chat_restart_wording_points_at_the_regenerate_button(client, monkeypatch):
+    """聊天里的「重新开始」只**指按钮**：不代按、不复位、草稿原样保留。
+
+    20261123 重构 05 §1：重新生成本身由顶部按钮触发，服务端复位在按钮
+    那条路里做（作废候选/排队/旧菜单）；聊天不代按，也不把设计阶段复位。
+    """
+    model, plan = _plan(client, monkeypatch)
+    confirmed = _confirm_plan(client, plan)
+    draft = confirmed["domainObjects"]["reportDefinitionDraft"]
+
+    restarted = _post(client, "重新开始", message_id="chat_restart").json()
+
+    assert restarted["error"] is None
+    assert restarted["state"] == "USER_EDITING_TEMPLATE"
+    assert restarted["uiActions"] == ["template_editing", "prompt_regenerate_button"]
+    assert "重新生成" in restarted["reply"]
+    # 阶段没有被动过：仍然是草稿就绪。
+    stored = report_design_service.repository.load("sess_tpl_1")
+    assert stored["designPhase"] == "DRAFT_READY"
+    assert stored["definitionDraft"] == draft
+    # 这一轮没有调模型。
+    assert len(model.calls) == 1
+
+
 def test_restart_after_draft_ready_returns_to_the_text_plan_flow(client, monkeypatch):
     """复位后下一句需求**回到**「文字方案 → 确认方案」链路。
 
-    这是 #44 的用户可见症状：复位前这句需求掉出设计流 —— 走的是旧流程，
-    拿不到新的文字方案。
+    这是 #44 的用户可见症状：复位前这句需求掉出设计流 —— 拿不到新的
+    文字方案。
 
     钉住：阶段回到「待确认方案」；新方案与旧方案**同 id、版本号 +1**
     （方案血缘不断，但版本标识与旧方案不同）；模型确实被调了；旧草稿

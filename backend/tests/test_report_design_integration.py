@@ -560,7 +560,8 @@ def test_confirm_plan_does_not_trigger_save_or_data(client, monkeypatch):
     """确认方案要出草稿，但**不**接旧的保存 / 出数链路。
 
     工单 #36 起：确认方案在**一次操作**内生成模板结构、转换成报表草稿，
-    对外落点是「草稿就绪 + 等待用户确认」。
+    对外落点是「草稿就绪 + 进入用户编辑态」（20261123 重构：草稿生成后
+    直接 ``USER_EDITING_TEMPLATE``，不再有「等待用户确认」中间态）。
     仍然明确**不**接旧的「确认报表」链路：不保存草稿、不预览、不推进运行。
     """
     install_model(monkeypatch, RecordingModel(_candidate()))
@@ -584,7 +585,8 @@ def test_confirm_plan_does_not_trigger_save_or_data(client, monkeypatch):
     assert payload["domainObjects"].get("reportDefinitionDraft") is not None
     assert payload["domainObjects"].get("reportRunPreview") is None
     assert payload["designPhase"] == "DRAFT_READY"
-    assert payload["state"] == "WAITING_USER_CONFIRM"
+    # 草稿生成后直接进入用户编辑态（20261123 重构：不再有 WAITING_USER_CONFIRM）。
+    assert payload["state"] == "USER_EDITING_TEMPLATE"
     # 模板绑定的就是确认的那一版方案
     template = payload["domainObjects"]["templateDesign"]
     assert template["planId"] == plan["id"]
@@ -606,8 +608,11 @@ def test_confirm_plan_does_not_trigger_save_or_data(client, monkeypatch):
         assert f"{len(bound)} 个区域已绑定指标" in payload["reply"]
         assert "示意数值" in payload["reply"]
     if placeholders:
-        assert f"{len(placeholders)} 个区域的能力尚未接通" in payload["reply"]
-        assert "能力待接通" in payload["reply"]
+        # 模拟模式下占位区域照常出模拟示意数据（ADR 0004 口径反转）：
+        # 这类占位不再按「能力尚未接通」计数，回复只如实说明用
+        # 模拟业务数据渲染（前面已断言），且不谎称能力缺失。
+        assert "能力尚未接通" not in payload["reply"]
+        assert "能力待接通" not in payload["reply"]
 
 
 def test_confirm_plan_reply_says_bound_regions_are_not_fetched_yet(client, monkeypatch):

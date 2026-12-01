@@ -135,7 +135,16 @@ class ParamContract:
             }
             schema["additionalProperties"] = False
         elif self.type == "object":
-            schema["additionalProperties"] = False
+            # **自由对象**（内部形状由能力自己校验）：必须写
+            # ``additionalProperties: true``。
+            #
+            # 写 ``false`` 等于告诉模型「这个对象一个键都不能有」——
+            # 它照着做就会交上来一个空对象，或者干脆把键塞到别处。
+            # 现场实证（第三批）：``SET_CONDITIONAL_STYLE`` 的 ``rule`` 是
+            # 自由对象，目录里却渲染成 ``additionalProperties: false``，
+            # 模型因此把规则写成扁平形状（``condition.fieldRef`` +
+            # ``condition.value``），试做连续失败、预算耗尽。
+            schema["additionalProperties"] = True if self.free_form else False
         if self.type == "array":
             schema["items"] = (
                 {"type": self.items_type or "object"}

@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>验收状态切换 · AI 报表</title>
+<script src="./vendor/tailwindcss.js?v=20261103-vendor1"></script>
+<script src="./vendor/iconify-icon.min.js?v=20261103-vendor1"></script>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+</style>
+</head>
+<body class="min-h-screen bg-slate-100 text-slate-800">
+
+<!-- ===== 顶部 ===== -->
+<header class="h-14 bg-[#0d1f3a] flex items-center gap-4 px-6">
+  <a id="acc-back" class="w-8 h-8 shrink-0 rounded-lg border border-slate-600/60 flex items-center justify-center text-slate-300 hover:bg-white/10" href="./workbench.html" title="回到工作台">
+    <iconify-icon class="text-base" icon="mdi:arrow-left"></iconify-icon>
+  </a>
+  <div class="flex items-center gap-2">
+    <div class="w-8 h-8 rounded-lg bg-amber-500 flex items-center justify-center">
+      <iconify-icon class="text-white text-lg" icon="mdi:tune-variant"></iconify-icon>
+    </div>
+    <span class="text-white font-semibold tracking-wide">验收状态切换</span>
+  </div>
+  <span class="text-[11px] text-amber-200/90 border border-amber-400/30 bg-amber-400/10 rounded px-2 py-0.5">
+    仅测试环境 · 只改隔离载荷与运行参数
+  </span>
+</header>
+
+<main class="max-w-4xl mx-auto px-6 py-6 space-y-5">
+
+  <!-- ===== 说明 ===== -->
+  <section class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+    <h2 class="text-sm font-semibold text-slate-900">这是什么</h2>
+    <p class="mt-1.5 text-[11px] text-slate-600 leading-relaxed">
+      这里是<b class="font-medium text-slate-800">第三批验收专用</b>的运行状态切换入口：它只切换
+      <b class="font-medium text-slate-800">隔离测试载荷</b>（某个区域无记录 / 取数失败 / 值为空）与
+      <b class="font-medium text-slate-800">运行参数当前值</b>（如「显示趋势」true / false）。
+      草稿 ID、定义版本、已接受规则与撤销历史<b class="font-medium text-slate-800">一个字节都不改</b>，
+      切换<b class="font-medium text-slate-800">不是</b>一次业务编辑，因此不是撤销单位。
+    </p>
+    <p class="mt-1.5 text-[11px] text-slate-500 leading-relaxed">
+      切换后请点下方「回到工作台并刷新」，页面会重新按当前定义与运行状态生成载荷。
+    </p>
+  </section>
+
+  <!-- ===== 草稿选择 ===== -->
+  <section class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+    <h2 class="text-sm font-semibold text-slate-900">1. 选择验收草稿</h2>
+    <div class="mt-3 flex items-center gap-2">
+      <select id="acc-draft" class="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm outline-none focus:border-blue-400 focus:ring-1 focus:ring-blue-100">
+        <option value="">— 正在扫描验收草稿 …</option>
+      </select>
+      <button id="acc-reload" type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50">重新扫描</button>
+    </div>
+    <p id="acc-draft-hint" class="mt-2 text-[11px] text-slate-500"></p>
+  </section>
+
+  <!-- ===== 状态切换 ===== -->
+  <section id="acc-panel" class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm hidden">
+    <div class="flex items-center gap-2">
+      <h2 class="text-sm font-semibold text-slate-900">2. 切换运行状态</h2>
+      <span id="acc-session" class="ml-auto text-[11px] text-slate-500 mono"></span>
+    </div>
+
+    <!-- 区域模式 -->
+    <div class="mt-4">
+      <div class="text-[11px] font-medium text-slate-700 mb-2">区域取数状态</div>
+      <div id="acc-regions" class="space-y-2"></div>
+    </div>
+
+    <!-- 参数 -->
+    <div class="mt-5">
+      <div class="text-[11px] font-medium text-slate-700 mb-2">运行参数当前值</div>
+      <div id="acc-params" class="space-y-2"></div>
+    </div>
+
+    <!-- 窗口与质量 -->
+    <div class="mt-5">
+      <div class="text-[11px] font-medium text-slate-700 mb-2">窗口与质量</div>
+      <div id="acc-window" class="space-y-2"></div>
+    </div>
+
+    <!-- 值覆盖 -->
+    <div class="mt-5">
+      <div class="text-[11px] font-medium text-slate-700 mb-2">样例值覆盖（只改隔离载荷）</div>
+      <div id="acc-values" class="space-y-2"></div>
+    </div>
+
+    <!-- 操作 -->
+    <div class="mt-6 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-4">
+      <button id="acc-apply" type="button" class="rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium px-4 py-2">应用并重新生成载荷</button>
+      <button id="acc-reset" type="button" class="rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-700 hover:bg-slate-50">恢复正常样例</button>
+      <a id="acc-to-workbench" class="rounded-lg border border-blue-300 bg-blue-50 text-blue-800 text-xs font-medium px-3 py-2 hover:bg-blue-100" href="./workbench.html">回到工作台并刷新</a>
+      <span id="acc-status" class="ml-auto text-[11px] text-slate-500"></span>
+    </div>
+  </section>
+
+  <!-- ===== 当前状态 ===== -->
+  <section id="acc-current" class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm hidden">
+    <h2 class="text-sm font-semibold text-slate-900">3. 当前生效的运行状态</h2>
+    <pre id="acc-current-json" class="mt-3 mono text-[11px] leading-relaxed bg-slate-50 border border-slate-200 rounded-lg p-3 overflow-auto max-h-72"></pre>
+  </section>
+
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var API_BASE = "";
+
+  // 区域清单：id → 展示名 + 可选模式（与后端验收档案一致）。
+  var REGIONS = [
+    { id: "region_b3_online_rate", name: "在线率（指标卡）", modes: ["normal", "null", "failed", "empty"] },
+    { id: "region_b3_energy_detail", name: "设备耗电明细（表格）", modes: ["normal", "empty", "failed"] },
+    { id: "region_b3_energy_rank", name: "设备耗电排名（柱状图）", modes: ["normal", "empty", "failed"] },
+    { id: "region_b3_energy_trend", name: "耗电趋势（折线图）", modes: ["normal", "empty", "failed"] },
+    { id: "region_b3_anomaly_note", name: "异常说明（文字）", modes: ["normal", "empty", "failed"] },
+    { id: "region_b3_status_check", name: "状态检查表（表格）", modes: ["normal", "empty", "failed"] },
+    { id: "region_b3_zero_check", name: "零值检查（指标卡）", modes: ["normal", "null", "failed", "empty"] },
+    { id: "region_b3_data_quality", name: "数据质量（质量区）", modes: ["normal"] }
+  ];
+
+  var MODE_LABEL = {
+    normal: "正常（正常样例）",
+    empty: "无记录（空结果）",
+    failed: "取数失败",
+    null: "有结果但值为空"
+  };
+
+  var PARAMS = [{ name: "showTrend", label: "显示趋势（已有布尔参数）" }];
+
+  // 值覆盖项：id + 可选值 + 含义。
+  var VALUE_OVERRIDES = [
+    { region: "region_b3_anomaly_note", label: "异常说明 · 异常计数", values: [0, 2], note: "第11步：计数 0 → 隐藏；计数 2 → 显示" },
+    { region: "region_b3_energy_detail", label: "设备耗电明细 · 设备C 耗电量", values: [600, 450], note: "X03：改 C 的值，规则不改也应重新求值" }
+  ];
+
+  var state = { draftId: "", sessionId: "", data: null };
+
+  function $(id) { return document.getElementById(id); }
+
+  function toast(msg, bad) {
+    var el = $("acc-status");
+    el.textContent = msg;
+    el.className = "ml-auto text-[11px] " + (bad ? "text-rose-600" : "text-emerald-700");
+    window.clearTimeout(toast._t);
+    toast._t = window.setTimeout(function () { el.textContent = ""; }, 6000);
+  }
+
+  async function api(path, options) {
+    var res = await fetch(API_BASE + path, options || {});
+    var text = await res.text();
+    var data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+    if (!res.ok) {
+      var detail = (data && (data.detail || data.message)) || ("HTTP " + res.status);
+      throw new Error(detail);
+    }
+    return data;
+  }
+
+  function option(value, label, selected) {
+    var o = document.createElement("option");
+    o.value = value;
+    o.textContent = label;
+    if (selected) o.selected = true;
+    return o;
+  }
+
+  /** 扫描全部草稿，探测哪些属于验收命名空间（只有它们的接口不返回 403）。 */
+  async function scanDrafts() {
+    var sel = $("acc-draft");
+    sel.innerHTML = "";
+    var list = [];
+    try {
+      list = await api("/api/drafts");
+    } catch (err) {
+      sel.appendChild(option("", "读取草稿列表失败：" + (err.message || err), true));
+      return;
+    }
+    var found = [];
+    for (var i = 0; i < list.length; i += 1) {
+      var d = list[i];
+      if (!d || !d.draftId) continue;
+      try {
+        await api("/api/acceptance/simulation-state/" + encodeURIComponent(d.draftId));
+        found.push(d);
+      } catch (e) { /* 非验收草稿：接口 403，跳过。 */ }
+    }
+    if (!found.length) {
+      sel.appendChild(option("", "没有找到验收草稿（定义需带 metadata.acceptanceProfile）", true));
+      $("acc-draft-hint").textContent = "";
+      return;
+    }
+    found.sort(function (a, b) { return String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")); });
+    found.forEach(function (d) {
+      sel.appendChild(option(d.draftId, d.name + "（" + d.draftId + "）", false));
+    });
+    var wanted = new URLSearchParams(window.location.search).get("draft");
+    if (wanted && found.some(function (d) { return d.draftId === wanted; })) {
+      sel.value = wanted;
+    }
+    $("acc-draft-hint").textContent = "共找到 " + found.length + " 份验收草稿。切换只改运行状态，不改定义与撤销历史。";
+    await loadState();
+  }
+
+  async function loadState() {
+    var draftId = $("acc-draft").value;
+    if (!draftId) return;
+    try {
+      var data = await api("/api/acceptance/simulation-state/" + encodeURIComponent(draftId));
+      state.draftId = draftId;
+      state.sessionId = data.sessionId || "";
+      state.data = data.state || {};
+      $("acc-session").textContent = "sessionId: " + (data.sessionId || "—");
+      $("acc-to-workbench").href = "./workbench.html?session=" + encodeURIComponent(data.sessionId || "");
+      renderControls();
+      $("acc-current-json").textContent = JSON.stringify(state.data, null, 2);
+      $("acc-current").classList.remove("hidden");
+    } catch (err) {
+      toast("读取运行状态失败：" + (err.message || err), true);
+    }
+  }
+
+  function currentRegionEntry(regionId) {
+    var regions = (state.data && state.data.regions) || {};
+    return regions[regionId] || {};
+  }
+
+  function renderControls() {
+    // 区域模式
+    var box = $("acc-regions");
+    box.innerHTML = "";
+    REGIONS.forEach(function (r) {
+      var entry = currentRegionEntry(r.id);
+      var wrap = document.createElement("div");
+      wrap.className = "flex items-center gap-3 rounded-lg border border-slate-200 px-3 py-2";
+      var label = document.createElement("div");
+      label.className = "text-[11px] text-slate-700 w-48 shrink-0";
+      label.textContent = r.name;
+      var sel = document.createElement("select");
+      sel.className = "flex-1 rounded-md border border-slate-300 px-2 py-1 text-xs outline-none focus:border-blue-400";
+      sel.setAttribute("data-region", r.id);
+      r.modes.forEach(function (m) {
+        sel.appendChild(option(m, MODE_LABEL[m] || m, (entry.mode || "normal") === m));
+      });
+      wrap.appendChild(label);
+      wrap.appendChild(sel);
+      box.appendChild(wrap);
+    });
+
+    // 参数
+    var pbox = $("acc-params");
+    pbox.innerHTML = "";
+    var params = (state.data && state.data.parameters) || {};
+    PARAMS.forEach(function (p) {
+      var wrap = document.createElement("div");
+      wrap.className = "flex items-center gap-3 rounded-lg border border-slate-200 px-3 py-2";
+      var label = document.createElement("div");
+      label.className = "text-[11px] text-slate-700 w-48 shrink-0";
+      label.textContent = p.label;
+      var sel = document.createElement("select");
+      sel.className = "flex-1 rounded-md border border-slate-300 px-2 py-1 text-xs outline-none focus:border-blue-400";
+      sel.setAttribute("data-param", p.name);
+      var cur = params[p.name] === undefined ? true : params[p.name];
+      sel.appendChild(option("true", "true", cur === true));
+      sel.appendChild(option("false", "false", cur === false));
+      wrap.appendChild(label);
+      wrap.appendChild(sel);
+      pbox.appendChild(wrap);
+    });
+
+    // 窗口与质量
+    var wbox = $("acc-window");
+    wbox.innerHTML = "";
+    var wwrap = document.createElement("div");
+    wwrap.className = "flex items-center gap-3 rounded-lg border border-slate-200 px-3 py-2";
+    var wlabel = document.createElement("div");
+    wlabel.className = "text-[11px] text-slate-700 w-48 shrink-0";
+    wlabel.textContent = "窗口标签与质量事实";
+    var wsel = document.createElement("select");
+    wsel.className = "flex-1 rounded-md border border-slate-300 px-2 py-1 text-xs outline-none focus:border-blue-400";
+    wsel.setAttribute("data-windowquality", "1");
+    var wq = (state.data && state.data.windowQuality) || "known";
+    wsel.appendChild(option("known", "已知（展示真实窗口与质量）", wq !== "unknown"));
+    wsel.appendChild(option("unknown", "未知（显示未知 / 不可用）", wq === "unknown"));
+    wwrap.appendChild(wlabel);
+    wwrap.appendChild(wsel);
+    wbox.appendChild(wwrap);
+
+    // 值覆盖
+    var vbox = $("acc-values");
+    vbox.innerHTML = "";
+    VALUE_OVERRIDES.forEach(function (v) {
+      var entry = currentRegionEntry(v.region);
+      var wrap = document.createElement("div");
+      wrap.className = "flex items-center gap-3 rounded-lg border border-slate-200 px-3 py-2";
+      var label = document.createElement("div");
+      label.className = "text-[11px] text-slate-700 w-48 shrink-0";
+      label.textContent = v.label;
+      var sel = document.createElement("select");
+      sel.className = "flex-1 rounded-md border border-slate-300 px-2 py-1 text-xs outline-none focus:border-blue-400";
+      sel.setAttribute("data-value-region", v.region);
+      var cur = entry.value === undefined ? null : entry.value;
+      sel.appendChild(option("", "跟随正常样例", cur === null || cur === undefined));
+      v.values.forEach(function (val) {
+        sel.appendChild(option(String(val), String(val), cur === val));
+      });
+      var note = document.createElement("div");
+      note.className = "text-[10px] text-slate-400 w-56 shrink-0";
+      note.textContent = v.note;
+      wrap.appendChild(label);
+      wrap.appendChild(sel);
+      wrap.appendChild(note);
+      vbox.appendChild(wrap);
+    });
+  }
+
+  function collectState() {
+    var next = { profile: "batch3_acceptance", parameters: {}, regions: {}, windowQuality: "known" };
+    var regionSelects = document.querySelectorAll("[data-region]");
+    Array.prototype.forEach.call(regionSelects, function (sel) {
+      var id = sel.getAttribute("data-region");
+      var mode = sel.value;
+      var entry = { mode: mode };
+      var valueSel = document.querySelector('[data-value-region="' + id + '"]');
+      if (valueSel && valueSel.value !== "") entry.value = Number(valueSel.value);
+      next.regions[id] = entry;
+    });
+    var paramSelects = document.querySelectorAll("[data-param]");
+    Array.prototype.forEach.call(paramSelects, function (sel) {
+      next.parameters[sel.getAttribute("data-param")] = sel.value === "true";
+    });
+    var wsel = document.querySelector("[data-windowquality]");
+    next.windowQuality = wsel ? wsel.value : "known";
+    return next;
+  }
+
+  async function apply() {
+    if (!state.draftId) { toast("先选一份验收草稿", true); return; }
+    var btn = $("acc-apply");
+    btn.disabled = true;
+    try {
+      var data = await api("/api/acceptance/simulation-state/" + encodeURIComponent(state.draftId), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ state: collectState() })
+      });
+      state.data = data.state || {};
+      $("acc-current-json").textContent = JSON.stringify(state.data, null, 2);
+      toast("已应用。回到工作台刷新即可看到新的载荷。");
+    } catch (err) {
+      toast("应用失败：" + (err.message || err), true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function reset() {
+    if (!state.draftId) { toast("先选一份验收草稿", true); return; }
+    try {
+      var data = await api("/api/acceptance/simulation-state/" + encodeURIComponent(state.draftId), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reset: true })
+      });
+      state.data = data.state || {};
+      renderControls();
+      $("acc-current-json").textContent = JSON.stringify(state.data, null, 2);
+      toast("已恢复正常样例。");
+    } catch (err) {
+      toast("复位失败：" + (err.message || err), true);
+    }
+  }
+
+  $("acc-draft").addEventListener("change", loadState);
+  $("acc-reload").addEventListener("click", scanDrafts);
+  $("acc-apply").addEventListener("click", apply);
+  $("acc-reset").addEventListener("click", reset);
+  $("acc-panel").classList.remove("hidden");
+
+  scanDrafts();
+})();
+</script>
+</body>
+</html>

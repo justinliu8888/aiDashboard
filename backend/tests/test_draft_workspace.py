@@ -366,7 +366,7 @@ def test_task_lifecycle_stop_and_resume(workspace):
     assert task.state == "RUNNING"
     # 检查点**保留**，另外记下「这是第几次续跑、从哪个状态续的」——
     # 续跑失败时要靠它回到可处理的停止现场（契约 0002 §7）。
-    assert set(task.checkpoint) == {"step", "resumeCount", "resumedAt", "resumedFrom"}
+    assert {"step", "resumeCount", "resumedAt", "resumedFrom", "executionNo", "executionToken"} <= set(task.checkpoint)
     assert task.checkpoint["step"] == 2
     assert task.checkpoint["resumeCount"] == 1
     assert task.checkpoint["resumedFrom"] == "STOPPED"

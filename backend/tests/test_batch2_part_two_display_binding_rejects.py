@@ -243,3 +243,87 @@ def test_empty_binding_request_is_rejected():
     assert not result.ok
     reasons = [str(item.get("reason")) for item in result.errors]
     assert any("no_changes" in reason for reason in reasons)
+
+
+# --------------------------------------------------------------------------
+# 现场实证（2026-11-11 从零路线实跑）：模型把操作数写成**对象**
+# --------------------------------------------------------------------------
+#
+# 真实模型有时把 ``operands`` 写成 ``{"item": {"type": "LITERAL",
+# "value": "999999"}}``（对象，不是数组）。协议要求数组；这种写法过去
+# 会**静默失效** —— 校验阶段遍历到的是键名不是操作数，条件被原样写进
+# 定义，却一条都匹配不上（表现：「过滤已设置，但表格还是十行」）。
+#
+# 归一之后：操作数收成数组，纯数字字符串收成数字，条件**真的生效**。
+
+
+def test_operands_written_as_object_are_normalized_to_array():
+    """操作数写成对象 → 收成数组，且数字字符串收成数字。"""
+    result = _set_binding(
+        _draft(),
+        {
+            "presentationFilters": [
+                {
+                    "type": "CONDITION",
+                    "left": {"type": "FIELD", "fieldRef": "energyKwh"},
+                    "operator": "GT",
+                    "operands": {"item": {"type": "LITERAL", "value": "999999"}},
+                }
+            ],
+        },
+    )
+    assert result.ok, result.errors
+    binding = _binding(result.definition)
+    operands = binding["presentationFilters"][0]["operands"]
+    assert isinstance(operands, list), operands
+    assert operands[0]["value"] == 999999, operands
+
+
+def test_single_operand_object_is_normalized_to_array():
+    """操作数写成单个操作数对象（``{"type":..., "value":...}``）→ 收成数组。"""
+    result = _set_binding(
+        _draft(),
+        {
+            "presentationFilters": [
+                {
+                    "type": "CONDITION",
+                    "left": {"type": "FIELD", "fieldRef": "energyKwh"},
+                    "operator": "GT",
+                    "operands": {"type": "LITERAL", "value": 600},
+                }
+            ],
+        },
+    )
+    assert result.ok, result.errors
+    binding = _binding(result.definition)
+    operands = binding["presentationFilters"][0]["operands"]
+    assert isinstance(operands, list), operands
+    assert operands[0]["value"] == 600, operands
+
+
+def test_normalized_filter_actually_filters_rows():
+    """归一后的过滤**真的**把行滤掉（不是只写进定义）。"""
+    from app.services.display_binding_service import apply_presentation_filters
+
+    definition = _draft()
+    result = _set_binding(
+        definition,
+        {
+            "presentationFilters": [
+                {
+                    "type": "CONDITION",
+                    "left": {"type": "FIELD", "fieldRef": "energyKwh"},
+                    "operator": "GT",
+                    "operands": {"item": {"type": "LITERAL", "value": "999999"}},
+                }
+            ],
+        },
+    )
+    assert result.ok, result.errors
+    region = next(r for r in result.definition.regions if r.get("id") == "region_3")
+    rows = [{"energyKwh": 400.0}, {"energyKwh": 900.0}]
+    kept = apply_presentation_filters(
+        rows,
+        (region.get("binding") or {}).get("presentationFilters") or [],
+    )
+    assert kept == [], kept

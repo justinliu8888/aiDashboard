@@ -1,0 +1,92 @@
+/* 第七批：点击交互的样式（只读详情面板 + 返回入口）。
+ *
+ * 前缀 wxi-（workbench interactions），避免与既有样式冲突。
+ */
+
+.wxi-detail {
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #ffffff;
+  padding: 12px 14px;
+}
+
+.wxi-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid #e2e8f0;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+}
+
+.wxi-detail-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.wxi-detail-note {
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 2px;
+}
+
+.wxi-back-btn {
+  font-size: 12px;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  border-radius: 6px;
+  padding: 4px 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.wxi-back-btn:hover {
+  background: #dbeafe;
+  border-color: #93c5fd;
+}
+
+.wxi-back-btn:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 1px;
+}
+
+.wxi-detail-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wxi-detail-row {
+  display: flex;
+  gap: 12px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.wxi-detail-label {
+  color: #64748b;
+  min-width: 88px;
+  flex-shrink: 0;
+}
+
+.wxi-detail-value {
+  color: #0f172a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-all;
+}
+
+.wxi-detail-empty {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.wxi-detail-foot {
+  margin-top: 10px;
+  font-size: 11px;
+  color: #94a3b8;
+  border-top: 1px dashed #e2e8f0;
+  padding-top: 6px;
+}

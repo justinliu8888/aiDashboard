@@ -221,6 +221,32 @@
     return String(component.type || "").toUpperCase() === "CONTAINER";
   }
 
+  /**
+   * 这个区域是不是**重复区**（REPEATER）。
+   *
+   * 重复区自己是一个叶子（它产出一组分好组的载荷），但它**带子模板**：
+   * 子模板在每一组里各渲染一次，**不是**独立的卡片
+   * （与后端 ``report_presentation_service.is_repeater`` 一致）。
+   */
+  function isRepeaterRegion(region) {
+    if (!isPlainObject(region)) return false;
+    const component = isPlainObject(region.component) ? region.component : null;
+    if (!component) return false;
+    return String(component.type || "").toUpperCase() === "REPEATER";
+  }
+
+  /**
+   * 重复区**组内**的排列（协议 ``RepeaterComponent.arrangement``）。
+   *
+   * 重复区不是容器，所以走不了 ``resolveArrangement``（它对非容器返回
+   * null）—— 这里单独读组件上的 arrangement，组内子模板按它排。
+   */
+  function resolveRepeaterArrangement(region) {
+    if (!isPlainObject(region)) return { ...NEUTRAL_ARRANGEMENT };
+    const component = isPlainObject(region.component) ? region.component : {};
+    return normalizeArrangement(component.arrangement, NEUTRAL_ARRANGEMENT);
+  }
+
   // ---------------------------------------------------------------- 排版（arrangement）
 
   /**
@@ -248,11 +274,13 @@
 
   /** gap：{value, unit:"PX"} → 像素整数；非法返回 null。 */
   function resolveGap(raw) {
-    if (!isPlainObject(raw)) return null;
-    const unit = String(raw.unit || "PX").toUpperCase();
-    if (unit !== "PX") return null;
-    const value = clampInt(raw.value, 0, 96);
-    return value;
+    if (isPlainObject(raw)) {
+      const unit = String(raw.unit || "PX").toUpperCase();
+      if (unit !== "PX") return null;
+      return clampInt(raw.value, 0, 96);
+    }
+    // 老定义里也有直接写像素数的：一样认（协议 Length 的简写）。
+    return clampInt(raw, 0, 96);
   }
 
   /**
@@ -287,7 +315,7 @@
         columnSpan: clampInt(raw.columnSpan, 1, 12),
         row: clampInt(raw.row, 1, 96),
         rowSpan: clampInt(raw.rowSpan, 1, 12),
-        minHeight: numberOrNull(raw.minHeight),
+        minHeight: lengthPx(raw.minHeight),
       };
     }
     if (type === "FLOW") {
@@ -296,7 +324,7 @@
         type: "FLOW",
         align: FLOW_ALIGN_CSS[align] ? align : null,
         width: resolveLength(raw.width),
-        minHeight: numberOrNull(raw.minHeight),
+        minHeight: lengthPx(raw.minHeight),
       };
     }
     if (type === "ABSOLUTE") {
@@ -321,6 +349,24 @@
     if (unit === "PX") return { value, unit: "PX" };
     if (unit === "PERCENT") return { value, unit: "PERCENT" };
     return null;
+  }
+
+  /**
+   * 长度 → 像素。
+   *
+   * 服务端把 GRID / FLOW 的 ``minHeight`` 写成**长度对象**
+   * （``{value, unit:"PX"}``，协议 §5.1）—— 直接 ``Number(obj)`` 是 NaN，
+   * 于是高度**从来没生效过**。这里统一读成像素：
+   *   - 长度对象 → 取 ``value``（只认 PX；百分比不能当像素用）；
+   *   - 纯数字 → 照旧（老定义里就有这种写法）。
+   */
+  function lengthPx(raw) {
+    if (isPlainObject(raw)) {
+      const unit = String(raw.unit || "PX").toUpperCase();
+      if (unit !== "PX") return null;
+      return numberOrNull(raw.value);
+    }
+    return numberOrNull(raw);
   }
 
   // ---------------------------------------------------------------- 网格占位与补位
@@ -948,6 +994,7 @@
       placement: resolvePlacement(region),
       hidden: region.hidden === true,
       isContainer: isContainerRegion(region),
+      isRepeater: isRepeaterRegion(region),
       errors: regionErrors(region),
       children: [],
     };
@@ -991,6 +1038,36 @@
       if (isPlainObject(item) && item.regionId === regionId) return item;
     }
     return null;
+  }
+
+  /**
+   * 载荷说这块**不显示**吗 → 这块不进 DOM。
+   *
+   * 两种情况（都来自载荷，不是定义）：
+   *   - ``visibility.visible === false``：条件可见性判定为不显示；
+   *   - 区域 ``status === "EMPTY"`` 且 ``renderPolicy.onEmpty === "HIDE"``：
+   *     没有数据而且策略是「藏起来」。
+   *
+   * **不显示 = 真的不进 DOM**（不是留一张空壳卡）：隐藏掉的那块让出来的位置
+   * 由剩下的块补上（走的是与「定义里隐藏」同一套补位逻辑）。
+   */
+  function leafSuppressedByPayload(node, ctx) {
+    if (!isPlainObject(node) || node.isContainer) return false;
+    const payloadRegion = findPayloadRegion(ctx.payloadRegions || [], node.id);
+    if (!isPlainObject(payloadRegion)) return false;
+    const payload = isPlainObject(payloadRegion.payload) ? payloadRegion.payload : null;
+    if (!payload) return false;
+    const visibility = isPlainObject(payload.visibility) ? payload.visibility : null;
+    if (visibility && visibility.visible === false) return true;
+    const policy = isPlainObject(payload.renderPolicy) ? payload.renderPolicy : null;
+    if (
+      policy &&
+      String(payload.status || "").toUpperCase() === "EMPTY" &&
+      String(policy.onEmpty || "").toUpperCase() === "HIDE"
+    ) {
+      return true;
+    }
+    return false;
   }
 
   /** 定义里标记为复制件的区域 id（契约 §2.2：复制件不参与总计翻倍）。 */
@@ -1219,10 +1296,12 @@
     };
     if (Array.isArray(ctx.groups)) ctx.groups.push(groupState);
 
-    // 先算「哪些子项会进 DOM」：隐藏且没开「显示隐藏内容」的不进。
+    // 先算「哪些子项会进 DOM」：隐藏且没开「显示隐藏内容」的不进；
+    // 载荷判定为不显示的（条件可见性 / 空且策略是隐藏）也不进。
     const visible = [];
     node.children.forEach((child, originalIndex) => {
       if (child.hidden && !ctx.showHidden) return;
+      if (leafSuppressedByPayload(child, ctx)) return;
       visible.push({ child, originalIndex });
     });
     // 隐藏导致补位：有子项被隐藏时，后面的子项要前移、不留空位。
@@ -1321,7 +1400,103 @@
   }
 
   /** 渲染叶子外壳（包住 P0 注入的叶子渲染产物）。 */
-  function renderLeafWrapper(doc, node, ctx, placement) {
+  /**
+   * 重复区一组的名字：分组字段的**原值**。
+   *
+   * 只说服务端给的分组字段值，不拼、不改口径；
+   * 分组字段一个都没有时退回组 key（那也是服务端给的）。
+   */
+  function repeaterGroupLabel(group, groupFields) {
+    if (!isPlainObject(group)) return "";
+    const values = isPlainObject(group.values) ? group.values : {};
+    const parts = (Array.isArray(groupFields) ? groupFields : [])
+      .map(function (field) { return ownString(values[ownString(field)]).trim(); })
+      .filter(Boolean);
+    if (parts.length) return parts.join(" / ");
+    return ownString(group.key).trim();
+  }
+
+  /**
+   * 重复区：按组渲染子模板。
+   *
+   * **组内载荷由服务端按组解析好**（``payload.groups[].children[childId]``）——
+   * 前端只消费，不在浏览器算业务指标、不把缺失当 0、不跨组串值。
+   *
+   * 每组一份子模板；组与组之间的边界靠**分组容器**划出来
+   * （组内排列走重复区自己的 ``arrangement``）。
+   */
+  function renderRepeaterGroups(doc, node, ctx) {
+    const holder = doc.createElement("div");
+    holder.className = "wp-repeater wbc-repeater";
+    holder.setAttribute(MODULE_ATTR, "repeater");
+    holder.setAttribute("data-wbc-repeater", "1");
+
+    // 重复区**自己的标题**（「逐设备概览」）。
+    //
+    // 重复区不是一张卡片（它自己不出内容），但用户得看得见这一块叫什么 ——
+    // 否则报告里只剩下一堆组盒子，不知道是哪一块。
+    const title = doc.createElement("div");
+    title.className = "wp-repeater__title region-name";
+    title.setAttribute("data-wbc-repeater-title", "1");
+    title.textContent = ownString(node.name);
+    holder.appendChild(title);
+
+    const payloadRegion = findPayloadRegion(ctx.payloadRegions, node.id);
+    const payload = isPlainObject(payloadRegion) && isPlainObject(payloadRegion.payload)
+      ? payloadRegion.payload
+      : {};
+    const groups = Array.isArray(payload.groups) ? payload.groups : [];
+    const groupFields = Array.isArray(payload.groupFields) ? payload.groupFields : [];
+    holder.setAttribute("data-group-count", String(groups.length));
+    holder.setAttribute("data-group-fields", groupFields.map(ownString).join(","));
+
+    const arrangement = resolveRepeaterArrangement(node.region);
+
+    groups.forEach(function (group, index) {
+      const groupEl = doc.createElement("section");
+      groupEl.className = "wp-repeater__group wbc-repeater-group";
+      groupEl.setAttribute(MODULE_ATTR, "repeater-group");
+      groupEl.setAttribute("data-wbc-repeater-group", "1");
+      groupEl.setAttribute("data-group-index", String(index));
+      groupEl.setAttribute("data-group-key", ownString(isPlainObject(group) ? group.key : ""));
+      applyArrangementStyle(groupEl, arrangement);
+
+      // 组标签：分组字段的**原值**（不改写、不拼接口径）。
+      // 它只是让人一眼看出「这一组是哪台设备」——
+      // 组内子模板自己也带名字，两个标签各说各的，不是一回事。
+      const groupLabel = repeaterGroupLabel(group, groupFields);
+      if (groupLabel) {
+        const labelEl = doc.createElement("div");
+        labelEl.className = "wbc-repeater-group__label";
+        labelEl.setAttribute("data-wbc-repeater-group-label", "1");
+        labelEl.textContent = groupLabel;
+        groupEl.appendChild(labelEl);
+      }
+
+      const childPayloads = isPlainObject(group) && isPlainObject(group.children) ? group.children : {};
+      node.children.forEach(function (child) {
+        const childPayload = Object.prototype.hasOwnProperty.call(childPayloads, child.id)
+          ? childPayloads[child.id]
+          : null;
+        const childEl = renderLeafWrapper(doc, child, ctx, child.placement, childPayload);
+        if (childEl) groupEl.appendChild(childEl);
+      });
+
+      holder.appendChild(groupEl);
+    });
+
+    if (!groups.length) {
+      // 没有分组：**说实话**，不留空壳。
+      const empty = doc.createElement("div");
+      empty.className = "wbc-diagnostics";
+      empty.setAttribute("data-wbc-repeater-empty", "1");
+      empty.textContent = "重复区没有取到分组数据。";
+      holder.appendChild(empty);
+    }
+    return holder;
+  }
+
+  function renderLeafWrapper(doc, node, ctx, placement, payloadRegionOverride) {
     const wrapper = doc.createElement("div");
     wrapper.setAttribute(MODULE_ATTR, node.hidden ? "hidden-leaf" : "leaf");
     wrapper.setAttribute("data-region-id", node.id);
@@ -1338,7 +1513,24 @@
     // 错误态：区域照常渲染（可交互、可保存），只多一层红框与提示。
     const errorBox = applyErrorState(doc, wrapper, node.errors);
 
-    const payloadRegion = findPayloadRegion(ctx.payloadRegions, node.id);
+    // 重复区：它自己**不画内容** —— 内容是「每组一份」的子模板。
+    // 组内子模板由服务端按组解析好载荷，前端只消费（不在浏览器算业务指标）。
+    if (node.isRepeater) {
+      const produced = renderRepeaterGroups(doc, node, ctx);
+      if (produced && typeof produced.appendChild === "function") {
+        wrapper.appendChild(produced);
+        if (ctx.resolvedTheme && ctx.resolvedTheme.tokens) {
+          neutralizeCardChrome(produced);
+        }
+        applyCardPresentation(produced, style);
+      }
+      if (errorBox) wrapper.appendChild(errorBox);
+      return wrapper;
+    }
+
+    const payloadRegion = payloadRegionOverride !== undefined
+      ? payloadRegionOverride
+      : findPayloadRegion(ctx.payloadRegions, node.id);
     if (typeof ctx.renderLeaf === "function") {
       let produced = null;
       try {
@@ -1589,6 +1781,9 @@
     const visible = [];
     tree.forEach((node, originalIndex) => {
       if (node.hidden && !showHidden) return;
+      // 载荷说这块不显示（条件可见性 / 空且策略是隐藏）→ 不进 DOM，
+      // 让出来的位置由剩下的块补上。
+      if (leafSuppressedByPayload(node, ctx)) return;
       visible.push({ node, originalIndex });
     });
     const needsReflow = visible.length !== tree.length;
@@ -1781,6 +1976,11 @@
     duplicateRegionIds,
     findPayloadRegion,
     isContainerRegion,
+    isRepeaterRegion,
+    resolveRepeaterArrangement,
+    // ---- 长度（接线与测试用）----
+    resolveLength,
+    lengthPx,
     // ---- 定位 / 占位 / 补位（接线与测试用）----
     gridSlotOf,
     isAutoDerivedSlot,

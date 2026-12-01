@@ -115,6 +115,27 @@ def _ops(*, level_kind="PIE", region_kind="PIE"):
     ]
 
 
+def _browse_for(operations):
+    """按新版提交契约先展开能力树：本轮要用的操作都过一遍参数契约。"""
+    from app.tools.browse_edit_capabilities_tool import run as browse
+
+    names: set[str] = set()
+    for step in operations or []:
+        op = str((step or {}).get("op") or "").strip().upper()
+        names.add(op)
+        if op == "SET_PRESENTATION":
+            for sub in ((step or {}).get("params") or {}).get("operations") or []:
+                sub_op = str((sub or {}).get("op") or "").strip().upper()
+                if sub_op:
+                    names.add(f"SET_PRESENTATION:{sub_op}")
+    for name in sorted(names):
+        if ":" in name:
+            browse(branchId="SET_PRESENTATION")
+            browse(op=name.split(":", 1)[1])
+        else:
+            browse(op=name)
+
+
 class _CapabilityStubAgent:
     """桩 Agent：按能力格式提交一份操作清单。
 
@@ -143,6 +164,8 @@ class _CapabilityStubAgent:
         bind_tool_context(self._tool_context(request))
         bind_submission()
         try:
+            # 20261123 重构：提交前必须先展开能力树（分支核对）。
+            _browse_for(self.operations)
             result = registry.get_runner("submit_edit_plan")(
                 operations=self.operations,
                 originalRequest=request.message,
@@ -294,20 +317,35 @@ def test_followup_updates_candidate_and_invalidates_the_old_one(
     old_plan_id = first["domainObjects"]["pendingEditPlan"]["planId"]
     assert session_service.load_pending_plan("conv_test") is not None
 
-    # 第二轮：同一件事的补充 → 桩 Agent 交一份**新**清单（两张都改成饼图）。
-    stub = install_stub(_ops(level_kind="PIE", region_kind="PIE"))
+    # 第二轮：聊天里另提一句 → **拒绝**（20261130 第二次手动验收 03：
+    # 有效候选锁住普通聊天，不再排队接新需求 —— 纠正走卡上的两行纠正）。
     followup = post_chat(
         "两张都使用饼图",
         state="USER_EDITING_TEMPLATE",
         snapshots=_snap(draft),
     ).json()
+    assert followup["error"]["code"] == "EDIT_CARD_PENDING"
+    assert "请先处理上方的修改卡" in followup["reply"]
+    assert session_service.list_queued_requests("conv_test") == []
+    pending = session_service.load_pending_plan("conv_test")
+    assert pending is not None and pending.planId == old_plan_id, "原候选不受影响"
+
+    # 第三轮：卡上的「怎么改」纠正 → 同一事项更新，旧候选失效。
+    stub = install_stub(_ops(level_kind="PIE", region_kind="PIE"))
+    corrected = post_chat(
+        "纠正改法：两张都使用饼图",
+        state="USER_EDITING_TEMPLATE",
+        snapshots=_snap(draft),
+        correctionChange="两张都使用饼图",
+        pendingPlanId=old_plan_id,
+    ).json()
 
     pending = session_service.load_pending_plan("conv_test")
     assert pending is not None
     assert pending.planId != old_plan_id, "纠正后旧候选必须失效"
-    assert followup["domainObjects"]["pendingEditPlan"]["planId"] != old_plan_id
+    assert corrected["domainObjects"]["pendingEditPlan"]["planId"] != old_plan_id
     # 草稿仍然没动（还没接受）。
-    assert followup["domainObjects"]["reportDefinitionDraft"]["metadata"]["revision"] == 3
+    assert corrected["domainObjects"]["reportDefinitionDraft"]["metadata"]["revision"] == 3
 
 
 def test_cross_session_candidate_cannot_be_accepted(client, draft, install_stub):

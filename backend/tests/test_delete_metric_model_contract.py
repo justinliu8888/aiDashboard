@@ -25,6 +25,7 @@ from app.services.template_edit_engine import template_edit_engine
 from app.tools.schemas import EditPlanPayload
 from app.tools.submit_edit_plan_tool import run as submit_edit_plan
 from app.tools.submission import bind_submission, take_submission
+from app.services.session_service import session_service
 from app.tools.context import ToolScope
 
 SCOPE = ToolScope(
@@ -83,30 +84,61 @@ def test_tool_schema_exposes_the_delete_metric_intent():
     }
 
 
-def test_model_tool_accepts_a_delete_metric_payload():
-    """模型按同一份契约提交 DELETE_METRIC —— 工具这一关就放行。"""
-    bind_submission()
-    result = submit_edit_plan(
-        intent="DELETE_METRIC",
-        target={"regionId": REGION_ID, "matchedText": REGION_NAME, "confidence": 0.9},
-        operation={
-            "deleteMetrics": [{
-                "metricKey": "metric.power.section_total_2",
-                "simulatedId": "simulated.section_total.2",
-                "label": "实时功率",
-            }],
-            "baseDefinitionRevision": 0,
-        },
-        confidence=0.9,
-        summary="在「核心运行指标总览」里删掉指标「实时功率」。",
-    )
+def test_model_tool_accepts_a_delete_metric_payload(definition):
+    """模型按同一份契约提交 DELETE_METRICS —— 工具这一关就放行。
 
-    assert result["accepted"] is True
+    20261123 重构：统一 operations 格式（op/target/params）；旧的一步一
+    意图提交（intent=DELETE_METRIC + operation.deleteMetrics）已停止受理。
+    """
+    from app.services.session_context import set_session_key
+    from app.tools.context import ToolContext, bind_tool_context, clear_tool_context
+
+    # 修改事项要写进会话快照 → 需要一条真实会话与工具上下文。
+    session_service._repo.upsert_session(
+        session_id="sess_delete_metric_contract",
+        state="USER_EDITING_TEMPLATE", snapshot={},
+    )
+    set_session_key("sess_delete_metric_contract")
+    bind_tool_context(ToolContext(
+        state="USER_EDITING_TEMPLATE",
+        subject_ref="machine_room",
+        subject_id="room_a",
+        project_id="project_001",
+        selected_region_id="",
+        base_definition_revision=0,
+        definition=definition,
+        policy=None,
+    ))
+    # 20261123 重构 04：提交前必须先展开要用的操作。
+    from app.tools.browse_edit_capabilities_tool import run as browse
+
+    browse(op="DELETE_METRICS")
+    bind_submission()
+    try:
+        result = submit_edit_plan(
+            operations=[{
+                "op": "DELETE_METRICS",
+                "target": {"regionId": REGION_ID},
+                "params": {
+                    "deleteMetrics": [{
+                        "metricKey": "metric.power.section_total_2",
+                        "simulatedId": "simulated.section_total.2",
+                        "label": "实时功率",
+                    }],
+                },
+            }],
+            originalRequest="核心运行指标总览删除实时功率这个指标",
+        )
+    finally:
+        clear_tool_context()
+
+    assert result["accepted"] is True, result
     payload = (take_submission() or {})["payload"]
-    assert payload["intent"] == "DELETE_METRIC"
-    operation = payload["operation"]
-    assert operation["deleteMetrics"][0]["metricKey"] == "metric.power.section_total_2"
-    assert operation["deleteMetrics"][0]["label"] == "实时功率"
+    steps = [step for step in payload["operations"] if str(step.get("op") or "").strip()]
+    assert steps[0]["op"] == "DELETE_METRICS"
+    deletion = steps[0]["params"]["deleteMetrics"][0]
+    assert deletion["metricKey"] == "metric.power.section_total_2"
+    assert deletion["label"] == "实时功率"
 
 
 # --------------------------------------------------------------------------
@@ -299,8 +331,8 @@ def test_prompt_tells_the_model_about_metric_deletion():
     ).read_text(encoding="utf-8")
 
     flat = "".join(prompt.split())
-    assert "DELETE_METRIC" in prompt
-    assert "deleteMetrics" in prompt
-    # 明确写了「卡片本身保留」与「不要回退成删整张卡片」。
-    assert "卡片本身保留" in flat
-    assert "不要回退成删整张卡片" in flat
+    # 20261123 重构：提示词改成 operations 口径（op=DELETE_METRICS）。
+    assert "DELETE_METRICS" in prompt
+    # 明确写了「删指标 ≠ 删卡片」「卡片保留」。
+    assert "删指标≠删卡片" in flat
+    assert "卡片保留" in flat

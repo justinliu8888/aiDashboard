@@ -75,7 +75,12 @@ def _region_summary(region: dict[str, Any]) -> dict[str, Any]:
 
 
 def _public_pending_plan(raw: Any) -> dict[str, Any] | None:
-    """待确认修改计划的公开摘要：只留展示字段，执行计划和授权范围留在服务端。"""
+    """待确认修改计划的公开摘要：只留展示字段，执行计划和授权范围留在服务端。
+
+    **草稿身份**（draftId / workspaceRevision / basisFingerprint）也公开：
+    页面拿它与当前工作区身份 / 版本比对，判断这张卡还能不能确认
+    （版本与候选确认共用链路；刷新恢复的卡走同一套字段）。
+    """
     if not isinstance(raw, dict):
         return None
     return {
@@ -83,6 +88,7 @@ def _public_pending_plan(raw: Any) -> dict[str, Any] | None:
         for key in (
             "planId", "draftRevision", "targetRegionId",
             "operations", "summary", "createdAt",
+            "draftId", "workspaceRevision", "basisFingerprint",
         )
         if key in raw
     }
@@ -168,39 +174,77 @@ class SessionFactService:
         snapshot = dict(record.snapshot or {})
         stage = record.state or None
 
+        # **统一读取**（版本与候选确认共用链路）：会话**绑定草稿**时，
+        # 「当前草稿」的定义 / 区域 / 版本以工作区一次一致性读取为准 ——
+        # 会话阶段、保存版本、历史校验、运行记录仍各读原有来源。
+        # 绑定但读不到 → 如实报「读不到」，不当成没有。
+        draft_unreadable = False
+        bound_definition: ReportDefinitionDraft | None = None
+        bound_revision: int | None = None
+        try:
+            from app.services.edit_item_service import read_bound_draft
+
+            bound = read_bound_draft(session_id)
+        except Exception:
+            bound = None
+            draft_unreadable = True
+        else:
+            if bound is not None:
+                bound_definition = bound.definition
+                bound_revision = int(bound.revision)
+
         draft: DraftFacts | None = None
-        raw_definition = snapshot.get("definition")
-        if isinstance(raw_definition, dict):
-            try:
-                definition = ReportDefinitionDraft.model_validate(raw_definition)
-            except ValidationError as exc:
-                # 校验错误的消息里带着**出错的字段值**（可能是用户原话与模型
-                # 原文）—— 不进日志（#61）。只留原因类型与调用栈。
-                logger.warning(
-                    "[session_fact] 服务端草稿无法解析 sessionId=%s errorType=%s",
-                    session_id,
-                    type(exc).__name__,
-                    exc_info=(type(exc), None, exc.__traceback__),
-                )
-                return SessionFacts(
-                    status=FactStatus.UNAVAILABLE,
-                    sessionExists=True,
-                    businessStage=stage,
-                    draft=DraftFacts(
+        if draft_unreadable:
+            draft = DraftFacts(
+                status=FactStatus.UNAVAILABLE,
+                exists=False,
+                source="workspace",
+            )
+        else:
+            raw_definition = snapshot.get("definition")
+            if bound_definition is not None:
+                try:
+                    definition = bound_definition
+                    draft = self._build_draft(
+                        definition, stage, snapshot, revision=bound_revision
+                    )
+                except ValidationError:
+                    draft = DraftFacts(
                         status=FactStatus.UNAVAILABLE,
                         exists=False,
-                        source="server_session",
-                    ),
-                    reason="服务端保存的报表草稿无法解析，暂时无法确认草稿内容",
+                        source="workspace",
+                    )
+            elif isinstance(raw_definition, dict):
+                try:
+                    definition = ReportDefinitionDraft.model_validate(raw_definition)
+                except ValidationError as exc:
+                    # 校验错误的消息里带着**出错的字段值**（可能是用户原话与模型
+                    # 原文）—— 不进日志（#61）。只留原因类型与调用栈。
+                    logger.warning(
+                        "[session_fact] 服务端草稿无法解析 sessionId=%s errorType=%s",
+                        session_id,
+                        type(exc).__name__,
+                        exc_info=(type(exc), None, exc.__traceback__),
+                    )
+                    return SessionFacts(
+                        status=FactStatus.UNAVAILABLE,
+                        sessionExists=True,
+                        businessStage=stage,
+                        draft=DraftFacts(
+                            status=FactStatus.UNAVAILABLE,
+                            exists=False,
+                            source="server_session",
+                        ),
+                        reason="服务端保存的报表草稿无法解析，暂时无法确认草稿内容",
+                    )
+                draft = self._build_draft(definition, stage, snapshot)
+            else:
+                # 会话记录读到了，里面确实没有草稿：这是「确认没有」，不是读不到。
+                draft = DraftFacts(
+                    status=FactStatus.ABSENT,
+                    exists=False,
+                    source="server_session",
                 )
-            draft = self._build_draft(definition, stage, snapshot)
-        else:
-            # 会话记录读到了，里面确实没有草稿：这是「确认没有」，不是读不到。
-            draft = DraftFacts(
-                status=FactStatus.ABSENT,
-                exists=False,
-                source="server_session",
-            )
 
         pending_plan = _public_pending_plan(record.pendingEditPlan) or (
             _public_pending_plan(snapshot.get("pendingPlan"))
@@ -264,7 +308,11 @@ class SessionFactService:
 
     @staticmethod
     def _build_draft(
-        definition: ReportDefinitionDraft, stage: str | None, snapshot: dict[str, Any]
+        definition: ReportDefinitionDraft,
+        stage: str | None,
+        snapshot: dict[str, Any],
+        *,
+        revision: int | None = None,
     ) -> DraftFacts:
         regions = definition.regions or []
         metadata = definition.metadata or {}
@@ -273,7 +321,10 @@ class SessionFactService:
             status=FactStatus.FOUND,
             exists=True,
             reportName=str(metadata.get("name") or ""),
-            revision=int(metadata.get("revision") or 0),
+            # **工作区编辑版本**优先（统一读取链）：快照里的
+            # ``metadata.revision`` 是页面展示戳，与工作区编辑版本是
+            # 两个口径 —— 绑定草稿时以工作区的那个数为准。
+            revision=int(revision if revision is not None else (metadata.get("revision") or 0)),
             regionCount=len(regions),
             regions=[_region_summary(region) for region in regions],
             pendingSteps=list(_STAGE_PENDING_STEPS.get(stage or "", [])),

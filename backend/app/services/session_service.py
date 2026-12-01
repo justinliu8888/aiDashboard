@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import uuid
 from datetime import datetime
@@ -255,6 +256,154 @@ def _persisted_response_payload(response: AgentResponse) -> dict[str, Any]:
             {"previewContext": context} if isinstance(context, dict) else None
         )
     return payload
+
+
+# --------------------------------------------------------------------------
+# 跨轮方案选项（20261130 第二次手动验收 05）
+# --------------------------------------------------------------------------
+
+#: 「方案1 / 方案 2 / 方案一」这类编号写法。
+_PLAN_NUMBER_PATTERN = re.compile(r"方案\s*([0-9０-９]+|[一二三四五六七八九十]+)")
+#: 中文数字 → 阿拉伯数字（编号解析共用一份）。
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+#: 白名单问题卡：它们给出的**可选项**是给用户挑的方案/建议（拿得到
+#: 结构化选项）。确认卡（``pending_edit_plan_confirm``）与各流程菜单
+#: **不在**这里 —— 那些是 ``pending_choice`` 交互锁的职责，不是方案选项。
+_PLAN_OPTION_QUESTION_IDS = frozenset({
+    "chitchat_suggestions",
+    "context_suggestions",
+    "template_edit_clarification",
+    "plan_option_clarification",
+})
+
+
+def normalize_plan_number(raw: str) -> int | None:
+    """「2 / ２ / 二」→ 2；认不出返回 ``None``。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    for index, wide in enumerate("０１２３４５６７８９"):
+        text = text.replace(wide, str(index))
+    if text.isdigit():
+        return int(text)
+    return _CN_DIGITS.get(text)
+
+
+def _parse_plan_sections(reply: str) -> list[str]:
+    """从回复正文里拆「方案N：…」的分段（每段保留到下一个方案前）。"""
+    matches = list(_PLAN_NUMBER_PATTERN.finditer(reply))
+    if len(matches) < 2:
+        # 只出现一次「方案」多半是行文里的普通引用，不是一组选项。
+        return []
+    sections: list[str] = []
+    for index, match in enumerate(matches):
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(reply)
+        body = reply[start:end].strip(" \t\n：:、，,。;；")
+        if not body:
+            continue
+        sections.append(f"方案{match.group(1)}：{body}")
+    return sections
+
+
+def _match_region_ids(text: str, definition: Any) -> list[str]:
+    """选项文本里点到的**草稿对象**（卡片名出现在文本里的区域 id）。"""
+    regions = getattr(definition, "regions", None) or []
+    ids: list[str] = []
+    for region in regions:
+        if not isinstance(region, dict):
+            continue
+        name = str(region.get("name") or "").strip()
+        region_id = str(region.get("id") or "").strip()
+        if name and region_id and name in text and region_id not in ids:
+            ids.append(region_id)
+    return ids
+
+
+def extract_plan_options(response: AgentResponse, definition: Any) -> dict[str, Any] | None:
+    """这轮答复里**实际展示给用户**的编号方案选项（05 整改 1）。
+
+    来源（按优先级）：
+    1. ``debug.suggestions``（编辑 / 查询答复的建议清单 —— 完整含义）；
+    2. 白名单问题卡的结构化选项；
+    3. 回复正文里「方案N：…」的分段。
+
+    编号以**实际展示**为准：文本自带「方案N」按它编号；否则按展示顺序
+    1..n。每组选项记录来源轮次（``sourceMessageId`` 由 ``record_turn``
+    补上）、完整含义、相关草稿对象，以及判断有效性的草稿上下文。
+    """
+    debug = response.debug or {}
+    raw_items: list[str] = []
+    suggestions = debug.get("suggestions")
+    if isinstance(suggestions, list):
+        raw_items = [str(item or "").strip() for item in suggestions
+                     if str(item or "").strip()]
+    if not raw_items:
+        for question in response.questions or []:
+            if question is None:
+                continue
+            if str(question.id or "") not in _PLAN_OPTION_QUESTION_IDS:
+                continue
+            labels = [
+                str(option.label or option.value or "").strip()
+                for option in (question.options or [])
+            ]
+            raw_items = [label for label in labels if label]
+            break
+    numbered_in_text = False
+    if not raw_items:
+        raw_items = _parse_plan_sections(str(response.reply or ""))
+        numbered_in_text = bool(raw_items)
+    if not raw_items:
+        return None
+    options: list[dict[str, Any]] = []
+    used_numbers: set[int] = set()
+    for position, text in enumerate(raw_items, start=1):
+        number: int | None = None
+        if numbered_in_text:
+            head = _PLAN_NUMBER_PATTERN.search(text[:16])
+            if head is not None:
+                number = normalize_plan_number(head.group(1))
+        if number is None or number in used_numbers:
+            number = position
+        used_numbers.add(number)
+        options.append({
+            "number": number,
+            "text": text,
+            "regionIds": _match_region_ids(text, definition),
+        })
+    options.sort(key=lambda item: int(item["number"]))
+    return {
+        "createdAt": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "sourceMessageId": "",
+        "draftId": "",
+        "workspaceRevision": None,
+        "basisFingerprint": "",
+        "options": options,
+    }
+
+
+def _definition_content_fingerprint(definition: Any) -> str:
+    """定义的**内容指纹**（排除版本号）—— 方案选项有效性判断用。
+
+    算法只有一份（``edit_item_service.definition_fingerprint``，统一读取
+    链共用）；这里懒加载避免模块环。
+    """
+    if definition is None:
+        return ""
+    try:
+        from app.schemas.report_definition import ReportDefinitionDraft
+        from app.services.edit_item_service import definition_fingerprint
+
+        if isinstance(definition, ReportDefinitionDraft):
+            return definition_fingerprint(definition)
+        return definition_fingerprint(
+            ReportDefinitionDraft.model_validate(definition)
+        )
+    except Exception:  # noqa: BLE001 — 指纹算不出按空处理（有效性退回版本比对）
+        return ""
 
 
 def resolve_placeholders(definition: dict[str, Any]) -> dict[str, Any]:
@@ -566,6 +715,14 @@ class SessionService:
                 payload=_persisted_response_payload(response),
                 clientMsgId=self._reply_msg_id(client_msg_id),
             )
+            # 方案选项的**来源轮次**（05）：快照里的选项组要能回答
+            # 「这是哪一轮助手答复给的」。消息已落库、快照还没组 —— 把
+            # 来源消息 id 先写进 debug，`_build_snapshot` 取用（草稿上下文
+            # 由 `_build_snapshot` 从本轮定义直接取，口径与展示一致）。
+            if response.debug is not None:
+                response.debug["planOptionsSourceMessageId"] = str(
+                    getattr(assistant_message, "id", "") or ""
+                )
             if target is not None:
                 self._fill_feedback_message_ref(
                     self._repo.conn, target, getattr(assistant_message, "id", None)
@@ -1229,6 +1386,36 @@ class SessionService:
         if previous_draft_id:
             snapshot[DRAFT_ID_KEY] = previous_draft_id
 
+        # 排队中的修改要求（20261123 重构 01）：由专用的入队/出队方法维护，
+        # 快照重建**原样保留** —— 不在这里增删，否则每轮落库都会把队列清掉。
+        previous_queue = (previous_snapshot or {}).get(SessionService.QUEUE_KEY)
+        if isinstance(previous_queue, list) and previous_queue:
+            snapshot[SessionService.QUEUE_KEY] = previous_queue
+
+        # 跨轮方案选项（20261130 第二次手动验收 05）：本轮答复**实际展示**了
+        # 编号方案就存下（完整含义 + 相关草稿对象 + 草稿上下文）；没有新选项
+        # 的轮（确认 / 澄清 / 排队提示等）沿用上一组 —— 咨询轮不覆盖。
+        plan_options = extract_plan_options(response, definition)
+        if plan_options is not None:
+            plan_options["sourceMessageId"] = str(
+                (response.debug or {}).get("planOptionsSourceMessageId") or ""
+            )
+            plan_options["draftId"] = str(
+                (previous_snapshot or {}).get(DRAFT_ID_KEY) or ""
+            )
+            if definition is not None:
+                plan_options["workspaceRevision"] = int(
+                    ((definition.metadata or {}).get("revision") or 0)
+                )
+                plan_options["basisFingerprint"] = _definition_content_fingerprint(
+                    definition
+                )
+            snapshot[SessionService.PLAN_OPTIONS_KEY] = plan_options
+        else:
+            previous_options = (previous_snapshot or {}).get(SessionService.PLAN_OPTIONS_KEY)
+            if isinstance(previous_options, dict) and previous_options.get("options"):
+                snapshot[SessionService.PLAN_OPTIONS_KEY] = previous_options
+
         # 设计阶段与文字方案（#19）。恢复不能只依赖聊天正文、debug
         # 或浏览器本地变量：方案与阶段必须跟着会话一起存下来。
         if response.designPhase is not None:
@@ -1707,6 +1894,180 @@ class SessionService:
                 if key != PENDING_PLAN_KEY
             },
         )
+
+    # ---------- 排队的修改要求（20261123 重构 01 §确认卡等待期间）----------
+    #
+    # 当前会话同一时间只有一张待确认卡。等待期间用户**另提**的修改按
+    # 会话和草稿记下；当前卡确认成功或取消后，按收到的顺序基于当时的
+    # 草稿拟定下一项。刷新后随快照一起恢复。
+
+    QUEUE_KEY = "queuedEditRequests"
+
+    # ---------- 跨轮方案选项（20261130 第二次手动验收 05）----------
+    #
+    # 助手在答复里给出「方案1 / 方案2 / 方案3」这类**编号选项**时，随这轮
+    # 把实际展示的编号、完整含义与相关草稿对象一起存进快照：下一轮用户说
+    # 「好 用方案2」，服务端从**这里**解析编号 —— 不让模型从截断到 120 字
+    # 的历史里猜。``recent_turn_texts`` 的 120 字规则保持不变。
+    PLAN_OPTIONS_KEY = "editPlanOptions"
+
+    def load_plan_options(self, session_id: str) -> dict[str, Any] | None:
+        """当前会话**最近一组**实际展示过的编号方案选项（没有则 ``None``）。"""
+        record = self._repo.get_session(session_id)
+        if record is None or not isinstance(record.snapshot, dict):
+            return None
+        doc = record.snapshot.get(self.PLAN_OPTIONS_KEY)
+        if not isinstance(doc, dict) or not doc.get("options"):
+            return None
+        return dict(doc)
+
+    def recent_turn_texts(self, session_id: str, *, limit: int = 6) -> list[str]:
+        """最近几轮对话的**紧凑文本**（按时间顺序，模型上下文用）。
+
+        每条一行：`用户：…` / `助手：…`，内容截断到 120 字，跳过内部
+        推进消息与空文本。取不到时返回空列表（新会话 / 存储不可用）。
+        """
+        try:
+            messages = self._repo.list_messages(session_id)
+        except Exception:  # noqa: BLE001 — 历史装配尽力而为
+            return []
+        out: list[str] = []
+        for message in messages[-limit:]:
+            role = str(getattr(message, "role", "") or "")
+            text = str(getattr(message, "content", "") or "").strip()
+            if not text or text == "__advance__":
+                continue
+            speaker = "用户" if role == "user" else "助手"
+            out.append(f"{speaker}：{text[:120]}")
+        return out
+
+    def list_queued_requests(self, session_id: str) -> list[dict[str, Any]]:
+        record = self._repo.get_session(session_id)
+        if record is None or not record.snapshot:
+            return []
+        items = record.snapshot.get(self.QUEUE_KEY)
+        if not isinstance(items, list):
+            return []
+        return [dict(item) for item in items if isinstance(item, dict)]
+
+    def enqueue_edit_request(
+        self, session_id: str, *, text: str, draft_id: str = "",
+        message_id: str = "",
+    ) -> dict[str, Any]:
+        """入队一条修改要求。
+
+        **按消息幂等**（验收 R03）：同一 ``messageId`` 的重发只留一条
+        （`UNIQUE(session_id, client_msg_id)` 保证消息不重复落库，
+        队列项同理 —— 重发返回原条目，不再追加）。
+        """
+        items = self.list_queued_requests(session_id)
+        mid = str(message_id or "").strip()
+        if mid:
+            for existing in items:
+                if str(existing.get("messageId") or "") == mid:
+                    return existing
+        item = {
+            "id": f"editreq_{uuid.uuid4().hex[:12]}",
+            "text": str(text or ""),
+            "draftId": str(draft_id or ""),
+            "messageId": mid,
+            "receivedAt": datetime.now().isoformat(timespec="seconds"),
+        }
+        self._mutate_snapshot(
+            session_id,
+            lambda snapshot: {
+                **snapshot,
+                self.QUEUE_KEY: [
+                    *(snapshot.get(self.QUEUE_KEY) or []),
+                    item,
+                ],
+            },
+        )
+        return item
+
+    def claim_queued_request(
+        self, session_id: str, request_id: str, *, message_id: str
+    ) -> dict[str, Any] | None:
+        """**领取**队头（标记领取者，不删除）：处理成功后由事务消费。
+
+        - 请求 id 不是队头 → None（过期/乱序，调用方按普通消息处理）；
+        - 队头已被**同一请求**领取（重发）→ 返回队头并带上次处理摘要，
+          调用方返回原结果，不重复处理；
+        - 首次领取 → 标记 ``claimedBy``/``claimedByMessageId`` 并返回队头。
+        """
+        items = self.list_queued_requests(session_id)
+        if not items:
+            return None
+        head = items[0]
+        if str(head.get("id") or "") != str(request_id):
+            return None
+        mid = str(message_id or "").strip()
+        if (
+            str(head.get("claimedBy") or "") == str(request_id)
+            and str(head.get("claimedByMessageId") or "") == mid
+            and head.get("lastReply")
+        ):
+            head = dict(head)
+            head["alreadyProcessed"] = True
+            return head
+        updated = dict(head)
+        updated["claimedBy"] = str(request_id)
+        updated["claimedByMessageId"] = mid
+
+        def _claim(snapshot: dict[str, Any]) -> dict[str, Any]:
+            items_now = list(snapshot.get(self.QUEUE_KEY) or [])
+            if not items_now or str(items_now[0].get("id") or "") != str(request_id):
+                return snapshot  # 队头变了：不动
+            return {**snapshot, self.QUEUE_KEY: [updated, *items_now[1:]]}
+
+        self._mutate_snapshot(session_id, _claim)
+        return updated
+
+    def consume_queued_request(self, session_id: str, request_id: str) -> None:
+        """**事务内**消费队头（处理结果已持久化后调用）。"""
+        def _drop(snapshot: dict[str, Any]) -> dict[str, Any]:
+            items_now = [
+                item
+                for item in (snapshot.get(self.QUEUE_KEY) or [])
+                if str(item.get("id") or "") != str(request_id)
+            ]
+            return {**snapshot, self.QUEUE_KEY: items_now}
+
+        self._mutate_snapshot(session_id, _drop)
+
+    def record_queued_reply(self, session_id: str, request_id: str, reply: str) -> None:
+        """记录队头的处理摘要（重发同请求时原样返回）。"""
+        def _record(snapshot: dict[str, Any]) -> dict[str, Any]:
+            items_now = list(snapshot.get(self.QUEUE_KEY) or [])
+            for index, item in enumerate(items_now):
+                if str(item.get("id") or "") == str(request_id):
+                    items_now[index] = {**item, "lastReply": str(reply or "")[:200]}
+                    break
+            return {**snapshot, self.QUEUE_KEY: items_now}
+
+        self._mutate_snapshot(session_id, _record)
+
+    def dequeue_next_request(self, session_id: str) -> dict[str, Any] | None:
+        """取走**最早**排队的一条（FIFO）。没有返回 None。"""
+        items = self.list_queued_requests(session_id)
+        if not items:
+            return None
+        rest = items[1:]
+        self._mutate_snapshot(
+            session_id,
+            lambda snapshot: {**snapshot, self.QUEUE_KEY: rest},
+        )
+        return items[0]
+
+    def clear_edit_queue(self, session_id: str) -> None:
+        """清空排队（重新生成复位时作废全部排队要求）。"""
+        self._mutate_snapshot(
+            session_id,
+            lambda snapshot: {
+                key: value for key, value in snapshot.items() if key != self.QUEUE_KEY
+            },
+        )
+
 
     # ---------- 待确认计划的「延迟消费」 ----------
 

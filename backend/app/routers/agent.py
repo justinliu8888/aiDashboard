@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 
 from app.schemas.agent import AgentRequest, AgentResponse, AgentState
 from app.services import edit_trace_service
+from app.services import execution_guard
 from app.services import report_diagnostics_service as diagnostics
 from app.services.agent_service import agent_service
 from app.services.draft_workspace import DraftLocked, draft_workspace
@@ -237,7 +238,13 @@ def _restore_pending_candidates(
 
 
 def _recover_failed_execution(session_key: str, captured: dict[str, Any]) -> None:
-    """执行没有产生响应：丢弃暂存，恢复原候选与可回答的菜单。"""
+    """执行没有产生响应：丢弃暂存，恢复原候选与可回答的菜单。
+
+    旧执行（已被续跑取代）不恢复候选快照 —— 恢复会把新执行刚写的
+    候选覆盖回旧样子（实测 R02）。"""
+    if not execution_guard.execution_current(None):
+        logger.info("[agent.chat] 旧执行失败收尾跳过恢复（新执行在跑）")
+        return
     session_service.discard_staged_plan_consumption(session_key)
     session_service.discard_staged_pending_choice(session_key)
     session_service.discard_staged_edit_archive(session_key)
@@ -250,10 +257,26 @@ def _abort_turn_task(task_id: str | None, *, reason: str) -> None:
     续跑失败 → 回到 **STOPPED**：两个选项还在，用户还能处理这个现场；
     普通失败 → FAILED。已经停掉 / 撤销 / 完成的任务**不动**
     （现场由用户处理，别覆盖）。
+
+    **旧执行不得降级新执行**（20261123 重构执行编号）：续跑已换新令牌时，
+    迟到的旧执行在这里的 FAILED/STOPPED 收尾会把新执行从 RUNNING 打下去
+    （实测 R02）—— 收尾前先核对执行代次，不是当前执行就不动任务。
     """
     if not task_id:
         return
     try:
+        bound = execution_guard.current_execution()
+        if (
+            bound is not None
+            and bound.task_id == task_id
+            and not execution_guard.execution_current(None)
+        ):
+            logger.info(
+                "[agent.chat] 旧执行收尾跳过 abort（新执行在跑）taskId=%s executionNo=%s",
+                task_id,
+                bound.no,
+            )
+            return
         task = draft_workspace.load_task(task_id)
         if task is None:
             return
@@ -282,7 +305,9 @@ def _assert_turn_committable(
     判据：
         - 任务已经 STOPPED / ROLLED_BACK / FAILED → 不许落库；
         - 写锁在**别的持有者**手里 → 不许落库
-          （同一持有者重入 = 续跑，放行）。
+          （同一持有者重入 = 续跑，放行）；
+        - **执行令牌对不上**（本轮已被续跑取代）→ 不许落库
+          （20261123 重构：旧执行的迟到结果一个字节都不写）。
     """
     if task_id:
         task = draft_workspace.load_task(task_id)
@@ -293,6 +318,13 @@ def _assert_turn_committable(
                     f"这一轮{_TURN_STATE_LABEL[state]}，结果不再落库。"
                     "请选择继续完成剩下的工作，或撤销回到上一步。"
                 )
+            checkpoint = getattr(task, "checkpoint", None) or {}
+            bound = execution_guard.current_execution()
+            if bound is not None and str(checkpoint.get("executionToken") or ""):
+                if bound.token != str(checkpoint.get("executionToken")):
+                    raise _TurnFenced(
+                        "这一轮已经被新的执行接手，旧执行的结果不再落库。"
+                    )
     draft_id = session_service.load_draft_id(session_key)
     if draft_id:
         owner = _lock_owner_of(
@@ -333,11 +365,21 @@ def _persist_turn(
         _commit_confirmed_draft_workspace(
             session_key, response, request=request
         )
+        # 基线建完（草稿事实已发生）→ 刷新摘要，final 才如实带「已生效」。
+        _refresh_trace_debug(response)
         return
     try:
         with session_service.repository.transaction():
             # 栅栏先行：**会话一个字都还没写**的时候就把不能落库的轮挡掉。
             _assert_turn_committable(session_key, task_id, request)
+            # 草稿工作区先写（验收 08）：它成功的那一刻起，这一轮
+            # 「正式生效 / 版本推进」就是**已发生的事实** —— 先记进追踪，
+            # 消息落库时带的 traceSummary 才如实写「修改已提交」。
+            # 顺序在事务内互换不影响原子性：任一步失败整笔照旧回滚。
+            _commit_draft_workspace(
+                session_key, response, request=request, task_id=task_id
+            )
+            _refresh_trace_debug(response)
             session_service.record_turn(
                 session_id=session_key,
                 user_text=request.message,
@@ -345,9 +387,6 @@ def _persist_turn(
                 client_msg_id=request.messageId,
                 request=request,
                 strict=True,
-            )
-            _commit_draft_workspace(
-                session_key, response, request=request, task_id=task_id
             )
             # 这一轮接受了一份待确认修改 → **消费掉它**（取走计划 + 清选择锁
             # + 清追问计数）。消费放在**同一笔事务里**：落库失败 → 整笔回滚
@@ -365,6 +404,17 @@ def _persist_turn(
         # （事务失败时上面就抛出去了，事项原样留着，用户还能重试。）
         if "template_edit_applied" in (response.uiActions or []):
             _clear_finished_edit_item(session_key)
+        # **排队项事务内消费**（验收 R03）：这条请求来自队列接续
+        # （collectedInfo 带 _fromQueueId）且事务已成功 → 现在才真正
+        # 出队并记处理摘要。失败/回滚时队头保留，原请求可重试。
+        from_queue_id = str(
+            (request.collectedInfo or {}).get("_fromQueueId") or ""
+        )
+        if from_queue_id:
+            session_service.consume_queued_request(session_key, from_queue_id)
+            session_service.record_queued_reply(
+                session_key, from_queue_id, str(response.reply or "")
+            )
     except PendingPlanConsumedError:
         # 计划已经被别人消费掉：这一轮基于的是**失效候选** → 整笔回滚。
         # **不恢复**候选：恢复会让同一份修改再落一遍。
@@ -375,23 +425,33 @@ def _persist_turn(
     except _TurnFenced:
         # 停止确认之后的迟到结果：**什么都不写**（会话、工作区、菜单都不动）。
         #
-        # 候选消费与菜单写入现在都在**事务里**做，正常情况下这里什么都不用
-        # 恢复；下面的 ``_restore_pending_candidates`` 是**兜底**：万一业务层
-        # 有一笔事务外的写（历史遗留路径），被栅栏拒绝的这一轮也不能把用户
-        # 那份待确认计划吃掉，用户要能重试（契约 0002 §7）。
+        # 候选消费与菜单写入都在**事务里**做，事务回滚后本就不留痕迹。
+        # 被栅栏拒绝的这一轮**已失去写入资格** —— 只丢弃自己的暂存，
+        # **不**拿 pre_turn_state 去「恢复」：那是本轮开始前的旧快照，
+        # 被栅栏拒绝说明现场已被别的执行接手（停止后续跑写入新候选 /
+        # 别的窗口推进了版本），无条件恢复会把别的执行刚写的候选和
+        # 菜单清掉（实测：旧任务停止 → 续跑生成新候选 → 旧请求迟到被
+        # 栅栏拒绝 → 恢复把新候选清掉）。
         session_service.discard_staged_plan_consumption(session_key)
         session_service.discard_staged_pending_choice(session_key)
         # **已停止 / 已取消的任务不得迟到晋升**（契约 0003 §3.5）：
         # 暂存的待审核记录作废，绝不写进经验库。
         session_service.discard_staged_edit_archive(session_key)
-        _restore_pending_candidates(session_key, pre_turn_state)
         raise
     except Exception:
         # 落库失败：把待处理候选放回去，用户还能重试这一轮。
+        # **执行归属核对**：本轮若已被新执行接手（续跑 / 旧执行迟到），
+        # 同样只丢弃自己的暂存、不恢复旧现场；**当前执行**正常失败时
+        # 仍恢复原本需要恢复的有效现场。
         session_service.discard_staged_plan_consumption(session_key)
         session_service.discard_staged_pending_choice(session_key)
         session_service.discard_staged_edit_archive(session_key)
-        _restore_pending_candidates(session_key, pre_turn_state)
+        if execution_guard.execution_current(None):
+            _restore_pending_candidates(session_key, pre_turn_state)
+        else:
+            logger.info(
+                "[agent.chat] 落库失败且执行已被接手：只丢弃暂存，不恢复旧候选"
+            )
         raise
 
 
@@ -471,11 +531,27 @@ def _release_turn_lock(
 
     **被停掉的那一轮不放**：STOPPED 时对象仍然锁着，输入与其他同对象
     写动作都要先选「继续」或「撤销」（契约 0002 §7.1）。
+
+    **不是当前执行的那一轮也不放、不置失败**（20261123 重构执行编号）：
+    迟到的旧执行收尾时，任务可能已经被续跑改成 RUNNING —— 那是**新执行**
+    在跑；旧执行此刻置 FAILED 或放锁，都会把新执行掐断。
     """
     if not draft_id or not lock_owner:
         return
     try:
         if task_id:
+            bound = execution_guard.current_execution()
+            if (
+                bound is not None
+                and bound.task_id == task_id
+                and not execution_guard.execution_current(None)
+            ):
+                logger.info(
+                    "[agent.chat] 旧执行收尾，不动新执行的锁 taskId=%s executionNo=%s",
+                    task_id,
+                    bound.no,
+                )
+                return
             task = draft_workspace.load_task(task_id)
             if task is not None and str(getattr(task, "state", "")) == "STOPPED":
                 logger.info(
@@ -681,10 +757,32 @@ def _commit_draft_workspace(
     **失败要抛出去**：外层事务据此回滚（会话与草稿一起回滚），
     不留半份状态。这里不吞异常 —— 吞掉就等于「会话写了、草稿没写」。
     """
+    # **被业务拒绝的轮不进工作区**（验收 R01）：STALE_EDIT_PLAN 一类的
+    # 拒绝响应带着**旧快照定义** —— 照常提交会把别的窗口刚写入的新版本
+    # 覆盖回旧内容（实测：rev3 的描述被 rev2 的旧定义顶掉）。拒绝轮
+    # 草稿一个字节不动。
+    if getattr(response, "error", None) is not None and response.error.code in {
+        "STALE_EDIT_PLAN",
+        "EDIT_PLAN_NOT_CURRENT",
+        "EXECUTION_SUPERSEDED",
+        "DRAFT_REVISION_CONFLICT",
+    }:
+        _complete_turn_task(task_id, None)
+        return None
     snapshot = session_service.load_snapshot(session_key)
     definition = snapshot.get("definition")
+    # **接受轮优先用响应里刚产出的定义**（验收 08 实测暴露）：接受成功时
+    # 应用了候选的定义在响应上（``draftAfterEdit``），快照里还是**接受前**
+    # 的旧定义 —— 只读快照会让「已接受的修改」拖到**下一轮**才进工作区
+    # （撤销链断档，下一轮的提交还带着错误的 label）。
+    if "template_edit_applied" in (response.uiActions or []):
+        applied_produced = getattr(
+            response.domainObjects, "reportDefinitionDraft", None
+        )
+        if applied_produced is not None:
+            definition = applied_produced.model_dump(mode="json")
     if not isinstance(definition, dict) or not definition.get("regions"):
-        # 会话快照读到的��**这一轮落库前**的定义：确认报表这一轮的定义
+        # 会话快照读到的是**这一轮落库前**的定义：确认报表这一轮的定义
         # 刚由设计存储提交，快照里还读不到 —— 直接拿快照会得到空定义，
         # 基线就建不出来。
         #
@@ -704,18 +802,37 @@ def _commit_draft_workspace(
     workspace_snapshot = _workspace_snapshot(session_key, response, request)
     if not draft_id:
         _, state = _create_baseline_draft(session_key, definition, workspace_snapshot)
+        _record_apply_committed(state, baseline=True)
     else:
         current = draft_workspace.load_draft(draft_id)
         if current is None:
             return None
+        if (
+            not separate_draft_on_change
+            and "template_edit_applied" not in (response.uiActions or [])
+            and not _same_definition(current.definition, definition)
+        ):
+            # **工作区只接受明确授权的草稿写**（验收：普通对话覆盖最新版
+            # 草稿）。内容**有差异**且这一轮不是「接受修改」——差异本身
+            # 不是授权：那可能是一份**旧会话快照**（另一窗口已推进版本 /
+            # 撤销恢复过）。照常提交会把旧内容盖回最新版本上
+            # （实测：B 改标题提交到 v2，A 留旧会话快照只说了句
+            # 「保存草稿」，旧标题被写回成 v3）。问答、按钮提示、候选
+            # 出卡、试做失败、取消候选都只处理各自的对话或候选状态，
+            # 不碰工作区；确认前草稿原样。确认报表的新基线走它自己的
+            # 入口（``separate_draft_on_change``），不受这条限制。
+            _complete_turn_task(task_id, current)
+            return current
         if _same_definition(current.definition, definition):
             # 内容没变 → 不产生新的修改单位（一个接受 = 一个修改单位）。
+            # 也**不记**「正式生效」：草稿一个字节都没动（验收 08）。
             state = current
         elif separate_draft_on_change and _is_another_report(
             current.definition, definition,
         ):
             # 确认的是**另一份报表** → 另起一个草稿对象。
             _, state = _create_baseline_draft(session_key, definition, workspace_snapshot)
+            _record_apply_committed(state, baseline=True)
         else:
             # 同一份报表：这一轮的内容变化**记成一次修改单位**，
             # 草稿对象接着用。
@@ -726,11 +843,22 @@ def _commit_draft_workspace(
             # 报表」→ **另起了一个草稿对象**，会话切到新对象上 —— 旧对象
             # 里那 1 条撤销单位就此失联：保存后再点「撤销」→ 409
             # ``DraftUndoUnavailable``（「没有可撤销的修改了」）。
+            #
+            # **乐观锁**（验收 R01）：接受路径读权威工作区版本后记了期望
+            # 值 —— 别的窗口中间提交了新版本时这里抛冲突，外层事务整体
+            # 回滚，不覆盖别人的修改。
+            from app.services.execution_guard import pop_expected_workspace_revision
+
+            expected = pop_expected_workspace_revision()
             state = draft_workspace.commit_edit(
                 draft_id,
                 definition=definition,
                 snapshot=workspace_snapshot,
+                expected_revision=expected,
                 label=",".join(response.uiActions or []),
+            )
+            _record_apply_committed(
+                state, baseline=False, label=",".join(response.uiActions or [])
             )
     if state is not None:
         response.domainObjects.draftWorkspace = _draft_workspace_payload(
@@ -785,6 +913,64 @@ def _draft_workspace_payload(state: Any, *, definition: Any = None) -> dict[str,
         "themeId": payload.get("themeId"),
         "resolvedTheme": resolved_theme,
     }
+
+
+def _record_apply_committed(state: Any, *, baseline: bool, label: str = "") -> None:
+    """草稿工作区**真的写进去了一条新版本**才记「正式生效」。
+
+    为什么长在 ``_commit_draft_workspace`` 的成功路径上（验收 08）：
+    只有「建基线 / 内容变了提交新版本」才算草稿被改动 —— 内容没变的轮
+    （纯聊天）与被拒绝的轮（R01 拒绝轮不进工作区）**不能**说「已提交」。
+    事件是纯内存记录：外层事务若回滚，消息没入库、final 不发出，
+    这条事件随请求一起消失 —— 不会留下「说提交了其实没有」的痕迹。
+    """
+    if state is None:
+        return
+    try:
+        from app.services import edit_trace_service
+
+        revision = getattr(state, "revision", None)
+        draft_id = str(getattr(state, "draftId", "") or "")
+        edit_trace_service.record(
+            edit_trace_service.STAGE_APPLY,
+            name="baseline_created" if baseline else "turn_persisted",
+            params={
+                "draftId": draft_id,
+                "revision": revision,
+                "label": str(label or ""),
+            },
+            result={"committed": True, "revision": revision},
+            phase=edit_trace_service.PHASE_APPLIED,
+            applied=True,
+            draftChanged=True,
+            checks={
+                # 业务结论来自**执行层**：这里只声明持久化成功。
+                "business": edit_trace_service.CHECK_UNKNOWN,
+                "persistence": edit_trace_service.PERSIST_COMMITTED,
+                # 本轮**没有**效果核对行为 —— 不推断符合或不符合。
+                "effect": edit_trace_service.EFFECT_NOT_RUN,
+            },
+        )
+    except Exception:  # noqa: BLE001 — 记录失败不能令已成功的事务返回业务失败
+        logger.warning("[agent.chat] 记录生效事实失败（工作区已提交）")
+
+
+def _refresh_trace_debug(response: AgentResponse) -> None:
+    """把响应上的追踪摘要**刷成当前事件全集**。
+
+    ``agent_service`` 挂上摘要的时刻早于「候选落库后的补记」与「工作区
+    提交」—— 落库消息与 final 都序列化这份摘要，所以必须在**那些事实
+    记完之后、消息入库之前**重算一次（验收 08：处理结果要如实区分
+    出卡与提交）。追踪作用域不在时保持原样。
+    """
+    try:
+        from app.services import edit_trace_service
+
+        summary = edit_trace_service.trace_summary()
+        if summary.get("traceId"):
+            response.debug["traceSummary"] = summary
+    except Exception:  # noqa: BLE001 — 刷新失败不影响落库
+        pass
 
 
 def _record_turn_persisted(
@@ -889,6 +1075,17 @@ async def chat(request: AgentRequest) -> AgentResponse:
     draft_id = session_service.load_draft_id(session_key)
     lock_owner, task_id = _acquire_turn_lock(session_key, request, draft_id)
     _begin_turn_task(draft_id, task_id, lock_owner, session_key, request)
+    # 执行令牌（20261123 重构）：本轮入口绑定任务**当前**那枚令牌。
+    # 每次执行各自绑定自己进场时的令牌；续跑会换新令牌 —— 迟到的
+    # 旧执行手里还是旧令牌，写入核对（栅栏）会拒绝它。
+    if task_id:
+        try:
+            _task = draft_workspace.load_task(task_id)
+            execution_guard.bind_execution(
+                task_id, (_task.checkpoint if _task is not None else None)
+            )
+        except Exception:  # noqa: BLE001 — 绑定失败不阻断本轮
+            pass
     # ---- 请求作用域的追踪 ----
     #
     # 在**请求入口**开，覆盖三条路径：普通编辑、**同一事项补充**、
@@ -952,8 +1149,12 @@ async def chat(request: AgentRequest) -> AgentResponse:
             raise HTTPException(
                 status_code=500, detail="这一轮没有保存成功，请重试。"
             ) from None
-        # 事务真的提交了 → 现在才可以说「正式生效」，并带上真实版本。
-        _record_turn_persisted(request, response, session_key)
+        # 「正式生效」已在事务内、草稿真写进去的那一刻记过
+        # （_record_apply_committed，验收 08 的如实口径）。
+        # 这里只补**设计流**的成功轮：它的落库走设计存储同事务，
+        # 没经过上面的工作区提交路径。
+        if getattr(response, "turnPersisted", False):
+            _record_turn_persisted(request, response, session_key)
         return response
     finally:
         _release_turn_lock(draft_id, lock_owner, task_id)
@@ -970,6 +1171,15 @@ async def chat_stream(request: AgentRequest) -> StreamingResponse:
     # 别的持有者持锁 → 409。不留「先看锁、再写」之间的窗口。
     lock_owner, task_id = _acquire_turn_lock(session_key, request, draft_id)
     _begin_turn_task(draft_id, task_id, lock_owner, session_key, request)
+    # 执行令牌：与非流式入口同一套（本轮绑定任务当前那枚）。
+    if task_id:
+        try:
+            _task = draft_workspace.load_task(task_id)
+            execution_guard.bind_execution(
+                task_id, (_task.checkpoint if _task is not None else None)
+            )
+        except Exception:  # noqa: BLE001 — 绑定失败不阻断本轮
+            pass
 
     async def event_generator():
         started = perf_counter()
@@ -1054,8 +1264,11 @@ async def chat_stream(request: AgentRequest) -> StreamingResponse:
                 # 落库放在发 final 之前：final 一到客户端就可能刷新会话列表，
                 # 顺序反了会看到还没入库的旧数据。
                 _persist_turn(request, response, pre_turn_state=pre_turn_state)
-                # 事务真的提交了 → 现在才可以说「正式生效」，并带上真实版本。
-                _record_turn_persisted(request, response, session_key)
+                # 「正式生效」已在事务内如实记过（_record_apply_committed），
+                # 摘要也在落库前刷新过 —— final 序列化的就是这份。
+                # 这里只补**设计流**的成功轮（它的消息由设计存储同事务落库）。
+                if getattr(response, "turnPersisted", False):
+                    _record_turn_persisted(request, response, session_key)
                 await emit(
                     "final",
                     response.model_dump(mode="json"),

@@ -1,0 +1,518 @@
+{
+ "caseId": "metric_group_single_row",
+ "source": {
+  "sessionId": "sess_8311596a7304",
+  "traceId": "trace_f2e7923b63434612",
+  "draftMessageId": 10998,
+  "userMessageId": 10999,
+  "failedResponseMessageId": 11000,
+  "note": "原始现场：USER_EDITING_TEMPLATE 下用户要求把首卡三个指标排成一行，预执行校验失败（EDIT_TRIAL_FAILED），草稿未变。",
+  "userMessageNote": "原话文本按 20261127 收口指示固定为逗号单行版；原始现场（10999）为含换行的同义输入。"
+ },
+ "userMessage": "核心巡检指标总览，把这三个放到一行去",
+ "reportName": "日常运行巡检报表",
+ "definition": {
+  "schemaVersion": "1.0",
+  "metadata": {
+   "name": "日常运行巡检报表",
+   "description": "日常运行巡检报表 由 AI 生成的首版草稿",
+   "revision": 0,
+   "status": "DRAFT",
+   "tags": [
+    "machine_room",
+    "energy",
+    "daily"
+   ],
+   "sourceMode": "simulated",
+   "templateBinding": {
+    "templateId": "rtpl_83683d579c9e",
+    "templateRevision": 1,
+    "planId": "rplan_21bd4ad860f0",
+    "planRevision": 1,
+    "definitionId": "rplan_21bd4ad860f0",
+    "definitionVersion": 1
+   },
+   "pendingNotes": [
+    "「核心巡检指标总览」能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+    "「当前未处理告警列表」能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。"
+   ]
+  },
+  "parameters": {},
+  "policyBinding": {
+   "policyRef": "policy_pending",
+   "allowedOverrides": [
+    "TIME_WINDOW",
+    "GRAIN"
+   ],
+   "executionMode": "MANUAL_ONLY"
+  },
+  "defaults": {
+   "locale": "zh-CN",
+   "scope": {
+    "subjectRef": "machine_room",
+    "selectors": {
+     "machineRoomId": [
+      "room_a"
+     ]
+    }
+   },
+   "source": {
+    "sourceRef": "catalog.machine_room.energy",
+    "sourceVersion": "1.0",
+    "subjectRef": "machine_room"
+   },
+   "timeWindow": {
+    "type": "CALENDAR",
+    "timezone": "Asia/Shanghai",
+    "anchor": {
+     "type": "CONTEXT",
+     "path": "runtime.logicalTime"
+    },
+    "unit": "DAY",
+    "offset": -1,
+    "count": 1
+   },
+   "grain": {
+    "unit": "DAY"
+   },
+   "preFilters": []
+  },
+  "page": {
+   "arrangement": {
+    "mode": "GRID",
+    "columns": 12,
+    "gap": {
+     "value": 12,
+     "unit": "PX"
+    }
+   },
+   "margins": {
+    "top": {
+     "value": 10,
+     "unit": "MM"
+    },
+    "right": {
+     "value": 10,
+     "unit": "MM"
+    },
+    "bottom": {
+     "value": 10,
+     "unit": "MM"
+    },
+    "left": {
+     "value": 10,
+     "unit": "MM"
+    }
+   }
+  },
+  "theme": {
+   "themeRef": "theme_default",
+   "version": "1.0"
+  },
+  "datasets": {
+   "ds_room_energy": {
+    "sourceRef": "catalog.machine_room.energy",
+    "sourceVersion": "1.0",
+    "subjectRef": "machine_room",
+    "fields": {
+     "deviceId": {
+      "sourceFieldRef": "deviceId",
+      "dataType": "STRING",
+      "semanticType": "IDENTIFIER"
+     },
+     "deviceName": {
+      "sourceFieldRef": "deviceName",
+      "dataType": "STRING"
+     },
+     "deviceType": {
+      "sourceFieldRef": "deviceType",
+      "dataType": "STRING",
+      "semanticType": "CATEGORY"
+     },
+     "timestamp": {
+      "sourceFieldRef": "timestamp",
+      "dataType": "DATETIME",
+      "semanticType": "TIMESTAMP"
+     },
+     "energyKwh": {
+      "sourceFieldRef": "energyKwh",
+      "dataType": "DECIMAL",
+      "semanticType": "INTERVAL_ENERGY",
+      "unit": "kWh"
+     }
+    }
+   }
+  },
+  "pipelines": {},
+  "regions": [
+   {
+    "role": "SUMMARY",
+    "component": {
+     "type": "METRIC_CARD",
+     "metric": {
+      "id": "",
+      "label": "核心巡检指标总览",
+      "fieldRef": "",
+      "format": {
+       "kind": "NUMBER",
+       "precision": 1,
+       "unitLabel": ""
+      }
+     }
+    },
+    "context": {
+     "timeWindow": {
+      "mode": "REPLACE",
+      "value": {
+       "type": "CALENDAR",
+       "timezone": "Asia/Shanghai",
+       "anchor": {
+        "type": "CONTEXT",
+        "path": "runtime.logicalTime"
+       },
+       "unit": "DAY",
+       "offset": -1,
+       "count": 1
+      }
+     },
+     "grain": {
+      "mode": "REPLACE",
+      "value": {
+       "unit": "DAY"
+      }
+     }
+    },
+    "id": "region_1",
+    "name": "核心巡检指标总览",
+    "layout": {
+     "placement": {
+      "type": "GRID",
+      "column": 1,
+      "row": 1,
+      "columnSpan": 4,
+      "rowSpan": 1
+     }
+    },
+    "templateBinding": {
+     "sectionId": "section_1",
+     "dataStatus": "placeholder",
+     "placeholderReason": "能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+     "dataSourceLabel": null,
+     "metricRefs": [],
+     "sourceMode": "simulated",
+     "pendingReason": null,
+     "previewSpec": {
+      "role": "SUMMARY",
+      "kind": "generic",
+      "unit": null,
+      "sourceMode": "simulated",
+      "capabilityPending": true,
+      "clarification": null,
+      "columns": [],
+      "metrics": [
+       {
+        "metricKey": "metric.generic.section_1_1",
+        "label": "正常运行设备数",
+        "kind": "generic",
+        "unit": null,
+        "capabilityPending": true,
+        "pendingReason": "能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+        "bindingKind": "simulated",
+        "simulatedId": "simulated.section_1.1",
+        "deterministicScope": {
+         "scope": "metric_family",
+         "seedKey": "generic:metric.generic.section_1_1"
+        }
+       },
+       {
+        "metricKey": "metric.alarms.section_1_2",
+        "label": "当前未处理告警数",
+        "kind": "alarms",
+        "unit": "",
+        "capabilityPending": true,
+        "pendingReason": "能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+        "bindingKind": "simulated",
+        "simulatedId": "simulated.section_1.2",
+        "deterministicScope": {
+         "scope": "metric_family",
+         "seedKey": "alarms"
+        }
+       },
+       {
+        "metricKey": "metric.generic.section_1_3",
+        "label": "机房平均负载率",
+        "kind": "generic",
+        "unit": null,
+        "capabilityPending": true,
+        "pendingReason": "能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+        "bindingKind": "simulated",
+        "simulatedId": "simulated.section_1.3",
+        "deterministicScope": {
+         "scope": "metric_family",
+         "seedKey": "generic:metric.generic.section_1_3"
+        }
+       }
+      ]
+     },
+     "notes": []
+    }
+   },
+   {
+    "role": "DETAIL",
+    "component": {
+     "type": "TABLE",
+     "columns": [
+      {
+       "id": "col_1",
+       "label": "设备名称",
+       "fieldRef": "section_2.col_1"
+      },
+      {
+       "id": "col_2",
+       "label": "告警时间",
+       "fieldRef": "section_2.col_2"
+      },
+      {
+       "id": "col_3",
+       "label": "告警级别",
+       "fieldRef": "section_2.col_3"
+      },
+      {
+       "id": "col_4",
+       "label": "告警内容",
+       "fieldRef": "section_2.col_4"
+      }
+     ],
+     "rowNumber": true
+    },
+    "context": {
+     "timeWindow": {
+      "mode": "REPLACE",
+      "value": {
+       "type": "CALENDAR",
+       "timezone": "Asia/Shanghai",
+       "anchor": {
+        "type": "CONTEXT",
+        "path": "runtime.logicalTime"
+       },
+       "unit": "DAY",
+       "offset": -1,
+       "count": 1
+      }
+     },
+     "grain": {
+      "mode": "REPLACE",
+      "value": {
+       "unit": "DAY"
+      }
+     }
+    },
+    "id": "region_2",
+    "name": "当前未处理告警列表",
+    "layout": {
+     "placement": {
+      "type": "GRID",
+      "column": 1,
+      "row": 2,
+      "columnSpan": 12,
+      "rowSpan": 1
+     }
+    },
+    "templateBinding": {
+     "sectionId": "section_2",
+     "dataStatus": "placeholder",
+     "placeholderReason": "能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+     "dataSourceLabel": null,
+     "metricRefs": [],
+     "sourceMode": "simulated",
+     "pendingReason": null,
+     "previewSpec": {
+      "role": "DETAIL",
+      "kind": "generic",
+      "unit": null,
+      "sourceMode": "simulated",
+      "capabilityPending": true,
+      "clarification": null,
+      "columns": [
+       {
+        "id": "col_1",
+        "label": "设备名称",
+        "fieldRef": "section_2.col_1",
+        "semanticKind": "generic",
+        "valueType": "device_name",
+        "deterministicScope": {
+         "scope": "region",
+         "seedKey": "region_2"
+        }
+       },
+       {
+        "id": "col_2",
+        "label": "告警时间",
+        "fieldRef": "section_2.col_2",
+        "semanticKind": "generic",
+        "valueType": "time",
+        "deterministicScope": {
+         "scope": "region",
+         "seedKey": "region_2"
+        }
+       },
+       {
+        "id": "col_3",
+        "label": "告警级别",
+        "fieldRef": "section_2.col_3",
+        "semanticKind": "generic",
+        "valueType": "level",
+        "deterministicScope": {
+         "scope": "region",
+         "seedKey": "region_2"
+        }
+       },
+       {
+        "id": "col_4",
+        "label": "告警内容",
+        "fieldRef": "section_2.col_4",
+        "semanticKind": "generic",
+        "valueType": "text",
+        "deterministicScope": {
+         "scope": "region",
+         "seedKey": "region_2"
+        }
+       }
+      ],
+      "metrics": [
+       {
+        "metricKey": "metric.generic.section_2_1",
+        "label": "设备名称",
+        "kind": "generic",
+        "unit": null,
+        "capabilityPending": true,
+        "pendingReason": "能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+        "bindingKind": "simulated",
+        "simulatedId": "simulated.section_2.1",
+        "deterministicScope": {
+         "scope": "metric_family",
+         "seedKey": "generic:metric.generic.section_2_1"
+        }
+       },
+       {
+        "metricKey": "metric.alarms.section_2_2",
+        "label": "告警时间",
+        "kind": "alarms",
+        "unit": "",
+        "capabilityPending": true,
+        "pendingReason": "能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+        "bindingKind": "simulated",
+        "simulatedId": "simulated.section_2.2",
+        "deterministicScope": {
+         "scope": "metric_family",
+         "seedKey": "alarms"
+        }
+       },
+       {
+        "metricKey": "metric.alarms.section_2_3",
+        "label": "告警级别",
+        "kind": "alarms",
+        "unit": "",
+        "capabilityPending": true,
+        "pendingReason": "能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+        "bindingKind": "simulated",
+        "simulatedId": "simulated.section_2.3",
+        "deterministicScope": {
+         "scope": "metric_family",
+         "seedKey": "alarms"
+        }
+       },
+       {
+        "metricKey": "metric.alarms.section_2_4",
+        "label": "告警内容",
+        "kind": "alarms",
+        "unit": "",
+        "capabilityPending": true,
+        "pendingReason": "能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+        "bindingKind": "simulated",
+        "simulatedId": "simulated.section_2.4",
+        "deterministicScope": {
+         "scope": "metric_family",
+         "seedKey": "alarms"
+        }
+       }
+      ]
+     },
+     "notes": []
+    }
+   }
+  ],
+  "outputs": {
+   "html": {
+    "format": "HTML",
+    "fileNameTemplate": "machine_room_energy_{{logicalDate}}.html"
+   }
+  },
+  "intentBindings": [],
+  "dependencies": {
+   "dataCatalogVersion": "1.0",
+   "componentRegistryVersion": "1.0",
+   "operatorRegistryVersion": "1.0",
+   "functionRegistryVersion": "1.0",
+   "metricRefs": [],
+   "sourceRef": "catalog.machine_room.energy",
+   "capabilityEvidence": {
+    "sourceRef": "catalog.machine_room.energy",
+    "grainUnit": "HOUR",
+    "supportedGrains": [
+     "HOUR",
+     "DAY"
+    ],
+    "timeWindow": {
+     "type": "CALENDAR",
+     "unit": "DAY",
+     "count": 1,
+     "offset": -1
+    }
+   }
+  }
+ },
+ "frozenPreviewContext": {
+  "definitionId": "rplan_21bd4ad860f0",
+  "definitionVersion": 1,
+  "timezone": "Asia/Shanghai",
+  "anchorTime": "2026-11-25T20:02:05.927185+08:00",
+  "windowStart": "2026-11-24T00:00:00+08:00",
+  "windowEnd": "2026-11-25T00:00:00+08:00",
+  "grainUnit": "DAY",
+  "generatorVersion": "simulated-data/1",
+  "grain": "DAY",
+  "grainStep": 1,
+  "grainAlignment": "CALENDAR",
+  "windowType": "CALENDAR",
+  "eventAnchor": "",
+  "eventAnchorSource": ""
+ },
+ "target": {
+  "regionId": "region_1",
+  "name": "核心巡检指标总览",
+  "componentTypeBefore": "METRIC_CARD",
+  "metricLabels": [
+   "正常运行设备数",
+   "当前未处理告警数",
+   "机房平均负载率"
+  ],
+  "metricKeys": [
+   "metric.generic.section_1_1",
+   "metric.alarms.section_1_2",
+   "metric.generic.section_1_3"
+  ],
+  "simulatedIds": [
+   "simulated.section_1.1",
+   "simulated.section_1.2",
+   "simulated.section_1.3"
+  ],
+  "neighborRegionId": "region_2",
+  "neighborName": "当前未处理告警列表"
+ },
+ "originalFailure": {
+  "errorCode": "EDIT_TRIAL_FAILED",
+  "errorMessage": "本次编辑没有完成：修改计划在预执行校验时没有通过，原草稿保持不变。可以调整要求后重试。",
+  "traceSymptom": "submit_edit_plan 报 cannot access local variable 'field_values' ...（simulated_data_service METRIC_GROUP 分支先用了循环后面才赋值的变量）"
+ }
+}

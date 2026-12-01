@@ -113,6 +113,36 @@ class ReferenceResolution:
 
 # ---------- 工具 ----------
 
+def _list_hidden_cards(
+    regions: list[dict[str, Any]] | None,
+) -> list[VisibleCard]:
+    """草稿里**存在但被隐藏**的正文卡片（HIDE_REGION 之后）。
+
+    隐藏标记两处都可能落（展示服务写 ``hidden`` / 旧写法 ``display=HIDDEN``），
+    两处都认；标题区不算卡片。
+    """
+    out: list[VisibleCard] = []
+    for region in regions or []:
+        if not isinstance(region, dict) or not region.get("id"):
+            continue
+        if _is_hidden(region):
+            continue
+        marker = region.get("hidden") is True or str(
+            region.get("display") or ""
+        ).strip().upper() == "HIDDEN"
+        if not marker:
+            continue
+        out.append(
+            VisibleCard(
+                regionId=str(region.get("id")),
+                label=_region_label(region),
+                index=0,
+                role=str(region.get("role") or ""),
+            )
+        )
+    return out
+
+
 def _match_exact_label(
     raw: str, cards: list[VisibleCard]
 ) -> VisibleCard | None:
@@ -137,6 +167,46 @@ def _match_exact_label(
             tied = True
     if best is None or tied:
         return None
+    return best
+
+
+def _match_reverse_label(
+    raw: str, cards: list[VisibleCard]
+) -> VisibleCard | None:
+    """按**区分性片段**反向匹配：用户说的片段是某张卡片名的子串。
+
+    「设备耗电排名」→「设备耗电排名（按耗电从高到低）」：卡片名带了
+    限定后缀，正向「名字 ⊆ 原话」匹不上 —— 反过来「原话片段 ⊆ 名字」
+    且**全草稿唯一**时认它。安全边界：
+
+    * 片段至少 3 个字（「趋势」「说明」这类两字泛词不认）；
+    * 唯一性：没有第二张卡片的**名字或别名**也含这个片段；
+    * 多个片段同时命中不同卡片时取最长片段，仍并列则放弃（追问）。
+    """
+    if len(raw) < 3:
+        return None
+    best: VisibleCard | None = None
+    best_frag = ""
+    for size in range(min(len(raw), 20), 2, -1):
+        seen_fragments: dict[str, VisibleCard | None] = {}
+        for index in range(0, len(raw) - size + 1):
+            fragment = raw[index:index + size]
+            if fragment in seen_fragments:
+                continue
+            hits = [
+                card for card in cards
+                if fragment in str(card.label or "")
+            ]
+            if len(hits) == 1:
+                seen_fragments[fragment] = hits[0]
+            elif len(hits) > 1:
+                # 命中多张 → 这个片段不区分，标记为歧义。
+                seen_fragments[fragment] = None
+        for fragment, card in seen_fragments.items():
+            if card is None:
+                continue
+            if len(fragment) > len(best_frag):
+                best, best_frag = card, fragment
     return best
 
 
@@ -367,6 +437,47 @@ def resolve_visible_reference(
             staleRegionIds=stale,
             orderSource=order_source,
         )
+
+    # 反向区分性片段（20261123 重构补齐）：卡片名带限定后缀
+    # （「设备耗电排名（按耗电从高到低）」）时，用户说的短名
+    # （「设备耗电排名」）正向匹不上 —— 片段 ⊆ 名字且全草稿唯一才认，
+    # 认不出或有歧义照旧走追问。
+    reverse = _match_reverse_label(raw, cards)
+    if reverse is not None:
+        return ReferenceResolution(
+            status=STATUS_RESOLVED,
+            regionId=reverse.regionId,
+            label=reverse.label,
+            matchedText=reverse.label,
+            visibleIndex=reverse.index,
+            visibleCount=len(cards),
+            options=options,
+            reason="reverse_label",
+            staleRegionIds=stale,
+            orderSource=order_source,
+        )
+
+    # **已隐藏卡片**的点名（20261123 重构 T05）：可见列表里找不到、
+    # 但**草稿里还有**的卡片（HIDE_REGION 之后），用精确名 / 区分性片段
+    # 点它仍然成立 —— 删除 / 恢复显示 / 改样式对隐藏卡片都是良定义的
+    # 操作。只认**全草稿唯一**的点名，不猜序数（序数是对可见顺序说的）。
+    hidden_cards = _list_hidden_cards(regions)
+    if hidden_cards:
+        hidden_hit = _match_exact_label(raw, hidden_cards) or _match_reverse_label(
+            raw, hidden_cards
+        )
+        if hidden_hit is not None:
+            return ReferenceResolution(
+                status=STATUS_RESOLVED,
+                regionId=hidden_hit.regionId,
+                label=hidden_hit.label,
+                matchedText=hidden_hit.label,
+                visibleCount=len(cards),
+                options=options,
+                reason="hidden_card_label",
+                staleRegionIds=stale,
+                orderSource=order_source,
+            )
 
     # 明确的历史指代：「刚才那张」= 上一次**已应用**的那次修改所在卡片。
     #

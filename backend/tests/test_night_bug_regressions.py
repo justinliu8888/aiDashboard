@@ -1445,7 +1445,10 @@ def test_t10_legal_step_input_still_works(post_chat):
     assert accepted["error"] is None
     plan = accepted["domainObjects"]["pendingEditPlan"]
     assert plan is not None, "合法步骤关联必须能产出候选"
-    assert plan["operations"][0]["operation"]["presentationOperations"]
+    # 20261123 重构：统一 operations 格式 —— 展示细节是
+    # SET_PRESENTATION 包装能力的 params.operations 子操作清单。
+    assert plan["operations"][0]["op"] == "SET_PRESENTATION"
+    assert plan["operations"][0]["params"]["operations"]
 
 
 # ==========================================================================

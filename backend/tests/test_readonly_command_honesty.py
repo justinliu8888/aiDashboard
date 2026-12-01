@@ -115,11 +115,16 @@ def test_change_command_is_not_answered_by_readonly_fast_path(post_chat, definit
 def test_command_verb_executed_by_edit_branch_has_no_not_executed_note(
     post_chat, definition
 ):
-    """命令确实被这一轮执行了（删除分支出了候选计划）→ 不许提「没执行」。"""
+    """命令进了编辑分支 → 不许出现「没执行」的说法。
+
+    「删除这个可以展示吗」的删除对象（「可以展示吗」）不是任何卡片或指标：
+    删除分支现在**追问**要删哪张卡片（不猜、不静默删掉选中卡片），
+    但仍然不许把这句说成「没执行」。
+    """
     response = _ask(post_chat, definition, "删除这个可以展示吗")
 
-    assert response["debug"].get("editOutcome") == "candidate"
-    assert response["domainObjects"]["pendingEditPlan"] is not None
+    assert response["debug"].get("editingIntent") == "DELETE_SECTION"
+    assert response["debug"].get("editOutcome") != "readonly_answer"
     assert "没有执行" not in response["reply"]
 
 

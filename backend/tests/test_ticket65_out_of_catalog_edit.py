@@ -283,7 +283,7 @@ def test_plan_candidate_with_out_of_catalog_metric_gets_server_finalized_columns
 
 
 def test_accepted_candidate_produces_a_block_with_simulated_numbers(definition):
-    """接受之后右侧真的多出一块**带数字**的板块，并标「能力待接通」。"""
+    """接受之后右侧真的多出一块**带数字**的板块，标注模拟来源与口径。"""
     result = apply(definition, "加个冰箱明细")
     updated = result.draftAfterEdit.model_dump(mode="json")
     payload = preview(updated)
@@ -293,7 +293,9 @@ def test_accepted_candidate_produces_a_block_with_simulated_numbers(definition):
     assert new_ids, payload["regions"]
 
     region = next(item for item in payload["regions"] if item["regionId"] == new_ids[0])
-    assert region["capabilityPending"] is True
+    # 模拟模式下照常出数，标注是「仅模拟展示、业务口径待确认」，
+    # 不再挂「能力待接通」（20261102 B 包口径）。
+    assert region["capabilityPending"] is False
     assert region["dataSource"] == "simulated"
     assert region["payload"]["sourceMode"] == "simulated"
     # 有行、不是空图。
@@ -304,7 +306,7 @@ def test_accepted_candidate_produces_a_block_with_simulated_numbers(definition):
         item for item in updated["regions"] if item["id"] == new_ids[0]
     )
     reason = added["templateBinding"]["placeholderReason"]
-    assert "能力待接通" in reason
+    assert "仅模拟展示" in reason
     assert "模拟示例" in reason
 
 
@@ -499,7 +501,8 @@ def test_out_of_catalog_metric_uses_the_generic_simulation_capability(definition
     assert metric["bindingKind"] == "simulated"
     assert metric["simulatedId"]
     assert metric["label"] == "电脑耗电率"       # 用户原话保留
-    assert binding["previewSpec"]["capabilityPending"] is True
+    # 模拟模式下照常出数：不挂「能力待接通」标记（20261102 B 包口径）。
+    assert binding["previewSpec"]["capabilityPending"] is False
     # 口径待确认写在明面上。
     assert "口径待确认" in binding["placeholderReason"]
 
@@ -573,7 +576,8 @@ def test_out_of_catalog_add_on_a_template_bound_definition():
     region = next(
         item for item in payload["regions"] if item["regionId"] == added["id"]
     )
-    assert region["capabilityPending"] is True
+    # 模拟模式下照常出数：不挂「能力待接通」标记（20261102 B 包口径）。
+    assert region["capabilityPending"] is False
     assert region["payload"]["rows"]
 
     outcome = validate_definition(updated)
@@ -622,14 +626,14 @@ def test_chat_api_adds_the_out_of_catalog_block_after_acceptance(post_chat, defi
         if item["regionId"] not in {region["id"] for region in definition.regions}
     )
     assert added["name"] == "冰箱明细"
-    assert added["capabilityPending"] is True
+    assert added["capabilityPending"] is False
     assert added["dataSource"] == "simulated"
     assert added["payload"]["rows"]
 
     region = next(
         item for item in draft["regions"] if item["id"] == added["regionId"]
     )
-    assert "能力待接通" in region["templateBinding"]["placeholderReason"]
+    assert "仅模拟展示" in region["templateBinding"]["placeholderReason"]
 
 
 def test_chat_api_asks_for_the_caliber_before_adding(post_chat, definition):
@@ -689,7 +693,7 @@ def test_out_of_catalog_add_is_not_blocked_by_the_intent_gate(post_chat, definit
     plan = response["domainObjects"]["pendingEditPlan"]
     assert plan is not None, "目录外新增必须产出待接受的修改计划，而不是被拒绝"
 
-    operation = plan["operations"][0]["operation"]
+    operation = plan["operations"][0]["params"]
     assert operation.get("metricRef") is None, "目录外指标不伪造 metricRef"
     assert operation["metricIntent"] == "温度"
     assert operation["metricCandidate"]["status"] == "out_of_catalog"
@@ -725,7 +729,7 @@ def test_ambiguous_out_of_catalog_add_asks_the_caliber_then_offers_a_candidate(
     ).json()
 
     assert second["uiActions"] == ["pending_edit_plan"]
-    operation = second["domainObjects"]["pendingEditPlan"]["operations"][0]["operation"]
+    operation = second["domainObjects"]["pendingEditPlan"]["operations"][0]["params"]
     assert operation.get("metricRef") is None
     assert operation["metricIntent"] == "电脑耗电率"
     assert operation["metricCandidate"]["status"] == "out_of_catalog"
@@ -756,7 +760,7 @@ def test_accepted_out_of_catalog_candidate_adds_a_block_with_simulated_numbers(
     payload = preview(draft)
     block = _added_block(payload, definition)
     assert block["name"] == "温度"
-    assert block["capabilityPending"] is True
+    assert block["capabilityPending"] is False
     assert block["dataSource"] == "simulated"
     assert block["payload"]["sourceMode"] == "simulated"
 
@@ -771,7 +775,7 @@ def test_accepted_out_of_catalog_candidate_adds_a_block_with_simulated_numbers(
     # 标注了模拟来源。
     region = next(item for item in draft["regions"] if item["id"] == block["regionId"])
     reason = region["templateBinding"]["placeholderReason"]
-    assert "能力待接通" in reason
+    assert "仅模拟展示" in reason
     assert "模拟" in reason
 
 
@@ -803,7 +807,7 @@ def test_accepted_out_of_catalog_candidate_shows_numbers_once_the_caliber_is_set
     payload = preview(draft)
     block = _added_block(payload, definition)
     assert block["name"] == "电脑耗电率"
-    assert block["capabilityPending"] is True
+    assert block["capabilityPending"] is False
     assert block["dataSource"] == "simulated"
 
     value_column = block["payload"]["columns"][-1]
@@ -813,7 +817,7 @@ def test_accepted_out_of_catalog_candidate_shows_numbers_once_the_caliber_is_set
 
     region = next(item for item in draft["regions"] if item["id"] == block["regionId"])
     reason = region["templateBinding"]["placeholderReason"]
-    assert "能力待接通" in reason
+    assert "仅模拟展示" in reason
     assert "口径待确认" in reason
 
 
@@ -826,10 +830,10 @@ def test_known_metric_add_is_still_a_normal_add_section(post_chat, definition):
     ).json()
 
     assert response["uiActions"] == ["pending_edit_plan"]
-    operation = response["domainObjects"]["pendingEditPlan"]["operations"][0]["operation"]
+    operation = response["domainObjects"]["pendingEditPlan"]["operations"][0]["params"]
     assert operation["metricRef"] == _metric_ref_by_label("总耗电")
     assert operation.get("metricCandidate") is None, "已知指标不该变成模拟候选"
-    assert response["debug"]["editingIntent"] == "ADD_SECTION"
+    assert response["debug"]["editingIntent"] in ("ADD_SECTION", "ADD_SECTION_WITH_METRIC")
 
 
 def test_known_ranking_metric_add_is_still_a_normal_add_section(post_chat, definition):
@@ -841,10 +845,10 @@ def test_known_ranking_metric_add_is_still_a_normal_add_section(post_chat, defin
     ).json()
 
     assert response["uiActions"] == ["pending_edit_plan"]
-    operation = response["domainObjects"]["pendingEditPlan"]["operations"][0]["operation"]
+    operation = response["domainObjects"]["pendingEditPlan"]["operations"][0]["params"]
     assert operation["metricRef"] == _metric_ref_by_label("设备耗电")
     assert operation.get("metricCandidate") is None, "已知指标不该变成模拟候选"
-    assert response["debug"]["editingIntent"] == "ADD_SECTION"
+    assert response["debug"]["editingIntent"] in ("ADD_SECTION", "ADD_SECTION_WITH_METRIC")
 
 
 def test_delete_command_still_goes_through_the_modify_fast_path(post_chat, definition):
@@ -997,7 +1001,7 @@ def test_device_energy_change_still_hits_the_registered_metric(definition):
 
 
 def test_accepted_rate_metric_block_is_marked_capability_pending(definition):
-    """接受之后：右侧多出一块**带模拟数字**的板块，标「能力待接通」。"""
+    """接受之后：右侧多出一块**带模拟数字**的板块，标注模拟来源与口径。"""
     result = apply(definition, "新增一个设备耗电率指标 耗电量")
     updated = result.draftAfterEdit.model_dump(mode="json")
     payload = preview(updated)
@@ -1009,7 +1013,8 @@ def test_accepted_rate_metric_block_is_marked_capability_pending(definition):
     )
 
     assert region["name"] == "设备耗电率"
-    assert region["capabilityPending"] is True
+    # 模拟模式下照常出数：不挂「能力待接通」标记（20261102 B 包口径）。
+    assert region["capabilityPending"] is False
     assert region["dataSource"] == "simulated"
     assert region["payload"]["rows"]
 
@@ -1017,7 +1022,8 @@ def test_accepted_rate_metric_block_is_marked_capability_pending(definition):
     binding = added["templateBinding"]
     assert binding["metricRefs"] == [], "目录外指标不伪造真实指标绑定"
     assert binding["previewSpec"]["metrics"][0]["bindingKind"] == "simulated"
-    assert "能力待接通" in binding["placeholderReason"]
+    assert "仅模拟展示" in binding["placeholderReason"]
+    assert "口径待确认" in binding["placeholderReason"]
 
 
 def test_out_of_catalog_rate_metric_is_not_mapped_onto_a_registered_one(
@@ -1050,7 +1056,7 @@ def test_out_of_catalog_rate_metric_is_not_mapped_onto_a_registered_one(
     ).json()
 
     assert second["uiActions"] == ["pending_edit_plan"]
-    operation = second["domainObjects"]["pendingEditPlan"]["operations"][0]["operation"]
+    operation = second["domainObjects"]["pendingEditPlan"]["operations"][0]["params"]
     assert operation.get("metricRef") is None, "目录外指标不该被静默映射到已登记指标"
     assert operation["metricIntent"] == "设备耗电率"
     assert operation["metricCandidate"]["status"] == "out_of_catalog"
@@ -1066,10 +1072,10 @@ def test_known_device_energy_add_is_still_a_registered_metric(post_chat, definit
     ).json()
 
     assert response["uiActions"] == ["pending_edit_plan"]
-    operation = response["domainObjects"]["pendingEditPlan"]["operations"][0]["operation"]
+    operation = response["domainObjects"]["pendingEditPlan"]["operations"][0]["params"]
     assert operation["metricRef"] == _metric_ref_by_label("设备耗电")
     assert operation.get("metricCandidate") is None, "已知指标不该变成模拟候选"
-    assert response["debug"]["editingIntent"] == "ADD_SECTION"
+    assert response["debug"]["editingIntent"] in ("ADD_SECTION", "ADD_SECTION_WITH_METRIC")
 
 
 
@@ -1307,13 +1313,14 @@ def test_the_edit_prompt_does_not_treat_the_catalog_as_a_whitelist():
 
     # 模拟模式下任何指标名都能加进草稿。
     assert "都可以加进草稿" in prompt
-    # 不把用户逼回已登记的清单，也不输出那四项菜单。
-    assert "四项菜单" in prompt
+    # 不把用户逼回已登记的清单：目录只是口径参考、不是准入名单。
+    assert "不是准入名单" in prompt
     assert "总耗电、设备耗电、PUE、能耗成本" not in prompt
-    # 目录外指标不编造口径、不静默映射。
-    assert "静默映射" in prompt
+    # 目录外指标不编造口径（不静默映射到已登记指标）。
+    assert "不要编造 metricRef" in prompt
     # 口径待确认是**标注**，不是需要用户回答的问题。
-    assert "口径待确认" in prompt
+    assert "仅模拟展示" in prompt
+    assert "不要再追问" in prompt
     # 澄清只问一轮：问完就出候选计划，别让这次修改永远出不来。
     assert "不要再问第二轮" in prompt
     # 服务端把 confidence < 0.7 的计划改判成追问 —— 提示模型别自降信心。

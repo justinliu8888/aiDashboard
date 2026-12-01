@@ -44,7 +44,32 @@ from app.schemas.report_plan import ComponentType, DisplayIntent, GrainUnit
 #:
 #: 1.0.1 —— 补回指令词正则里被漏掉的否定 lookbehind（「不要那种柱状图」
 #: 里的「要」不再被当成指令词），并让禁用条件与指令词层同口径。
-RULE_LIBRARY_VERSION = "1.0.1"
+#:
+#: 1.1.0 —— 第七批：①「用户明确指定」一族补上十种新图型与四类新组件的
+#: 类型词（中文说法 + 枚举值）；②指令词补「改为 / 变为 / 切换为」；
+#: ③「按展示目的映射」在模型已选第七批扩展类型时禁用 —— 这些类型没有
+#: displayIntent 语义，映射不该把它们改写成折线/柱状/饼图（模型已经写了
+#: map 的 CHOROPLETH 绑定，却被 composition→pie 改写，是这一版的动机）。
+RULE_LIBRARY_VERSION = "1.1.0"
+
+#: 第七批扩展组件类型（十图型 + 四组件）。**唯一来源**是
+#: ``schemas.report_plan.ComponentType`` 的第七批成员 —— 这里只引用，不再抄一份白名单。
+EXTENDED_MODEL_COMPONENT_TYPES: frozenset[ComponentType] = frozenset({
+    ComponentType.STACKED_AREA_CHART,
+    ComponentType.SCATTER_CHART,
+    ComponentType.BUBBLE_CHART,
+    ComponentType.HISTOGRAM_CHART,
+    ComponentType.BOXPLOT_CHART,
+    ComponentType.HEATMAP_CHART,
+    ComponentType.RADAR_CHART,
+    ComponentType.GAUGE_CHART,
+    ComponentType.WATERFALL_CHART,
+    ComponentType.COMBO_CHART,
+    ComponentType.MAP,
+    ComponentType.GANTT,
+    ComponentType.DIAGRAM,
+    ComponentType.PLUGIN,
+})
 
 
 def rule_library_version() -> str:
@@ -84,6 +109,9 @@ COND_MODEL_DECLARED_COLUMNS = "model_declared_columns"
 COND_GRAIN_DECLARED = "grain_declared"
 #: 用户在需求里点名了栏目即成立。
 COND_COLUMN_HINTS_PRESENT = "column_hints_present"
+#: 模型的候选组件类型是第七批扩展类型（十图型 + 四组件）即成立 ——
+#: 这些类型**没有** displayIntent 语义，按展示目的的映射不该改写它们。
+COND_MODEL_TYPE_IS_EXTENDED = "model_type_is_extended"
 
 
 # ---------- 指令与否定 ----------
@@ -106,7 +134,7 @@ COND_COLUMN_HINTS_PRESENT = "column_hints_present"
 #: 「用／要」。（``使用`` 本身另有一个指令词写法，``用户`` 的「用」在词首 ——
 #: 详见规则库文档 §2「指令词的例外」。）
 _DIRECTIVE_RE = re.compile(
-    r"(?:改用|改成|换成|做成|画成|变成|呈现为|显示为|表示为|展示为|使用|采用|画"
+    r"(?:改用|改成|改为|变为|切换为|换成|做成|画成|变成|呈现为|显示为|表示为|展示为|使用|采用|画"
     r"|(?<![不别户使适利运])用"
     r"|(?<![不别])要"
     r"|以)"
@@ -137,6 +165,17 @@ COMPONENT_TYPE_LABEL: dict[ComponentType, str] = {
     ComponentType.PIE_CHART: "占比图",
     ComponentType.TABLE: "表格",
     ComponentType.TEXT: "文字板块",
+    # 第四批（20261112）：八类新组件的中文名。
+    # 这张表是**组件类型的标签唯一出处** —— 少写一项，说明里就会退成
+    # 英文 key，甚至让整份方案的定稿说明崩掉。
+    ComponentType.IMAGE: "图片",
+    ComponentType.LEGEND: "独立图例",
+    ComponentType.DIVIDER: "分隔线",
+    ComponentType.SPACER: "留白",
+    ComponentType.REPEATER: "重复区",
+    ComponentType.TIMELINE: "时间线",
+    ComponentType.MATRIX: "矩阵",
+    ComponentType.PIVOT_TABLE: "透视表",
 }
 
 DISPLAY_INTENT_LABEL: dict[DisplayIntent, str] = {
@@ -374,7 +413,11 @@ MAPPING_RULES: tuple[DisplayRule, ...] = (
             RuleCondition(COND_DISPLAY_INTENT_IS, DisplayIntent.TOTAL.value),
         ),
         suggested_display=ComponentType.METRIC_CARD.value,
-        disabled_when=(RuleCondition(COND_TYPE_NOT_RENDERABLE),),
+        disabled_when=(
+            RuleCondition(COND_TYPE_NOT_RENDERABLE),
+            # 模型已选第七批扩展类型时不改写（扩展类型没有 displayIntent 语义）。
+            RuleCondition(COND_MODEL_TYPE_IS_EXTENDED),
+        ),
         explain_template="按展示目的「{intent_label}」选{component_label}。",
         reason_template="按展示目的「{intent_label}」",
         match_values=(DisplayIntent.TOTAL.value,),
@@ -388,7 +431,10 @@ MAPPING_RULES: tuple[DisplayRule, ...] = (
             RuleCondition(COND_DISPLAY_INTENT_IS, DisplayIntent.TREND.value),
         ),
         suggested_display=ComponentType.LINE_CHART.value,
-        disabled_when=(RuleCondition(COND_TYPE_NOT_RENDERABLE),),
+        disabled_when=(
+            RuleCondition(COND_TYPE_NOT_RENDERABLE),
+            RuleCondition(COND_MODEL_TYPE_IS_EXTENDED),
+        ),
         explain_template="按展示目的「{intent_label}」选{component_label}。",
         reason_template="按展示目的「{intent_label}」",
         match_values=(DisplayIntent.TREND.value,),
@@ -402,7 +448,10 @@ MAPPING_RULES: tuple[DisplayRule, ...] = (
             RuleCondition(COND_DISPLAY_INTENT_IS, DisplayIntent.COMPARISON.value),
         ),
         suggested_display=ComponentType.BAR_CHART.value,
-        disabled_when=(RuleCondition(COND_TYPE_NOT_RENDERABLE),),
+        disabled_when=(
+            RuleCondition(COND_TYPE_NOT_RENDERABLE),
+            RuleCondition(COND_MODEL_TYPE_IS_EXTENDED),
+        ),
         explain_template="按展示目的「{intent_label}」选{component_label}。",
         reason_template="按展示目的「{intent_label}」",
         match_values=(DisplayIntent.COMPARISON.value,),
@@ -416,7 +465,12 @@ MAPPING_RULES: tuple[DisplayRule, ...] = (
             RuleCondition(COND_DISPLAY_INTENT_IS, DisplayIntent.COMPOSITION.value),
         ),
         suggested_display=ComponentType.PIE_CHART.value,
-        disabled_when=(RuleCondition(COND_TYPE_NOT_RENDERABLE),),
+        disabled_when=(
+            RuleCondition(COND_TYPE_NOT_RENDERABLE),
+            # 「分区着色地图」被模型写成 map + CHOROPLETH 绑定时，
+            # 不许再按「看构成占比」改回饼图。
+            RuleCondition(COND_MODEL_TYPE_IS_EXTENDED),
+        ),
         explain_template="按展示目的「{intent_label}」选{component_label}。",
         reason_template="按展示目的「{intent_label}」",
         match_values=(DisplayIntent.COMPOSITION.value,),
@@ -430,7 +484,10 @@ MAPPING_RULES: tuple[DisplayRule, ...] = (
             RuleCondition(COND_DISPLAY_INTENT_IS, DisplayIntent.RECORDS.value),
         ),
         suggested_display=ComponentType.TABLE.value,
-        disabled_when=(RuleCondition(COND_TYPE_NOT_RENDERABLE),),
+        disabled_when=(
+            RuleCondition(COND_TYPE_NOT_RENDERABLE),
+            RuleCondition(COND_MODEL_TYPE_IS_EXTENDED),
+        ),
         explain_template="按展示目的「{intent_label}」选{component_label}。",
         reason_template="按展示目的「{intent_label}」",
         match_values=(DisplayIntent.RECORDS.value,),
@@ -478,6 +535,42 @@ EXPLICIT_TYPE_RULES: tuple[DisplayRule, ...] = (
     _explicit_rule("DR-EXPLICIT-PIE", "饼图", ComponentType.PIE_CHART),
     _explicit_rule("DR-EXPLICIT-RATIO-CHART", "占比图", ComponentType.PIE_CHART),
     _explicit_rule("DR-EXPLICIT-TABLE", "表格", ComponentType.TABLE),
+    # ---- 第七批：十种新图型 + 四类新组件的「用户明确指定」类型词 ----
+    # 中文说法 + 枚举值都算（用户会说「改成 map」「用 histogram_chart」，
+    # 也会说「改为流程图形式」）。清单与 ``ComponentType`` 第七批成员一一对应。
+    _explicit_rule("DR-EXPLICIT-STACKED-AREA", "堆叠面积图", ComponentType.STACKED_AREA_CHART),
+    _explicit_rule("DR-EXPLICIT-STACKED-AREA-EN", "stacked_area_chart", ComponentType.STACKED_AREA_CHART),
+    _explicit_rule("DR-EXPLICIT-SCATTER", "散点图", ComponentType.SCATTER_CHART),
+    _explicit_rule("DR-EXPLICIT-SCATTER-EN", "scatter_chart", ComponentType.SCATTER_CHART),
+    _explicit_rule("DR-EXPLICIT-BUBBLE", "气泡图", ComponentType.BUBBLE_CHART),
+    _explicit_rule("DR-EXPLICIT-BUBBLE-EN", "bubble_chart", ComponentType.BUBBLE_CHART),
+    _explicit_rule("DR-EXPLICIT-HISTOGRAM", "直方图", ComponentType.HISTOGRAM_CHART),
+    _explicit_rule("DR-EXPLICIT-HISTOGRAM-EN", "histogram_chart", ComponentType.HISTOGRAM_CHART),
+    _explicit_rule("DR-EXPLICIT-BOXPLOT", "箱线图", ComponentType.BOXPLOT_CHART),
+    _explicit_rule("DR-EXPLICIT-BOXPLOT-EN", "boxplot_chart", ComponentType.BOXPLOT_CHART),
+    _explicit_rule("DR-EXPLICIT-HEATMAP", "热力图", ComponentType.HEATMAP_CHART),
+    _explicit_rule("DR-EXPLICIT-HEATMAP-EN", "heatmap_chart", ComponentType.HEATMAP_CHART),
+    _explicit_rule("DR-EXPLICIT-RADAR", "雷达图", ComponentType.RADAR_CHART),
+    _explicit_rule("DR-EXPLICIT-RADAR-EN", "radar_chart", ComponentType.RADAR_CHART),
+    _explicit_rule("DR-EXPLICIT-GAUGE", "仪表盘", ComponentType.GAUGE_CHART),
+    _explicit_rule("DR-EXPLICIT-GAUGE-ALT", "仪表图", ComponentType.GAUGE_CHART),
+    _explicit_rule("DR-EXPLICIT-GAUGE-EN", "gauge_chart", ComponentType.GAUGE_CHART),
+    _explicit_rule("DR-EXPLICIT-WATERFALL", "瀑布图", ComponentType.WATERFALL_CHART),
+    _explicit_rule("DR-EXPLICIT-WATERFALL-EN", "waterfall_chart", ComponentType.WATERFALL_CHART),
+    _explicit_rule("DR-EXPLICIT-COMBO", "组合图", ComponentType.COMBO_CHART),
+    _explicit_rule("DR-EXPLICIT-COMBO-EN", "combo_chart", ComponentType.COMBO_CHART),
+    _explicit_rule("DR-EXPLICIT-MAP-CHOROPLETH", "分区着色", ComponentType.MAP),
+    _explicit_rule("DR-EXPLICIT-MAP", "地图", ComponentType.MAP),
+    _explicit_rule("DR-EXPLICIT-MAP-EN", "map", ComponentType.MAP),
+    _explicit_rule("DR-EXPLICIT-GANTT", "甘特图", ComponentType.GANTT),
+    _explicit_rule("DR-EXPLICIT-GANTT-EN", "gantt", ComponentType.GANTT),
+    _explicit_rule("DR-EXPLICIT-DIAGRAM-TOPOLOGY", "拓扑图", ComponentType.DIAGRAM),
+    _explicit_rule("DR-EXPLICIT-DIAGRAM-FLOW", "流程图", ComponentType.DIAGRAM),
+    _explicit_rule("DR-EXPLICIT-DIAGRAM-PROCESS", "过程图", ComponentType.DIAGRAM),
+    _explicit_rule("DR-EXPLICIT-DIAGRAM", "关系图", ComponentType.DIAGRAM),
+    _explicit_rule("DR-EXPLICIT-DIAGRAM-EN", "diagram", ComponentType.DIAGRAM),
+    _explicit_rule("DR-EXPLICIT-PLUGIN", "插件", ComponentType.PLUGIN),
+    _explicit_rule("DR-EXPLICIT-PLUGIN-EN", "plugin", ComponentType.PLUGIN),
 )
 
 
@@ -755,6 +848,8 @@ def _condition_holds(
         return context.model_component_type == _as_component_type(condition.value)
     if kind == COND_MODEL_TYPE_IS_NOT:
         return context.model_component_type != _as_component_type(condition.value)
+    if kind == COND_MODEL_TYPE_IS_EXTENDED:
+        return context.model_component_type in EXTENDED_MODEL_COMPONENT_TYPES
     if kind == COND_DISPLAY_INTENT_IS:
         try:
             return context.display_intent == DisplayIntent(condition.value)

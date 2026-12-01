@@ -164,9 +164,18 @@ def decorate_chart_payload(
     payload["encodings"] = encodings
 
     axes = _as_dict(component.get("axes"))
-    payload["axes"] = {
-        str(name): dict(spec) for name, spec in axes.items() if isinstance(spec, dict)
+    # **合并，不整表覆盖**：新图型（组合图）载荷里的 ``axes`` 带 ``y0`` / ``y1``
+    # 两根纵轴，整表覆盖会把第二根轴（% 那一根）弄丢 —— 定义里声明的
+    # ``x`` / ``y`` 照样生效，载荷自带的轴标题也留着。
+    merged_axes = {
+        str(name): dict(spec)
+        for name, spec in _as_dict(payload.get("axes")).items()
+        if isinstance(spec, dict)
     }
+    for name, spec in axes.items():
+        if isinstance(spec, dict):
+            merged_axes[str(name)] = dict(spec)
+    payload["axes"] = merged_axes
 
     # ---- 纵轴的数值格式：轴上没声明时，取**纵轴通道**声明的格式 ----
     #
@@ -189,9 +198,15 @@ def decorate_chart_payload(
     payload["legend"] = bool(legend) if isinstance(legend, bool) else True
 
     series_colors = _as_dict(component.get("seriesColors"))
-    payload["seriesColors"] = {
+    decorated_colors = {
         str(name): str(value) for name, value in series_colors.items()
     }
+    # 造数层（extended 图型）已把指标键展开成**显示名**双键表；
+    # 这里只做**合并**，不整表覆盖 —— 否则显示名键丢失，
+    # combo 这类按系列名取色的渲染就拿不到定义的配色。
+    for key, value in _as_dict(payload.get("seriesColors")).items():
+        decorated_colors.setdefault(str(key), str(value))
+    payload["seriesColors"] = decorated_colors
 
     payload["tooltipFields"] = [
         str(item) for item in _as_list(component.get("tooltipFields")) if str(item).strip()

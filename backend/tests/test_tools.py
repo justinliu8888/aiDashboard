@@ -451,14 +451,29 @@ def test_submit_clarification_records_missing_info():
 
 
 def test_submit_edit_plan_carries_options():
-    """用户表达含糊时，模型要给出候选选项而不是自己决定。"""
+    """用户表达含糊时，模型要给出候选选项而不是自己决定。
+
+    新契约（20261123 重构）：只收 operations 清单；先 browse 后提交；
+    options 随同一份提交带上，让用户选。
+    """
+    definition = build_definition_draft("A 机房能耗日报", "room_a")
+    session_service.repository.upsert_session(
+        session_id="sess_tool_edit_plan",
+        state="USER_EDITING_TEMPLATE",
+        snapshot={"definition": definition.model_dump(mode="json")},
+    )
+    bind_session_key(_SessionKey("sess_tool_edit_plan"))
+    _bind_scope(state=AgentState.USER_EDITING_TEMPLATE)
+    registry.get_runner("browse_edit_capabilities")(op="SET_CHART_KIND")
     result = registry.get_runner("submit_edit_plan")(
-        intent="SUGGEST_VISUALIZATION",
-        target={"regionId": "region_total_energy"},
-        operation={},
+        operations=[{
+            "op": "SET_CHART_KIND",
+            "target": {"regionId": "region_hourly_trend"},
+            "params": {"chartKind": "BAR"},
+        }],
         options=[{"value": "BAR", "label": "柱状图"}],
     )
-    assert result["accepted"] is True
+    assert result["accepted"] is True, result
     payload = peek_submission()["payload"]
     assert payload["options"][0]["value"] == "BAR"
 
@@ -521,14 +536,39 @@ def test_take_submission_clears():
 
 def test_child_task_submission_is_visible_to_parent():
     async def run():
+        # 新契约：改名 = SET_PRESENTATION 包装 SET_METADATA；
+        # 提交前要先展开要用的操作（顶层与子操作都要）。
+        definition = build_definition_draft("A 机房能耗日报", "room_a")
+        session_service.repository.upsert_session(
+            session_id="sess_tool_child_task",
+            state="USER_EDITING_TEMPLATE",
+            snapshot={"definition": definition.model_dump(mode="json")},
+        )
+        bind_session_key(_SessionKey("sess_tool_child_task"))
+        bind_tool_context(ToolContext(state=AgentState.USER_EDITING_TEMPLATE))
+        from app.tools.browse_edit_capabilities_tool import run as browse
+
+        browse(op="SET_PRESENTATION")
+        browse(op="SET_METADATA")
+
         async def submit():
             return registry.get_runner("submit_edit_plan")(
-                intent="RENAME_REPORT", operation={"newTitle": "新报表"}
+                operations=[{
+                    "op": "SET_PRESENTATION",
+                    "target": {},
+                    "params": {"operations": [
+                        {"op": "SET_METADATA", "params": {"name": "新报表"}},
+                    ]},
+                }],
             )
 
         result = await asyncio.create_task(submit())
-        assert result["accepted"] is True
-        assert take_submission()["payload"]["operation"]["newTitle"] == "新报表"
+        assert result["accepted"] is True, result
+        payload = take_submission()["payload"]
+        assert (
+            payload["operations"][0]["params"]["operations"][0]["params"]["name"]
+            == "新报表"
+        )
         assert peek_submission() is None
 
     asyncio.run(run())

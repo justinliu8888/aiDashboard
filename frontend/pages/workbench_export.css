@@ -1,0 +1,260 @@
+/* 前端「第六批打印排版与导出」样式。
+   与既有工作台风格一致：小圆角、细边框、克制的配色。
+   打印专属组件在网页里用**虚线边框 + 用途标签**标出来，
+   让用户一眼看出「这不是普通数据卡」。 */
+
+.wbe-print-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 12px;
+  color: #475569;
+}
+
+.wbe-print-header {
+  border-color: #bfdbfe;
+  background: #eff6ff;
+}
+
+.wbe-print-footer {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+
+.wbe-print-toc {
+  border-color: #ddd6fe;
+  background: #f5f3ff;
+}
+
+.wbe-print-break {
+  border-color: #fed7aa;
+  background: #fff7ed;
+}
+
+.wbe-print-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #334155;
+  color: #f8fafc;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
+.wbe-print-text {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.wbe-print-note {
+  color: #64748b;
+  font-size: 11px;
+}
+
+/* ---- 导出面板 ---- */
+
+.wbe-export-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #ffffff;
+  font-size: 12px;
+}
+
+.wbe-export-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wbe-export-label {
+  min-width: 84px;
+  color: #64748b;
+}
+
+.wbe-export-select,
+.wbe-export-input {
+  flex: 1 1 160px;
+  min-width: 120px;
+  padding: 4px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 12px;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.wbe-export-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #334155;
+}
+
+.wbe-export-note {
+  color: #64748b;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.wbe-export-button {
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: 1px solid #1d4ed8;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wbe-export-button:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+.wbe-export-status {
+  color: #334155;
+  font-size: 11px;
+  min-height: 16px;
+}
+
+.wbe-export-status.is-error {
+  color: #b91c1c;
+}
+
+.wbe-export-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wbe-export-task {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.wbe-export-task-title {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.wbe-export-task-state {
+  color: #64748b;
+  font-size: 11px;
+}
+
+.wbe-export-task-error {
+  color: #b91c1c;
+  font-size: 11px;
+}
+
+.wbe-export-download {
+  color: #1d4ed8;
+  text-decoration: underline;
+  font-size: 11px;
+}
+
+.wbe-export-retry {
+  padding: 2px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+/* ---- 打印预览 ---- */
+
+.wbe-preview-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-height: 320px;
+}
+
+.wbe-preview-bar {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.wbe-preview-title {
+  font-weight: 700;
+  color: #0f172a;
+  font-size: 13px;
+}
+
+.wbe-preview-meta {
+  color: #64748b;
+  font-size: 11px;
+}
+
+.wbe-preview-frame {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 300px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #eef1f5;
+}
+
+/* ---- 对话框（打印预览 / 导出面板） ---- */
+
+.wbe-dialog {
+  width: min(920px, 92vw);
+  max-height: 88vh;
+  padding: 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.22);
+  overflow: hidden;
+}
+
+.wbe-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.38);
+}
+
+.wbe-dialog-body {
+  max-height: 76vh;
+  overflow: auto;
+  padding: 14px;
+}
+
+.wbe-dialog-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 10px 14px;
+  border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.wbe-dialog-close {
+  padding: 4px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 12px;
+  cursor: pointer;
+}

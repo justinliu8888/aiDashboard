@@ -74,6 +74,9 @@ SNAPSHOT_ALLOWED_KEYS: tuple[str, ...] = (
     "previewContext",
     "previewPayload",
     "lastReportRun",
+    # 20261123 重构：会话绑定**草稿工作区**对象（权威工作区优先，验收
+    # R01）—— 快照里存的是工作区草稿 id，不是草稿内容。
+    "draftId",
 )
 
 #: 允许列表里**不依赖票05**就该存在的键。

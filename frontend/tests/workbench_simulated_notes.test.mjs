@@ -35,7 +35,7 @@ function load() {
     renderGenerationInputs: () => "", renderJsonInputIssuesHtml: () => "",
   };
   vm.createContext(sandbox);
-  for (const name of ["readSourceMode", "readReportSourceMode", "readCapabilityNotes", "readRegionDisplayNotes", "renderSourceNoteHtml", "renderRegionPayloadBody", "renderRegionCard", "renderPanelHeader"]) {
+  for (const name of ["readSourceMode", "readReportSourceMode", "readCapabilityNotes", "readRegionDisplayNotes", "renderSourceNoteHtml", "renderRegionPayloadBody", "renderRegionScopeLine", "renderRegionCard", "renderPanelHeader"]) {
     vm.runInContext(extract(name), sandbox);
   }
   return sandbox;

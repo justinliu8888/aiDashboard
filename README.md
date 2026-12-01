@@ -53,7 +53,7 @@
 
 - macOS 或 Linux
 - Python 3.10+，推荐 Python 3.11+
-- Node.js 20.19+（仅运行 Evalite 评测时需要）
+- Node.js（运行前端自检脚本时需要）
 - 可访问页面所使用的 CDN 资源
 - 火山方舟 API Key（仅 `AGENT_IMPL=agentscope` 时需要）
 
@@ -162,7 +162,6 @@ ai功能/
 ├── v1/、v2/、v3/              # 三代静态原型和产品说明
 ├── flows/                     # 前端交互冒烟流程
 ├── checks.json                # v3 四页静态自检配置
-├── evals/                     # Evalite 接口契约评测
 ├── bench/                     # LLM TTFT/TPOT 性能脚本
 ├── docs/                      # ADR 与 Agent 协作文档
 ├── GLOSSARY.md                # 领域术语
@@ -239,22 +238,6 @@ python3 scripts/smoke_e2e.py
 ```bash
 cd backend
 AGENT_IMPL=agentscope python3 scripts/smoke_llm.py
-```
-
-### Evalite 评测
-
-先保持后端运行，再打开另一个终端：
-
-```bash
-cd evals
-npm ci
-npm run eval:run
-```
-
-开发监听模式：
-
-```bash
-npm run eval:dev
 ```
 
 ### 前端静态自检

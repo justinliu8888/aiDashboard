@@ -217,6 +217,66 @@ def redact(value: Any, *, limit: int = 200) -> Any:
     return _redact_with_flag(value, limit=limit)[0]
 
 
+def _fold_json_arrays(text: str) -> tuple[str, bool]:
+    """把**嵌入正文**的 JSON 数组折叠成占位符（契约表 §4.3）。
+
+    用户贴的原始数据数组只允许落在输入记录表里；追踪摘要 / Debug 卡
+    拿到的是「有几项」的占位，不是数据原文。返回 ``(折叠后的文本, 是否折叠过)``。
+    """
+    out: list[str] = []
+    folded = False
+    index = 0
+    length = len(text)
+    while index < length:
+        start = text.find("[", index)
+        if start < 0:
+            out.append(text[index:])
+            break
+        # 找配对的闭括号（忽略字符串里的括号）。
+        depth = 0
+        end = -1
+        in_string = False
+        escape = False
+        for probe in range(start, length):
+            char = text[probe]
+            if in_string:
+                if escape:
+                    escape = False
+                elif char == "\\":
+                    escape = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+                if depth == 0:
+                    end = probe
+                    break
+        if end < 0:
+            out.append(text[index:])
+            break
+        segment = text[start : end + 1]
+        stripped = segment.strip()
+        if stripped.startswith("[") and stripped[1:2] in ("{", "["):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                out.append(text[index:start])
+                out.append(f"[JSON 数组，共 {len(parsed)} 项，原文只落输入记录表]")
+                folded = True
+                index = end + 1
+                continue
+        out.append(text[index : end + 1])
+        index = end + 1
+    return "".join(out), folded
+
+
 def _redact_with_flag(value: Any, *, limit: int = 200) -> tuple[Any, bool]:
     """脱敏 + 截断，并**如实报告**有没有裁剪过。
 
@@ -250,9 +310,11 @@ def _redact_with_flag(value: Any, *, limit: int = 200) -> tuple[Any, bool]:
         text = _BEARER_RE.sub("[redacted]", text)
         text = _SK_RE.sub("[redacted]", text)
         text = _CREDENTIAL_TEXT_RE.sub("[redacted]", text)
+        # 契约表 §4.3：用户贴的原始数据数组不进摘要（只落输入记录表）。
+        text, folded = _fold_json_arrays(text)
         if len(text) > limit:
             return text[:limit] + "[truncated]", True
-        return text, False
+        return text, folded
     if isinstance(value, (int, float, bool)) or value is None:
         return value, False
     return _redact_with_flag(str(value), limit=limit)
@@ -1225,6 +1287,174 @@ def _enforce_limits(directory: Path, path: Path, settings: Any) -> None:
 # 摘要
 # --------------------------------------------------------------------------
 
+def build_workflow_steps(
+    events: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """把既有事件确定性整理成**五步工作摘要**（验收 07-手动验收v1）。
+
+    每步 1–2 行，只说**已记录的事实**：
+        理解任务 / 定位卡片 / 编排工具 / 草稿试做 / 处理结果。
+
+    - 同一步多次重试在**该步内**合并概括；
+    - 只有调用记录没有结果时写「已调用某工具，结果未记录」；
+    - 没走到的步骤直接省略，不铺占位文案；
+    - 「处理结果」严格区分四件事：工具调用成功 ≠ 单步试做成功 ≠
+      候选出卡 ≠ 正式草稿提交 —— 各自要有事件依据才写。
+
+    纯整理，不调用模型。
+    """
+    items = list(events or [])
+    steps: list[dict[str, Any]] = []
+
+    # ---- 理解任务：请求摘要（用户原话的脱敏版）----
+    request_summary = ""
+    for event in items:
+        if event.get("name") == "request_source":
+            request_summary = str(
+                (event.get("result") or {}).get("requestSummary") or ""
+            ).strip()
+            break
+    if request_summary:
+        steps.append({"step": "理解任务", "summary": f"本轮修改要求：{request_summary}"})
+
+    calls = _tool_calls_of(items)
+
+    # ---- 定位卡片：试做步骤里的目标标题 / 区域，或读卡片调用 ----
+    trial_steps = _trial_steps(items)
+    located = ""
+    located_calls: list[str] = []
+    for call in calls:
+        name = str(call.get("name") or "")
+        if name == "get_current_region":
+            region_id = str((call.get("params") or {}).get("regionId") or "")
+            if call.get("result"):
+                located_calls.append(f"已读取区域 {region_id} 的详情" if region_id else "已读取区域详情")
+            else:
+                located_calls.append("已调用 get_current_region，结果未记录")
+        elif name == "get_current_draft":
+            if call.get("result"):
+                located_calls.append("已读取草稿结构")
+            else:
+                located_calls.append("已调用 get_current_draft，结果未记录")
+    for index in sorted(trial_steps):
+        info = trial_steps[index]
+        title = str(info.get("title") or "").strip()
+        region_id = str(info.get("regionId") or "").strip()
+        if title:
+            located = f"定位到「{title}」"
+            break
+        if region_id and not located:
+            located = f"定位到区域 {region_id}"
+            break
+    if located:
+        steps.append({"step": "定位卡片", "summary": located})
+    elif located_calls:
+        steps.append({"step": "定位卡片", "summary": "；".join(located_calls[:2])})
+
+    # ---- 编排工具：提交计划里的操作（多次提交合并）----
+    submit_plans: list[list[str]] = []
+    for call in calls:
+        name = str(call.get("name") or "")
+        if name != "submit_edit_plan":
+            continue
+        ops = [
+            str((operation or {}).get("op") or "").strip().upper()
+            for operation in ((call.get("params") or {}).get("operations") or [])
+            if isinstance(operation, dict)
+        ]
+        submit_plans.append([op for op in ops if op])
+    if submit_plans:
+        final_plan = submit_plans[-1] or []
+        merged_ops: list[str] = []
+        for plan in submit_plans:
+            for op in plan:
+                if op and op not in merged_ops:
+                    merged_ops.append(op)
+        summary = "选用 " + "、".join(merged_ops) if merged_ops else "编排了修改操作"
+        if len(submit_plans) > 1:
+            summary += f"（提交了 {len(submit_plans)} 次，前次被拒后调整重试）"
+        steps.append({"step": "编排工具", "summary": summary})
+
+    # ---- 草稿试做：按批次合并，失败给出具体位置 ----
+    batches: dict[str, dict[str, Any]] = {}
+    batch_order: list[str] = []
+    for event in items:
+        if event.get("stage") != STAGE_TRIAL:
+            continue
+        batch_id = str(event.get("batchId") or "")
+        key = batch_id or f"__batch_{len(batch_order)}"
+        if key not in batches:
+            batches[key] = {"ok": False, "failed_message": "", "any": False}
+            batch_order.append(key)
+        batch = batches[key]
+        batch["any"] = True
+        result = event.get("result") or {}
+        if result.get("notExecuted"):
+            continue
+        if result.get("ok") is True:
+            batch["ok"] = True
+        elif result.get("ok") is False and not batch["failed_message"]:
+            batch["failed_message"] = (
+                str(result.get("message") or "").strip()
+                or str(result.get("constraint") or "").strip()
+                or str(result.get("reason") or "").strip()
+            )
+    if batch_order:
+        summaries: list[str] = []
+        for index, key in enumerate(batch_order):
+            batch = batches[key]
+            label = f"第 {index + 1} 次" if len(batch_order) > 1 else "试做"
+            if batch["ok"]:
+                summaries.append(f"{label}副本试做通过")
+            elif batch["failed_message"]:
+                summaries.append(f"{label}未通过：{batch['failed_message']}")
+            else:
+                summaries.append(f"{label}未通过（原因未记录）")
+        steps.append({"step": "草稿试做", "summary": "；".join(summaries)})
+
+    # ---- 处理结果：四件事分开 —— 谁有事件依据写谁 ----
+    applied = False
+    applied_revision = 0
+    candidate_registered = False
+    for event in items:
+        stage = str(event.get("stage") or "")
+        if stage == STAGE_APPLY and event.get("applied") is True:
+            # 基线建立是**记账事实**（首轮把草稿登记进工作区），不是
+            # 「修改已提交」—— 不进「处理结果」（验收 08：用户改的东西
+            # 生效了才算）。
+            if str(event.get("name") or "") == "baseline_created":
+                continue
+            applied = True
+            # 工作区版本在 params/result 里（事件顶层的 revision 是
+            # **事件序号**，不是草稿版本 —— 不能混用）。
+            result = event.get("result") or {}
+            event_revision = (event.get("params") or {}).get(
+                "revision", result.get("revision")
+            )
+            try:
+                applied_revision = max(
+                    applied_revision, int(event_revision or 0)
+                )
+            except (TypeError, ValueError):
+                pass
+        if stage == STAGE_CANDIDATE and event.get("candidateRegistered") is True:
+            candidate_registered = True
+    if applied:
+        suffix = f"（工作区版本 {applied_revision}）" if applied_revision else ""
+        steps.append({"step": "处理结果", "summary": f"修改已提交，正式草稿已更新{suffix}。"})
+    elif candidate_registered:
+        steps.append(
+            {"step": "处理结果", "summary": "已生成修改确认卡，正式草稿待确认（未提交）。"}
+        )
+    elif any(
+        step["step"] in {"编排工具", "草稿试做"} for step in steps
+    ):
+        steps.append(
+            {"step": "处理结果", "summary": "未生成修改确认卡，正式草稿未改动。"}
+        )
+    return steps
+
+
 def build_lifecycle(events: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """**不归属某一轮**的阶段事实（接受、正式生效、错误）。
 
@@ -1294,6 +1524,8 @@ def trace_summary() -> dict[str, Any]:
             "revision": 0,
             "lifecycle": [],
             "rounds": [],
+            "workflowSteps": [],
+            "requestSummary": "",
             "messages": [],
         }
 
@@ -1382,6 +1614,17 @@ def trace_summary() -> dict[str, Any]:
         "lifecycle": build_lifecycle(events),
         # 逐轮人话摘要：与流式展示**同一份数据**。
         "rounds": rounds,
+        # 五步工作摘要（验收 07-手动验收v1）：与逐轮摘要同源（同一批事件）
+        # 确定性整理 —— 不调用模型。
+        "workflowSteps": build_workflow_steps(events),
+        "requestSummary": next(
+            (
+                str((e.get("result") or {}).get("requestSummary") or "").strip()
+                for e in events
+                if e.get("name") == "request_source"
+            ),
+            "",
+        ),
         "messages": _summary_messages(
             iterations=iterations,
             business_rounds=business_rounds,
@@ -3197,6 +3440,11 @@ def _publish_rounds(trace: dict[str, Any]) -> None:
     published = trace.get("publishedRounds")
     if not isinstance(published, dict):
         published = {}
+    workflow_steps = None
+    try:
+        workflow_steps = build_workflow_steps(trace.get("events") or [])
+    except Exception:  # noqa: BLE001 — 推送失败不影响聚合
+        workflow_steps = None
     for round_summary in rounds:
         key = str(round_summary.get("key"))
         fingerprint = _round_fingerprint(round_summary)
@@ -3208,6 +3456,9 @@ def _publish_rounds(trace: dict[str, Any]) -> None:
                 "kind": "round",
                 "traceId": str(trace.get("traceId") or ""),
                 "round": round_summary,
+                # 随轮次推送带上**最新**五步工作摘要：流式阶段默认区
+                # 就能更新（final 再收口一次，验收 07-手动验收v1）。
+                "workflowSteps": workflow_steps,
             }
         )
     trace["publishedRounds"] = published

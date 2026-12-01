@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 320" width="640" height="320" role="img" aria-label="机房总览示意">
+  <rect x="0" y="0" width="640" height="320" fill="#f8fafc"/>
+  <rect x="16" y="16" width="608" height="288" fill="none" stroke="#cbd5e1" stroke-width="2" rx="8"/>
+  <text x="32" y="48" font-family="system-ui, sans-serif" font-size="18" fill="#334155">机房总览</text>
+  <rect x="32" y="66" width="180" height="96" fill="#eef2ff" stroke="#a5b4fc" stroke-width="2" rx="6"/>
+  <text x="122" y="108" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" fill="#3730a3">机房A</text>
+  <text x="122" y="132" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#4f46e5">2 台空调</text>
+  <rect x="230" y="66" width="180" height="96" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2" rx="6"/>
+  <text x="320" y="108" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" fill="#065f46">机房B</text>
+  <text x="320" y="132" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#059669">1 台 UPS</text>
+  <rect x="428" y="66" width="180" height="96" fill="#fff7ed" stroke="#fdba74" stroke-width="2" rx="6"/>
+  <text x="518" y="108" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" fill="#9a3412">配电区</text>
+  <text x="518" y="132" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#c2410c">配电柜 2 面</text>
+  <path d="M32 200 H608" stroke="#e2e8f0" stroke-width="2"/>
+  <text x="32" y="230" font-family="system-ui, sans-serif" font-size="13" fill="#64748b">示意总览：仅用于核对版式，不代表实时状态</text>
+  <g font-family="system-ui, sans-serif" font-size="12" fill="#94a3b8">
+    <rect x="32" y="250" width="14" height="14" fill="#c7d2fe" stroke="#6366f1"/><text x="54" y="262">正常</text>
+    <rect x="110" y="250" width="14" height="14" fill="#fed7aa" stroke="#ea580c"/><text x="132" y="262">关注</text>
+    <rect x="188" y="250" width="14" height="14" fill="#fecaca" stroke="#dc2626"/><text x="210" y="262">异常</text>
+  </g>
+</svg>

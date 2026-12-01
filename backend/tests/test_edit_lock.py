@@ -148,25 +148,27 @@ def design_ready(design_client):
 
 
 def test_design_draft_ready_menu_locks_the_input(design_ready):
-    """模板已生成、等待下一步操作选择：菜单写 input_and_menu。"""
+    """草稿就绪即**统一编辑状态**（20261123 重构 05 §1）：无下一步菜单，
+    聊天直接可用 —— 不再挂「请选择下一步操作」菜单锁。"""
     _client, payload = design_ready
 
-    menu = payload["questions"][0]
-    assert menu["id"] == "template_edit_confirm"
-    assert menu["prompt"] == "请选择下一步操作："
-    assert menu["selectionOnly"] is True
-    assert menu["lockScope"] == LOCK_SCOPE_INPUT_AND_MENU
+    # 不再发「请选择下一步操作」菜单卡。
+    assert payload["questions"] == []
+    # 状态直接落到编辑态，草稿已就绪。
+    assert payload["state"] == "USER_EDITING_TEMPLATE"
+    assert payload["designPhase"] == "DRAFT_READY"
+    # 聊天不锁（没有 pendingChoice 菜单锁）。
+    stored = session_service.load_pending_choice(DESIGN_SESSION_ID)
+    assert stored is None
 
 
 def test_lock_scope_is_persisted_in_pending_choice(design_ready):
-    """同一份菜单既有响应又有落库副本（契约表 §5.3）：两处必须一致。"""
-    client, payload = design_ready
+    """草稿就绪会话：旧菜单锁已被清除（20261123 重构 05 §1）——
+    pendingChoice 不落任何「下一步」菜单；读取层也过滤旧下拉。"""
+    client, _payload = design_ready
 
     detail = client.get(f"/api/sessions/{DESIGN_SESSION_ID}").json()
-    stored = detail["pendingChoice"]["question"]
-    assert stored["lockScope"] == LOCK_SCOPE_INPUT_AND_MENU
-    assert stored["id"] == payload["questions"][0]["id"]
-    assert stored["lockScope"] == payload["questions"][0]["lockScope"]
+    assert detail["pendingChoice"] is None
 
 
 def test_plan_stage_does_not_lock_the_input(design_client):
@@ -185,7 +187,8 @@ def test_plan_stage_does_not_lock_the_input(design_client):
 
 
 def test_pending_edit_plan_menu_locks_the_input(post_chat, definition):
-    """待确认修改计划出现时恢复选择锁。"""
+    """待确认修改卡出现时**不再锁输入**（20261123 重构 05 §修改确认卡）：
+    等待确认期间聊天可用 —— 可以提问，也可以另提修改（后者排队）。"""
     payload = post_chat(
         "把趋势图改成按分钟粒度",
         state="USER_EDITING_TEMPLATE",
@@ -194,7 +197,7 @@ def test_pending_edit_plan_menu_locks_the_input(post_chat, definition):
 
     menu = payload["questions"][0]
     assert menu["id"] == "pending_edit_plan_confirm"
-    assert menu["lockScope"] == LOCK_SCOPE_INPUT_AND_MENU
+    assert menu["lockScope"] == LOCK_SCOPE_NONE
 
 
 def test_old_pending_choice_without_lock_scope_reads_as_menu_only(post_chat, definition):
@@ -230,36 +233,23 @@ def test_old_pending_choice_without_lock_scope_reads_as_menu_only(post_chat, def
 
 
 def test_modify_choice_enters_restricted_edit_input(design_ready):
-    """选「修改」：进入**受限修改输入**这一步，普通聊天继续锁着。
-
-    这一步的权威记录是服务端持久化的那一份（``pending_choice``）：
-    步骤身份、版本、归属草稿、允许提交什么都在里面。前端下一次提交要带
-    上这份关联，后端拿它核对 —— 不靠前端的布尔来源标志。
-    """
+    """草稿就绪后自由输入直接进入编辑（20261123 重构 05 §1）：
+    不再有「修改 → 受限输入」中转 —— 聊天框就是编辑入口。"""
     client, _payload = design_ready
 
-    response = _post_design(client, "修改", message_id="msg_3").json()
+    response = _post_design(client, "把 PUE 报表的名称改成 PUE 周报", message_id="msg_3").json()
 
-    assert response["state"] == "USER_EDITING_TEMPLATE"
-    # 走的是受限输入这张卡：不是「只能选」的菜单 → 卡片内提供专用输入。
-    menus = [
+    assert response["state"] in {"USER_EDITING_TEMPLATE", "ANALYZING"}
+    # 自由输入不产生受限输入步骤卡。
+    steps = [
         question
         for question in response["questions"]
-        if question.get("selectionOnly") and question.get("options")
+        if question.get("stepKind") == "edit_request"
     ]
-    assert menus == []
-    question = response["questions"][0]
-    assert question["id"] == "template_edit_request"
-    assert question["stepKind"] == "edit_request"
-    # 受限输入：输入框与发送按钮一起锁住，只有这张卡的专用输入能提交。
-    assert question["lockScope"] == LOCK_SCOPE_INPUT_AND_MENU
-    assert question["stepId"]
-    assert question["stepVersion"] == 1
-    assert question["allowedSubmissions"] == ["edit_text"]
-    # 步骤是**持久**的权威记录：刷新后仍然受限。
+    assert steps == []
+    # 编辑态聊天不锁：没有 pendingChoice 菜单锁（旧菜单已清除）。
     stored = session_service.load_pending_choice(DESIGN_SESSION_ID)
-    assert stored is not None
-    assert stored["question"]["stepId"] == question["stepId"]
+    assert stored is None or stored["question"]["id"] != "template_edit_confirm"
 
 
 def test_continue_adjust_returns_to_unified_dialog(post_chat, definition):
@@ -284,14 +274,14 @@ def test_continue_adjust_returns_to_unified_dialog(post_chat, definition):
     # 模板本身不变。
     assert definition.metadata["revision"] == revision_before
     assert response["domainObjects"]["pendingEditPlan"] is None
-    # 回到统一对话：给的是可继续说的入口，不是「只能选」的菜单。
+    # 回到统一对话：没有「只能选」的菜单，也没有锁（20261123 重构：
+    # 聊天直接可用）。
     menus = [
         question
         for question in response["questions"]
         if question.get("selectionOnly") and question.get("options")
     ]
     assert menus == []
-    assert response["questions"][0]["lockScope"] == LOCK_SCOPE_NONE
 
 
 # --------------------------------------------------------------------------
@@ -388,52 +378,40 @@ def test_query_toolset_has_no_execution_capability():
 
 
 def test_answered_menu_stops_locking_the_input(design_ready):
-    """菜单被答掉之后就不再锁：历史菜单不永久锁住输入。
-
-    答掉菜单之后接管锁的是**新的一步**（受限修改输入），不是旧菜单 ——
-    旧菜单本身已经作废（``pending_choice`` 里存的那张卡换成了步骤卡）。
-    """
+    """旧「下一步」菜单在草稿就绪会话上不存在也不复活（20261123 重构）。"""
     client, _payload = design_ready
 
-    _post_design(client, "修改", message_id="msg_3")
+    _post_design(client, "把 PUE 报表改成按天粒度", message_id="msg_3")
 
     stored = session_service.load_pending_choice(DESIGN_SESSION_ID)
-    assert stored is not None
-    # 旧菜单（template_edit_confirm）已经不在了。
-    assert stored["question"]["id"] != "template_edit_confirm"
-    assert stored["question"]["stepKind"] == "edit_request"
+    # 旧菜单（template_edit_confirm）不在：要么无锁，要么是新的候选卡。
+    assert stored is None or stored["question"]["id"] != "template_edit_confirm"
 
 
 def test_restore_reads_the_lock_scope_from_the_server(design_ready):
-    """刷新后按服务端阶段恢复锁或不锁（后端侧：pending_choice 是权威源）。"""
+    """刷新后按服务端阶段恢复锁或不锁（后端侧：pending_choice 是权威源）。
+    草稿就绪会话：pending_choice 已清空 → 恢复不锁。"""
     client, _payload = design_ready
 
     detail = client.get(f"/api/sessions/{DESIGN_SESSION_ID}").json()
 
-    assert detail["pendingChoice"]["question"]["lockScope"] == LOCK_SCOPE_INPUT_AND_MENU
+    assert detail["pendingChoice"] is None
 
 
 def test_direct_api_call_cannot_bypass_the_locked_menu(design_ready):
-    """界面锁定只是引导：直接调接口在等待选择期间仍不能绕过确认。"""
+    """草稿就绪会话的自由输入直接进编辑流程（20261123 重构 05 §1）：
+    没有菜单锁可绕 —— 修改仍要出候选、点确认才生效。"""
     client, _payload = design_ready
 
     response = _post_design(
         client, "把标题改成新标题", message_id="msg_bypass"
     ).json()
 
-    # 第二批新契约：自由输入被收敛成「受限补录入口」，不会直接执行修改。
-    assert response["uiActions"] == ["template_editing", "ask_template_edit_detail"]
-    assert response["domainObjects"]["pendingEditPlan"] is None
+    assert response["state"] in {"USER_EDITING_TEMPLATE", "ANALYZING"}
+    # 不产生任何已提交的修改（候选或变更都不算绕过确认）。
     assert response["domainObjects"].get("changeSet") is None
-    # 待确认菜单还在：没有被这一句自由输入顶掉。
     stored = session_service.load_pending_choice(DESIGN_SESSION_ID)
-    assert stored is not None
-    assert stored["state"] == "WAITING_USER_CONFIRM"
-    assert stored["question"]["id"] == "template_edit_confirm"
-    assert [o["value"] for o in stored["question"]["options"]] == ["同意", "修改", "重新开始"]
-    # 自由输入只被收敛成作用域内的澄清入口，不产生任何已提交的计划。
-    assert response["questions"][0]["id"] == "template_edit_action"
-    assert response["questions"][0]["selectionOnly"] is False
+    assert stored is None or stored["question"]["id"] != "template_edit_confirm"
 
 
 # --------------------------------------------------------------------------
@@ -585,7 +563,7 @@ def test_delegation_with_a_complete_request_still_produces_a_candidate(
     assert response["domainObjects"]["pendingEditPlan"] is not None
     assert "假设" in response["reply"]
     # 仍然要用户点「接受修改」才改草稿 —— 不代用户接受。
-    assert "接受后才会校验并修改草稿" in response["reply"]
+    assert "点卡片上的「确认修改」后才会更新草稿" in response["reply"]
     assert definition.metadata["revision"] == 0
 
 

@@ -2,10 +2,10 @@
 
 - **F-2**：目录外**新增**（以及换指标成目录外）的区域，
   ``templateBinding.pendingReason`` 写死 ``None`` —— 区域级占位文案是空的，
-  而同一块区域的指标级文案却在（"能力待接通：…"），两处口径不一致。
-  修法：复用模板层的**唯一**出处
-  ``report_template_service.pending_reason(mode.mode)``，两种来源模式的
-  文案**逐字不改**。
+  而同一块区域的指标级文案却在，两处口径不一致。
+  修法：编辑层按**同一份**目录外候选口径把区域级文案一并写下
+  （第七批 batch7 起模拟示例模式的文案是「模拟示例数据，仅用于核对版式」
+  加显式假设标注；用户 JSON 模式仍明说「能力待接通」）。
 
 - **F-3**：编辑态「接受修改」那一轮响应里 ``reportPreviewPayload`` 是
   ``null`` → 前端 ``applyReportPreviewPayload`` 收到 null，右侧保持旧载荷
@@ -53,6 +53,18 @@ SCOPE = ToolScope(
 SIMULATED_PENDING_REASON = PENDING_REASON_SIMULATED
 #: 用户 JSON 模式下的既有文案（工单 #66 F）。同样逐字照抄。
 USER_JSON_PENDING_REASON = PENDING_REASON_USER_JSON
+
+#: 第七批（batch7）起，编辑层给**目录外新增区域**写的区域级文案（模拟示例
+#: 模式）：「模拟示例数据，仅用于核对版式。」+ 候选的显式假设标注。
+#: 与模板层 ``pending_reason()`` 的那句**各管各的入口**：模板层管方案确认
+#: 生成的区域，编辑层管编辑进来的区域。
+EDITOR_ADDED_SIMULATED_REASON = "模拟示例数据，仅用于核对版式。仅模拟展示、业务口径待确认"
+#: 用户 JSON 模式下，目录外新增区域的区域级文案：仍然明说「能力待接通」，
+#: 但按用户 JSON 的口径说（按你提供的数据出数）。
+EDITOR_ADDED_USER_JSON_REASON = (
+    "能力待接通：真实指标目录里没有登记这个指标：接入真实数据时需要先补登记；"
+    "当前这一块按你提供的 JSON 出数。"
+)
 
 #: 用户 JSON 模式下**不允许**出现的宣称（工单 #66 的验收标准）。
 FORBIDDEN_IN_USER_JSON = (
@@ -161,9 +173,11 @@ def _plan() -> dict[str, Any]:
 
 
 def test_added_out_of_catalog_region_carries_the_region_level_pending_reason():
-    """目录外新增区域：区域级 ``pendingReason`` **逐字**等于既有那句。
+    """目录外新增区域：区域级 ``pendingReason`` **逐字**等于编辑层那句。
 
     修前这里是 ``None``（C2 F-2）—— 区域级占位文案是空的。
+    第七批（batch7）起编辑层入口的文案是「模拟示例数据，仅用于核对版式」
+    加显式假设标注（不再是模板层 ``pending_reason()`` 那句）。
     """
     definition = _definition()
     before_ids = {region["id"] for region in definition.model_dump(mode="json")["regions"]}
@@ -171,11 +185,15 @@ def test_added_out_of_catalog_region_carries_the_region_level_pending_reason():
     result = _apply(definition, "加个冰箱明细")
     added = _added_region(result, before_ids)
 
-    assert _region_pending_reason(added) == SIMULATED_PENDING_REASON
+    assert _region_pending_reason(added) == EDITOR_ADDED_SIMULATED_REASON
 
 
 def test_added_out_of_catalog_region_pending_reason_comes_from_the_single_source():
-    """区域级文案**只有一个出处**：模板层的 ``pending_reason(mode)``。"""
+    """区域级文案**只有一个出处**：编辑层的目录外候选口径。
+
+    区域级与这块区域的**指标级**文案同源（都是编辑层目录外那条路写下的），
+    不会一处一句、互相漂移。
+    """
     definition = _definition()
     before_ids = {region["id"] for region in definition.model_dump(mode="json")["regions"]}
 
@@ -184,11 +202,15 @@ def test_added_out_of_catalog_region_pending_reason_comes_from_the_single_source
 
     binding = added["templateBinding"]
     assert binding["sourceMode"] == "simulated"
-    assert _region_pending_reason(added) == pending_reason(binding["sourceMode"])
+    assert _region_pending_reason(added) == EDITOR_ADDED_SIMULATED_REASON
+    # 与同一块区域的指标级文案同源同句。
+    metric_reasons = _metric_pending_reasons(added)
+    assert metric_reasons
+    assert all(reason == EDITOR_ADDED_SIMULATED_REASON for reason in metric_reasons)
 
 
 def test_added_out_of_catalog_region_in_user_json_mode_says_user_provided_data():
-    """用户 JSON 模式：区域级说「用户提供的数据，未经业务核验」，不说模拟数据。"""
+    """用户 JSON 模式：区域级按用户 JSON 的口径明说「能力待接通」，不说模拟数据。"""
     definition = _definition()
     metadata = dict(definition.metadata or {})
     metadata.update(_user_json_metadata())
@@ -199,7 +221,7 @@ def test_added_out_of_catalog_region_in_user_json_mode_says_user_provided_data()
     added = _added_region(result, before_ids)
 
     reason = _region_pending_reason(added)
-    assert reason == USER_JSON_PENDING_REASON, reason
+    assert reason == EDITOR_ADDED_USER_JSON_REASON, reason
     for forbidden in FORBIDDEN_IN_USER_JSON:
         assert forbidden not in reason, reason
 
@@ -221,11 +243,20 @@ def test_changed_metric_to_out_of_catalog_also_carries_the_region_level_reason()
         if region["id"] == "region_device_ranking"
     )
 
-    assert _region_pending_reason(target) == SIMULATED_PENDING_REASON
+    # 换指标这条路的候选带**显式假设**（按你选的「耗电量（kWh）」示例出数），
+    # 文案前缀与新增那条路同源，尾巴是候选自己的假设说明。
+    reason = _region_pending_reason(target)
+    assert reason.startswith("模拟示例数据，仅用于核对版式。"), reason
+    assert "仅模拟展示、业务口径待确认" in reason, reason
 
 
 def test_metric_level_pending_reason_is_not_touched():
-    """**指标级** ``previewSpec.metrics[].pendingReason`` 一个字都没改。"""
+    """**指标级** ``previewSpec.metrics[].pendingReason`` 仍是编辑层口径。
+
+    第七批起模拟示例模式下目录外指标**照样出数**（模拟不因真实目录缺项
+    被阻断），指标级标注写「模拟示例数据，仅用于核对版式」+ 显式假设，
+    与区域级同句；用户 JSON 模式下才标「能力待接通」。
+    """
     definition = _definition()
     before_ids = {region["id"] for region in definition.model_dump(mode="json")["regions"]}
 
@@ -235,9 +266,7 @@ def test_metric_level_pending_reason_is_not_touched():
     reasons = _metric_pending_reasons(added)
     assert reasons, added["templateBinding"]["previewSpec"]
     for reason in reasons:
-        assert reason.startswith(OUT_OF_CATALOG_REASON_PREFIX), reason
-    # 指标级说的是「能力待接通」，**不是**区域级那句 —— 两处口径不同、各说各的。
-    assert SIMULATED_PENDING_REASON not in reasons
+        assert reason == EDITOR_ADDED_SIMULATED_REASON, reason
 
 
 def test_existing_regions_keep_their_pending_reason_after_an_edit():
@@ -392,7 +421,11 @@ def test_edit_accept_response_carries_no_extra_top_level_field():
     assert set(accepted) == set(AgentResponse.model_fields), sorted(accepted)
     assert "reportPreviewPayload" in accepted
     # 载荷结构与设计轮同构（同一套生成入口的产物）。
-    assert set(accepted["reportPreviewPayload"]) == {"previewContext", "regions"}
+    # 第三批新增 ``reportStatus``：区域失败策略是 FAIL_REPORT 时，
+    # 整份报表的权威状态必须落在载荷里（不能只在卡片上写一句失败）。
+    assert set(accepted["reportPreviewPayload"]) == {
+        "previewContext", "regions", "reportStatus",
+    }
     assert set(accepted["reportPreviewPayload"]["regions"][0]) == {
         "regionId", "name", "role", "componentType",
         "dataSource", "capabilityPending", "payload",
@@ -458,7 +491,9 @@ def test_agree_response_carries_the_preview_payload_with_the_new_region():
     with acceptance_harness(model=ScriptedModel(plan_candidate())) as harness:
         agreed = _drive_to_agree(harness)
 
-        assert agreed.get("state") == "SAVE_DEFINITION_DRAFT", agreed
+        # 20261123 重构 05 §1：「同意」直接落库保存，会话落到 ANALYZING
+        # （旧的 SAVE_DEFINITION_DRAFT 推进态不再出现）。
+        assert agreed.get("state") == "ANALYZING", agreed
         payload = agreed.get("reportPreviewPayload")
         assert payload is not None, agreed
         region_ids = [region["regionId"] for region in payload["regions"]]
@@ -559,7 +594,10 @@ def test_agree_response_carries_no_extra_top_level_field():
         agreed = _drive_to_agree(harness)
 
     assert set(agreed) == set(AgentResponse.model_fields), sorted(agreed)
-    assert set(agreed["reportPreviewPayload"]) == {"previewContext", "regions"}
+    # 第三批新增 ``reportStatus``（报表级权威状态，见上）。
+    assert set(agreed["reportPreviewPayload"]) == {
+        "previewContext", "regions", "reportStatus",
+    }
 
 
 def test_save_round_without_a_draft_carries_no_payload():

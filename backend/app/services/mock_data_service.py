@@ -232,6 +232,8 @@ def build_snapshot(
     # 数据质量
     coverage = round(_hash_float(f"cov/{room_id}/{ld}", 0.92, 1.0), 3)
     missing = int(_hash_float(f"missing/{room_id}/{ld}", 0, 6))
+    duplicates = int(_hash_float(f"dup/{room_id}/{ld}", 0, 4))
+    invalid = int(_hash_float(f"inv/{room_id}/{ld}", 0, 3))
     freshness = int(_hash_float(f"fresh/{room_id}/{ld}", 30, 180))
 
     # 异常事件：10:00-11:00 偶尔断线
@@ -265,8 +267,13 @@ def build_snapshot(
         quality={
             "coverage": coverage,
             "missing": missing,
-            "duplicates": 0,
+            "duplicates": duplicates,
+            "invalid": invalid,
             "freshnessSeconds": freshness,
+            # 来源状态：这份数据是**模拟快照**，不是生产事实表。
+            # 状态码给机器看，文字说明给人看。
+            "sourceStatusCode": "MOCK_SNAPSHOT",
+            "sourceStatus": "模拟数据源（能耗 Mock 源，非生产事实表）",
         },
         anomalies=anomalies,
         timezone=str(tz.key),

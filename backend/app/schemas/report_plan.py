@@ -35,11 +35,124 @@ class ComponentType(str, Enum):
     PIE_CHART = "pie_chart"
     TABLE = "table"
     TEXT = "text"
+    # ---- 第四批：图片 / 图例 / 分隔线 / 留白 / 重复区 / 时间线 / 矩阵 / 透视表 ----
+    IMAGE = "image"
+    LEGEND = "legend"
+    DIVIDER = "divider"
+    SPACER = "spacer"
+    REPEATER = "repeater"
+    TIMELINE = "timeline"
+    MATRIX = "matrix"
+    PIVOT_TABLE = "pivot_table"
+    # ---- 第五批：参数面板（用户可设置参数、选择口径的网页区域）----
+    PARAMETER_PANEL = "parameter_panel"
+    # ---- 第六批：打印专属组件（页眉 / 页脚 / 目录 / 分页）----
+    PAGE_HEADER = "page_header"
+    PAGE_FOOTER = "page_footer"
+    TOC = "toc"
+    PAGE_BREAK = "page_break"
+    # ---- 第七批：十种新增图型 + 四类新增组件 ----------------------------
+    # 图型（取值域与通道要求见 app.services.extended_contract）。
+    STACKED_AREA_CHART = "stacked_area_chart"
+    SCATTER_CHART = "scatter_chart"
+    BUBBLE_CHART = "bubble_chart"
+    HISTOGRAM_CHART = "histogram_chart"
+    BOXPLOT_CHART = "boxplot_chart"
+    HEATMAP_CHART = "heatmap_chart"
+    RADAR_CHART = "radar_chart"
+    GAUGE_CHART = "gauge_chart"
+    WATERFALL_CHART = "waterfall_chart"
+    COMBO_CHART = "combo_chart"
+    # 组件（地图 / 甘特 / 关系图 / 注册插件）。
+    MAP = "map"
+    GANTT = "gantt"
+    DIAGRAM = "diagram"
+    PLUGIN = "plugin"
 
 
 #: 组件类型的合法取值集合。**唯一来源**是上面的 ``ComponentType`` 枚举 ——
 #: 模型适配层、模板生成层、草稿转换层都从这里取，不要再各抄一份（#39）。
 COMPONENT_TYPE_VALUES: tuple[str, ...] = tuple(item.value for item in ComponentType)
+
+#: **不需要指标意图**的组件类型（第四批）。
+#:
+#: * ``image`` / ``legend`` / ``divider`` / ``spacer``：静态展示，不消费指标。
+#: * ``repeater`` / ``timeline`` / ``matrix`` / ``pivot_table``：消费的是
+#:   **已有结构化结果里的字段**，不是指标目录里的指标口径。
+#:
+#: 它们仍要在 ``fieldBindings`` 里说清绑哪些字段（见 ``FieldBindingSpec``）。
+NON_METRIC_COMPONENT_TYPES: frozenset[str] = frozenset(
+    {
+        "image",
+        "legend",
+        "divider",
+        "spacer",
+        "repeater",
+        "timeline",
+        "matrix",
+        "pivot_table",
+        # 第五批：参数面板不消费指标，它消费的是**参数**。
+        "parameter_panel",
+        # 第六批：打印专属组件不消费指标 —— 它们是版式构件。
+        "page_header",
+        "page_footer",
+        "toc",
+        "page_break",
+        # 第七批：地图 / 甘特 / 关系图 / 插件消费的是**已登记的结构化结果**，
+        # 不是指标目录里的指标口径 —— 与第四批同一性质。
+        "map",
+        "gantt",
+        "diagram",
+        "plugin",
+    }
+)
+
+#: 第四批各组件在 ``fieldBindings`` 里**必须**给出的键。
+#:
+#: 只列**缺了就没法定稿**的那些：图片、图例、分隔线、留白都能按登记处的
+#: 默认值定稿（用户没指定时用默认），而绑定类组件缺了绑定就等于替用户猜。
+_REQUIRED_FIELD_BINDINGS: dict[str, tuple[str, ...]] = {
+    "repeater": ("groupFields", "repeaterChildren"),
+    "timeline": ("timeFieldRef", "labelFieldRef"),
+    "matrix": ("rowFieldRef", "columnFieldRef", "valueFieldRef"),
+    "pivot_table": ("rowDimensions", "columnDimensions", "valueFields"),
+    # 第五批：参数面板必须说清展示哪些参数、作用哪些区域、怎么应用。
+    "parameter_panel": ("parameterRefs", "targetRegionIds", "applyMode"),
+}
+
+#: 允许**空列表**的绑定键：空列表本身就是一种有效声明。
+#:
+#: 参数面板的 ``targetRegionIds`` 为空 = 参数作用范围是**整份报表**
+#: （见 ``report_parameter_panel_builder``：空列表按整份报表处理）。
+#: 把它当成「缺了」会让模型给出一个**合法声明**却被契约拒掉 —— 那是
+#: 契约跟构造器语义打架，不是模型写错了。
+_ALLOW_EMPTY_LIST_BINDINGS: frozenset[str] = frozenset({"targetRegionIds"})
+
+
+def _missing_required_bindings(
+    component_type: str, bindings: Mapping[str, Any]
+) -> list[str]:
+    """这个组件类型**还缺哪些绑定键**。
+
+    区分两种「没有」：
+
+    * 键**不在**里 / 值是 ``None`` → 真的缺；
+    * 值是**空列表** → 对 :data:`_ALLOW_EMPTY_LIST_BINDINGS` 里的键是
+      **合法声明**（作用范围 = 整份报表），对别的键才算缺。
+    """
+    required = _REQUIRED_FIELD_BINDINGS.get(component_type, ())
+    missing: list[str] = []
+    for key in required:
+        value = bindings.get(key)
+        if key in _ALLOW_EMPTY_LIST_BINDINGS:
+            if value is not None and not isinstance(value, (list, tuple)):
+                missing.append(key)      # 给了但类型不对
+            continue
+        if value is None:
+            missing.append(key)
+        elif isinstance(value, (list, tuple)) and not value:
+            missing.append(key)
+    return missing
 
 
 class DisplayIntent(str, Enum):
@@ -189,6 +302,21 @@ def validate_section_contract(section: Any, *, index: int | None = None) -> None
 
     if component_type == TEXT_COMPONENT_TYPE:
         return  # 纯说明板块不强制指标意图
+
+    if component_type in NON_METRIC_COMPONENT_TYPES:
+        # 第四批的新组件消费的是**已有结构化结果里的字段**，不是指标口径。
+        # 它们不强制 metricIntents，但**必须**说清绑哪些字段 —— 否则转换层
+        # 只能按默认值定稿，那等于替用户猜。
+        raw_bindings = section.get("fieldBindings")
+        bindings = raw_bindings if isinstance(raw_bindings, dict) else {}
+        missing = _missing_required_bindings(component_type, bindings)
+        if missing:
+            raise PlanContractError(
+                f"{label}是{component_type}板块，必须在 fieldBindings 里说明 "
+                f"{'、'.join(missing)}。",
+                section_id=section_id, section_title=title, section_index=index,
+            )
+        return
 
     raw_intents = section.get("metricIntents")
     intents = raw_intents if isinstance(raw_intents, (list, tuple)) else []
@@ -696,6 +824,51 @@ class PlanSectionCandidate(_PlanModel):
     displayIntent: DisplayIntent | None = None
     #: 表格板块的栏目声明（仅表格板块使用）。模型可以只给 ``label``。
     columns: list[PlanColumnCandidate] = Field(default_factory=list)
+    #: 纯说明板块（``text``）的**正文**。
+    #:
+    #: 用户说「日报说明：正文是『本报表用于查看机房运行情况』」——
+    #: 那句话要真的显示出来，不能被换成板块标题。其它组件类型不用它。
+    description: str | None = None
+    #: 第四批新组件的字段绑定声明（图片 / 图例 / 重复区 / 时间线 / 矩阵 /
+    #: 透视表等）。**自由结构**：键与取值域由 ``validate_section_contract``
+    #: 按组件类型逐项核对，认不出的键直接忽略（不因为多写一个键就让
+    #: 整份方案作废）。
+    fieldBindings: dict[str, Any] | None = None
+    #: 第五批：**参数定义**（模型声明这份报表有哪些参数）。
+    #:
+    #: 每项按协议 ``ParameterSpec``：``name`` / ``type`` / ``label`` /
+    #: ``required`` / ``defaultValue`` / ``constraints`` / ``optionSourceRef`` /
+    #: ``editable``。参数**定义**属于模板，改它要走候选确认。
+    parameters: list[dict[str, Any]] | None = None
+    #: 第五批：**条件样式**声明（条件里可以引用已登记的参数）。
+    conditionalStyles: list[dict[str, Any]] | None = None
+    #: 第五批：**比较周期**声明（这块板块拿哪一段比）。
+    #:
+    #: 每项按协议 ``ComparisonSpec``：``kind``（比较方式）/ ``unit`` /
+    #: ``offset`` / ``alignment`` / ``cohort``。取值域见末尾那张表。
+    comparisons: list[dict[str, Any]] | None = None
+
+    #: 第七批：**点击交互**声明（协议 ``InteractionSpec``）。
+    #:
+    #: 形状是 ``{"enabled": true, "actions": [{"type": ..., "targetRef": ...,
+    #: "bindings": {...}}]}``。``type`` 取 ``FILTER_PARAMETER`` /
+    #: ``DRILL_DOWN`` / ``REGISTERED_LINK``。
+    interaction: dict[str, Any] | None = None
+
+    #: **这块生成后默认隐藏**（定义保留，只是不进正文）。
+    #:
+    #: 用户写了「生成后隐藏但保留定义」「不对外输出」时，模型在这里声明；
+    #: 声明原样带到定义层的 ``region.hidden``。
+    #: 这个键以前**无处可写**（候选 schema 不认它），于是用户的那句话
+    #: 连同「隐藏」的意图一起被丢掉，区域照样出现在正文里。
+    hidden: bool | None = None
+
+    @field_validator("description")
+    @classmethod
+    def _check_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_text(value)
 
     @field_validator("id")
     @classmethod
@@ -742,6 +915,36 @@ class PlanSection(_PlanModel):
     explicitComponentType: ComponentType | None = None
     selectionReason: str | None = None
     columns: list[PlanColumn] = Field(default_factory=list)
+    #: 纯说明板块（``text``）的**正文**（定稿后原样保留）。
+    description: str | None = None
+    #: 第四批新组件的字段绑定声明（定稿后原样保留）。
+    fieldBindings: dict[str, Any] | None = None
+
+    #: **这块生成后默认隐藏**（定义保留，只是不进正文）。
+    #:
+    #: 用户在提示词里写了「生成后隐藏但保留定义」「不对外输出」这类要求时，
+    #: 由模型在这里声明 —— 声明**原样**带到定义层的 ``region.hidden``。
+    #: 这一项以前无处可写：板块校验只留 title / metricIntents / componentType，
+    #: 于是这句话连同「隐藏」的意图一起被丢掉了，区域照样出现在正文里。
+    hidden: bool | None = None
+    #: 第五批：**参数定义**（参数面板板块声明要登记哪些参数）。
+    #:
+    #: 每项按协议 ``ParameterSpec``：``name`` / ``type`` / ``label`` /
+    #: ``required`` / ``defaultValue`` / ``constraints`` / ``optionSourceRef`` /
+    #: ``editable``。参数**定义**属于模板，改它要走候选确认。
+    parameters: list[dict[str, Any]] | None = None
+    #: 第五批：**条件样式**声明（定稿后落成区域级条件样式）。
+    #:
+    #: 条件里可以引用已登记的参数（``{'type': 'PARAMETER',
+    #: 'parameterRef': '耗电提醒阈值'}``）—— 参数变了，条件重新求值。
+    conditionalStyles: list[dict[str, Any]] | None = None
+    #: 第五批：**比较周期**声明（定稿后落成区域级 ``context.comparisons``）。
+    comparisons: list[dict[str, Any]] | None = None
+    #: 第七批：**点击交互**声明（定稿后落成区域级 ``interaction``）。
+    #:
+    #: 形状是 ``{"enabled": true, "actions": [{"type": ..., "targetRef": ...,
+    #: "bindings": {...}}]}``（协议 ``InteractionSpec``）。
+    interaction: dict[str, Any] | None = None
 
     @field_validator("id", "title")
     @classmethod

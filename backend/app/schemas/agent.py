@@ -142,6 +142,9 @@ ALLOWED_TRANSITIONS: dict[AgentState, set[AgentState]] = {
         AgentState.DEFINITION_DRAFT_READY,
         # 允许生成完就直接进入等待确认（草稿一步到位）
         AgentState.WAITING_USER_CONFIRM,
+        # 统一编辑状态（20261123 重构 05 §1）：草稿生成即进入编辑态，
+        # 不再经过「请选择下一步操作」的中转菜单。
+        AgentState.USER_EDITING_TEMPLATE,
         AgentState.NEEDS_CLARIFICATION,
         AgentState.BLOCKED_OR_UNSUPPORTED,
         AgentState.INTERRUPT_CONFIRMING,
@@ -205,6 +208,9 @@ ALLOWED_TRANSITIONS: dict[AgentState, set[AgentState]] = {
 DESIGN_ACTION_CONFIRM_PLAN = "CONFIRM_PLAN"
 DESIGN_ACTION_CONFIRM_TEMPLATE = "CONFIRM_TEMPLATE"
 DESIGN_ACTION_REQUEST_DATA = "REQUEST_DATA"
+# 顶部「重新生成」（20261123 重构 05 §1）：接服务端「重新开始」复位 ——
+# 作废候选/排队/旧菜单，保留旧草稿与历史，回到 PLAN_NEEDED。
+DESIGN_ACTION_RESTART = "RESTART"
 
 
 class AgentRequestContext(BaseModel):
@@ -233,6 +239,33 @@ class AgentRequestContext(BaseModel):
     # 里那一份）核对：对不上就拒，不执行任何业务动作。
     stepId: str | None = None
     stepVersion: int | None = None
+
+    # ---------- 修改确认卡的两行纠正（20261123 重构 05 §修改确认卡）----------
+    #
+    # 「改哪儿」「怎么改」两行各自的纠正文本。带其一 = 对**当前待确认候选**
+    # 的纠正：服务端更新同一事项的清单、重新试做，通过后原地更新确认卡，
+    # 旧候选作废。两行都空 = 不是纠正（普通消息或确认）。
+    correctionTarget: str | None = None
+    correctionChange: str | None = None
+
+    # ---------- 排队修改要求的处理标记 ----------
+    #
+    # 前端逐条发送排队中的修改要求时带上它的排队 id；服务端核对这是
+    # **队头那一条**才处理并出队 —— 保证每条只处理一次、按收到顺序。
+    queuedRequestId: str | None = None
+
+    # ---------- 确认卡绑定的候选 id ----------
+    #
+    # 卡片操作（确认修改 / 纠正 / 取消）带它所对应的那份候选；
+    # 服务端核对它仍是**当前**待确认的那份 —— 旧卡重复点击不能额外写入。
+    pendingPlanId: str | None = None
+
+    # ---------- 确认卡内的「提问」（20261130 第二次手动验收 03）----------
+    #
+    # True = 这条消息是**当前候选卡**上的提问：服务端按这份候选与当前草稿
+    # 回答，草稿、候选内容与待确认状态保持原样。必须与 pendingPlanId
+    # 一起带，服务端核对是当前那张卡。
+    cardAsk: bool | None = None
 
 
 class ValidationIssue(BaseModel):

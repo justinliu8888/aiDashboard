@@ -694,10 +694,12 @@ def test_after_question_original_plan_can_still_be_accepted(post_chat):
     post_chat("报表名称改成新日报", state="USER_EDITING_TEMPLATE", snapshots=_SNAP)
     assert session_service.load_pending_plan("conv_test") is not None
 
+    # 20261130 第二次手动验收 03：有效候选锁住普通聊天 —— 底部只读提问
+    # 也不再放行（拒绝发生在咨询路由之前）；提问走卡上的「提问」入口。
     asked = post_chat(
         "你有未完成的草稿吗？", state="USER_EDITING_TEMPLATE", snapshots=_SNAP
     ).json()
-    assert asked["turnKind"] == "query_answer"
+    assert asked["error"]["code"] == "EDIT_CARD_PENDING"
     assert session_service.load_pending_plan("conv_test") is not None
 
     accepted = post_chat(

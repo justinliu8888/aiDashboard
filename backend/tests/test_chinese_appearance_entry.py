@@ -9,7 +9,7 @@ from app.services import routing_rules
 from app.services.draft_workspace import draft_workspace
 from app.services.session_service import session_service
 from app.services.template_edit_engine import template_edit_engine
-from tests.support.step_contract import step_ref
+from tests.support.step_contract import edit_request_menu, step_ref
 
 
 ORIGINAL = "把‘昨日能耗总览’的文字调大，右对齐，圆角调小一点"
@@ -146,17 +146,33 @@ def test_appearance_candidate_still_rejects_stale_acceptance(post_chat):
     post_chat(ORIGINAL, state="USER_EDITING_TEMPLATE", snapshots=snapshots)
     accepted = post_chat("接受修改", state="USER_EDITING_TEMPLATE", snapshots=snapshots).json()
     current = {"reportDefinition": accepted["domainObjects"]["reportDefinitionDraft"]}
-    # 「修改」进入**受限修改输入**这一步：下一步提交要带上步骤关联。
+    # 20261123 重构：接受成功后没有下一步菜单，聊天直接可用；
+    # 「修改」给的是统一对话入口卡（无步骤锁），直接再提一次修改即可。
     modify = post_chat("修改", state="USER_EDITING_TEMPLATE", snapshots=current).json()
+    assert not any(
+        (q or {}).get("stepKind") == "edit_request" for q in modify.get("questions") or []
+    )
     candidate = post_chat(
         ORIGINAL, state="USER_EDITING_TEMPLATE", snapshots=current,
-        **step_ref(modify),
     ).json()
     assert candidate["domainObjects"]["pendingEditPlan"] is not None
+    # 带着过期快照再「接受」：**权威工作区**说了算（验收 R01）—— 客户端
+    # 快照不参与比对，接受按候选清单照常生效，草稿不会被客户端那份
+    # 旧定义覆盖（防的是「旧快照写坏草稿」，不是拒绝接受本身）。
     stale = post_chat("接受修改", state="USER_EDITING_TEMPLATE", snapshots=snapshots).json()
-    assert stale["error"]["code"] == "STALE_EDIT_PLAN"
+    assert stale.get("error") is None, stale.get("error")
+    assert stale["uiActions"] == ["template_edit_applied"]
+    applied = stale["domainObjects"]["reportDefinitionDraft"]
+    style = applied["regions"][0]["style"]
+    # 权威工作区说了算：这一轮「再调大/调小」基于**服务端**那份现役草稿
+    # （字号 18 → 20、圆角 10 → 8），不是客户端带来的旧定义重放。
+    assert style["fontSize"]["value"] == 20
+    assert style["textAlign"] == "RIGHT"
+    assert style["borderRadius"] == 8
     assert session_service.load_pending_plan("conv_test") is None
-    assert session_service.load_snapshot("conv_test")["definition"] == current["reportDefinition"]
+    assert session_service.load_snapshot("conv_test")["definition"]["metadata"]["revision"] == (
+        applied["metadata"]["revision"]
+    )
 
 
 def test_chat_acceptance_cancel_and_undo_gate(post_chat, client):
@@ -174,7 +190,19 @@ def test_chat_acceptance_cancel_and_undo_gate(post_chat, client):
     cancelled = post_chat("取消", state="USER_EDITING_TEMPLATE", snapshots=snapshots).json()
     assert cancelled["domainObjects"]["pendingEditPlan"] is None
     assert cancelled["domainObjects"]["reportDefinitionDraft"] == definition
-    post_chat(ORIGINAL, state="USER_EDITING_TEMPLATE", snapshots=snapshots)
+    # 20261123 重构：取消后**不再**发「受限修改输入」步骤卡（那会把普通
+    # 聊天锁住）—— 回话明确说可以直接输入新的修改要求，聊天直接可用。
+    assert not any(
+        (q or {}).get("stepKind") == "edit_request" for q in cancelled.get("questions") or []
+    )
+    assert "撤回" in cancelled["reply"]
+    assert session_service.load_pending_plan("conv_test") is None
+    assert session_service.load_pending_choice("conv_test") is None
+    # 不带任何步骤关联的普通消息直接形成新候选（重新提出修改的正常入口）。
+    candidate = post_chat(
+        ORIGINAL, state="USER_EDITING_TEMPLATE", snapshots=snapshots,
+    ).json()
+    assert candidate["domainObjects"]["pendingEditPlan"] is not None
     accepted = post_chat("接受修改", state="USER_EDITING_TEMPLATE", snapshots=snapshots).json()
     after = accepted["domainObjects"]["reportDefinitionDraft"]
     assert after["regions"][0]["style"] == {

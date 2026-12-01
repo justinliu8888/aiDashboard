@@ -55,7 +55,21 @@ from app.services.json_input_service import (
     normalize_field_key,
 )
 from app.services.report_draft_service import build_definition_draft
-from app.services.report_template_service import classify_metric_kind
+from app.services.extended_contract import (
+    chart_kind_of_plan_type,
+    resolve_chart_encodings,
+)
+from app.services.report_component_builder import (
+    build_batch4_region,
+    is_batch4_type,
+    is_extended_type,
+)
+from app.services.report_parameter_panel_builder import (
+    build_parameter_panel_region,
+    is_parameter_panel_type,
+)
+from app.services.parameter_service import ParameterError
+from app.services.report_template_service import classify_metric_kind, match_metric_intent
 from app.services.metric_mock_service import get_metric, match_metric_by_alias
 from app.services.simulated_field_semantics import (
     BINDING_KIND_CATALOG,
@@ -81,6 +95,24 @@ _PLAN_COMPONENT_SHAPES: dict[str, dict[str, Any]] = {
     "pie_chart": {"role": "DETAIL", "componentType": "CHART", "chartKind": "PIE"},
     "table": {"role": "DETAIL", "componentType": "TABLE"},
     "text": {"role": "DESCRIPTION", "componentType": "TEXT"},
+    # ---- 第七批：十种新图型（占位壳也保留图型身份，不退化成折线） ----
+    # chartKind 与 ``extended_contract.EXTENDED_CHART_KINDS`` 的键一一对应；
+    # 没绑上口径而落占位路径时，壳里仍是**它自己那个图型**。
+    "stacked_area_chart": {"role": "TREND", "componentType": "CHART", "chartKind": "STACKED_AREA"},
+    "scatter_chart": {"role": "DETAIL", "componentType": "CHART", "chartKind": "SCATTER"},
+    "bubble_chart": {"role": "DETAIL", "componentType": "CHART", "chartKind": "BUBBLE"},
+    "histogram_chart": {"role": "DETAIL", "componentType": "CHART", "chartKind": "HISTOGRAM"},
+    "boxplot_chart": {"role": "DETAIL", "componentType": "CHART", "chartKind": "BOXPLOT"},
+    "heatmap_chart": {"role": "DETAIL", "componentType": "CHART", "chartKind": "HEATMAP"},
+    "radar_chart": {"role": "DETAIL", "componentType": "CHART", "chartKind": "RADAR"},
+    "gauge_chart": {"role": "SUMMARY", "componentType": "CHART", "chartKind": "GAUGE"},
+    "waterfall_chart": {"role": "DETAIL", "componentType": "CHART", "chartKind": "WATERFALL"},
+    "combo_chart": {"role": "TREND", "componentType": "CHART", "chartKind": "COMBO"},
+    # ---- 第七批：四类新组件（占位壳的组件类型是它们自己） ----
+    "map": {"role": "DETAIL", "componentType": "MAP"},
+    "gantt": {"role": "DETAIL", "componentType": "GANTT"},
+    "diagram": {"role": "DETAIL", "componentType": "DIAGRAM"},
+    "plugin": {"role": "DETAIL", "componentType": "PLUGIN"},
 }
 
 #: 方案没声明栏目时，表格区域沿用的既有补齐列（保持既有行为，列不凭空消失）。
@@ -337,7 +369,11 @@ def _build_preview_spec(
             })
     else:
         for index, intent in enumerate(intents):
-            metric_ref = match_metric_by_alias(intent) if plan_driven else None
+            # 两层匹配（目录别名 + 常见措辞）—— 与方案侧**同一份**判据
+            # （``report_template_service.match_metric_intent``）。
+            # 只认目录别名时，模型把总览卡的指标写成「耗电量」就会掉进
+            # 「目录外通用指标」：卡片值与明细表合计对不上（实测 run10）。
+            metric_ref = match_metric_intent(intent) if plan_driven else None
             catalog = get_metric(metric_ref) if metric_ref else None
             if catalog and not intent_names_registered_metric(intent, metric_ref, {metric_ref: catalog}):
                 catalog = None
@@ -409,7 +445,15 @@ def _build_preview_spec(
 
 
 def _plan_context(time_window: dict[str, Any], grain: str) -> dict[str, Any]:
-    """区域级上下文：时间窗与粒度**一律按方案**（取数区与占位区同源）。"""
+    """区域级上下文：时间窗与粒度**一律按方案**（取数区与占位区同源）。
+
+    每个区域都**显式声明**方案的时间窗与粒度：这样区域与区域之间不会
+    一个说 7 天、另一个已经是别的粒度（第二批审计 S1/S2 的口径）。
+
+    「报表默认窗口改了，继承区域跟着变」这件事**不在这里做**：区域本来就
+    各自声明了窗口，改报表默认时由能力层把**跟着默认的那批区域**
+    （声明值还等于旧默认的那些）一并改掉。
+    """
     return {
         "timeWindow": deepcopy(time_window),
         "grain": {"mode": "REPLACE", "value": {"unit": grain}},
@@ -915,6 +959,79 @@ def _align_resample_grain(region: dict[str, Any], grain: str) -> None:
             node["grain"] = {"unit": grain}
 
 
+def _relax_records_table(region: dict[str, Any]) -> None:
+    """明细表**不继承排名表的展示裁剪**（就地改）。
+
+    设备级表格复用「设备耗电排名」模板，那套模板自带两样**排名语义**：
+
+    * ``binding.topN`` —— 只看前 N 名；
+    * ``binding.sort`` + 管道里的 ``SORT`` / ``LIMIT`` 节点 —— 排名与截断。
+
+    「看具体记录」的表要的是**完整记录**。继承过来，长表会被砍成
+    十几行：网页只显示前几条，导出与打印也就只剩前几条 —— 用户要的
+    「全部记录」就没了。
+
+    这里只摘掉**裁剪与排序**（LIMIT / SORT / topN / sort），
+    **数据绑定本身不动**（数据集、聚合口径照旧）。
+    """
+    binding = region.get("binding")
+    if isinstance(binding, dict):
+        binding.pop("topN", None)
+        binding.pop("sort", None)
+
+    data = region.get("data")
+    if not isinstance(data, dict):
+        return
+    pipeline = data.get("pipeline")
+    if not isinstance(pipeline, dict):
+        return
+    nodes = pipeline.get("nodes")
+    if not isinstance(nodes, list) or not nodes:
+        return
+
+    removed: dict[str, dict[str, Any]] = {}
+    kept: list[dict[str, Any]] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        node_type = str(node.get("type") or "").upper()
+        if node_type in ("LIMIT", "SORT"):
+            removed[str(node.get("id") or "")] = node
+            continue
+        kept.append(node)
+    if not removed:
+        return
+
+    def resolve(ref: str, seen: set[str] | None = None) -> str:
+        """把指向被摘掉节点的引用接回它的上游。"""
+        seen = seen or set()
+        while ref.startswith("node:") and ref not in seen:
+            node_id = ref[len("node:"):]
+            if node_id not in removed:
+                break
+            seen.add(ref)
+            inputs = removed[node_id].get("inputs") or []
+            if not inputs:
+                return ref
+            ref = str(inputs[0])
+        return ref
+
+    for node in kept:
+        inputs = node.get("inputs")
+        if isinstance(inputs, list) and inputs:
+            node["inputs"] = [resolve(str(item)) for item in inputs]
+    pipeline["nodes"] = kept
+
+    outputs = pipeline.get("outputs")
+    if isinstance(outputs, dict):
+        for output in outputs.values():
+            if not isinstance(output, dict):
+                continue
+            node_ref = output.get("nodeRef")
+            if isinstance(node_ref, str) and node_ref:
+                output["nodeRef"] = resolve(node_ref)
+
+
 def build_template_definition(
     template: dict[str, Any], plan: dict[str, Any], subject_id: str,
     *, source_mode: Any = None,
@@ -967,6 +1084,11 @@ def build_template_definition(
     # 全部以用户确认的那份方案为准。
     plan_sections = list(plan.get("sections") or [])
     regions_by_section = {r.sectionId: r for r in current.regions if r.sectionId}
+    # 第五批：**先**把方案里声明的参数登记进定义级 ``parameters``。
+    #
+    # 为什么要前置：条件样式可以引用参数（``parameterRef``），
+    # 参数后登记的话，引用它的条件样式就会指向一个还不存在的参数。
+    _register_plan_parameters(seed, plan_sections)
 
     for index, section in enumerate(plan_sections):
         section_id = str(section.get("id") or f"section_{index + 1}")
@@ -992,6 +1114,71 @@ def build_template_definition(
             for item in (section.get("metricIntents") if "metricIntents" in section else region.metricIntents) or []
             if str(item).strip()
         ]
+        # ---- 第四批的新组件（图片 / 图例 / 分隔线 / 留白 / 重复区 / 时间线 /
+        # 矩阵 / 透视表）：**自己一套定稿逻辑**，不走指标绑定那一支。 -------
+        #
+        # 它们消费的是已有结构化结果里的字段，不是指标目录里的口径；
+        # 组件形状、绑定与子模板都由 ``report_component_builder`` 按
+        # 登记处定稿，转换层不猜。
+        if is_batch4_type(kind) or is_extended_type(kind):
+            built_batch4 = build_batch4_region(
+                kind,
+                title=title,
+                region_id=str(region.id or f"region_{index + 1}"),
+                bindings=section.get("fieldBindings"),
+            )
+            if built_batch4 is None:
+                raise PlanContractError(
+                    f"板块 {index + 1}「{title}」的组件类型无法定稿：{kind!r}。",
+                    section_id=section_id, section_title=title, section_index=index,
+                )
+            batch4_region, batch4_notes = built_batch4
+            converted = {
+                "role": batch4_region.get("role") or "DESCRIPTION",
+                "component": batch4_region.get("component") or {},
+                "context": _plan_context(plan_time_window, plan_grain),
+            }
+            if batch4_region.get("data"):
+                converted["data"] = batch4_region["data"]
+            if batch4_region.get("binding"):
+                converted["binding"] = batch4_region["binding"]
+            if batch4_region.get("children"):
+                converted["children"] = batch4_region["children"]
+            batch4_placement = batch4_region.get("placement")
+            batch4_print = batch4_region.get("print")
+        elif is_parameter_panel_type(kind):
+            # ---- 第五批：参数面板 ------------------------------------------
+            #
+            # 面板消费的是**参数**，不是指标口径：组件形状与参数定义由
+            # ``report_parameter_panel_builder`` 按登记处定稿，转换层不猜。
+            # 参数定义落**定义级** ``parameters``（模板的一部分）——
+            # 「本次运行用哪个值」是运行参数，走面板的应用入口。
+            try:
+                panel_region, panel_notes, panel_parameters = build_parameter_panel_region(
+                    title=title,
+                    region_id=str(region.id or f"region_{index + 1}"),
+                    bindings=section.get("fieldBindings"),
+                    parameter_specs=section.get("parameters"),
+                )
+            except ParameterError as exc:
+                raise PlanContractError(
+                    f"板块 {index + 1}「{title}」的参数面板无法定稿：{exc.message}",
+                    section_id=section_id, section_title=title, section_index=index,
+                ) from exc
+            batch4_region, batch4_notes = panel_region, panel_notes
+            converted = {
+                "role": panel_region.get("role") or "DESCRIPTION",
+                "component": panel_region.get("component") or {},
+                "context": _plan_context(plan_time_window, plan_grain),
+            }
+            batch4_placement = None
+            batch4_print = None
+            for param_name, param_spec in panel_parameters.items():
+                seed.parameters[param_name] = param_spec
+        else:
+            batch4_notes = []
+            batch4_placement = None
+            batch4_print = None
         # 构建定义这一层**不做真实字段准入**：绑不上的指标不是错误 ——
         # 目录外的指标名（工厂里任何新东西）照样产出**合法定义**（模拟绑定），
         # 不丢弃、不报错。这一块照样有示意数据可看。
@@ -1004,7 +1191,7 @@ def build_template_definition(
         binding_metric_refs = list(region.metricRefs) if (
             region.dataStatus != "bound" or executable_binding
         ) else []
-        if region.dataStatus == "bound" and executable_binding:
+        if not is_batch4_type(kind) and not is_extended_type(kind) and region.dataStatus == "bound" and executable_binding:
             if kind == "text":
                 # 纯说明板块不绑定指标 —— 模板层不该把它标成 bound。
                 raise PlanContractError(
@@ -1016,6 +1203,14 @@ def build_template_definition(
             built = build_definition_draft(current.title, subject_id, timeRange=window,
                                            componentRequests=[key], metricRefs=region.metricRefs)
             converted = deepcopy(built.regions[1])
+            # 区域的**业务角色**按方案声明的组件类型定稿，**不跟借用的模板区域走**。
+            #
+            # 借来的模板只提供「数据绑定与口径」；角色说的是这块区域**是什么**，
+            # 那要由方案说。若跟着模板走，同一张明细表会因为指标有没有绑上
+            # 而一会儿是 DETAIL、一会儿是 TREND —— 行粒度也跟着飘。
+            _shape = _PLAN_COMPONENT_SHAPES.get(kind)
+            if _shape:
+                converted["role"] = _shape["role"]
             # 每个区域显式声明**方案粒度**（bound 区也要）：区域窗口与粒度同源，
             # 不能一个说 7 天、另一个已经是别的粒度。
             converted.setdefault("context", {})["grain"] = {
@@ -1047,6 +1242,14 @@ def build_template_definition(
                     converted["component"] = {
                         "type": "TABLE", "columns": deepcopy(_DEFAULT_TABLE_COLUMNS),
                     }
+                # 「看具体记录」的明细表**不继承排名表的展示裁剪**。
+                #
+                # 设备级表格走的模板是「设备耗电排名」，它自带
+                # ``topN``（前 N 名）与排名排序 —— 那是**排名语义**。
+                # 明细表要的是**完整记录**：继承过来，长表会被砍成
+                # 十几行，网页看到的、导出的、打印出来的全都只剩前几条。
+                if str((section or {}).get("displayIntent") or "").strip().lower() == "records":
+                    _relax_records_table(converted)
             elif kind.endswith("_chart"):
                 # 图表的横轴：**先认方案里的分类字段**（用户说「横轴设备名称」
                 # 就是横轴设备名称），认不出再按原来的规则兜底。
@@ -1061,12 +1264,18 @@ def build_template_definition(
                 _numeric = numeric_intent_fields(intents, _chart_fields)
                 _x_field = _dimension or ("deviceName" if device else "timestamp")
                 _y_field = _numeric[0] if _numeric else "energyKwh"
+                # 第七批：图型名**逐字**来自契约（``stacked_area_chart`` 不能
+                # 拆成 "STACKED"）。老图型保持原来那套拆分，行为不变。
+                _chart_kind = (
+                    chart_kind_of_plan_type(kind) or kind.split("_")[0].upper()
+                )
                 converted["component"] = {
-                    "type": "CHART", "chartKind": kind.split("_")[0].upper(),
-                    "encodings": [
-                        {"channel": "X", "fieldRef": _x_field},
-                        {"channel": "Y", "fieldRef": _y_field},
-                    ],
+                    "type": "CHART", "chartKind": _chart_kind,
+                    "encodings": resolve_chart_encodings(
+                        _chart_kind,
+                        dimension_field=_x_field,
+                        numeric_fields=_numeric,
+                    ),
                 }
                 if is_device_dimension(_x_field):
                     # 横轴是设备维度 → 管线按设备分组，输出里声明维度字段。
@@ -1083,9 +1292,10 @@ def build_template_definition(
                 # 当成指标名显示两遍。这里只留占位，等 ``previewSpec`` 建好
                 # 之后按指标身份对齐（见 ``_align_metric_card_label``）。
                 pass
-        elif region.dataStatus == "placeholder" or (
+        elif not is_batch4_type(kind) and not is_extended_type(kind) and not is_parameter_panel_type(kind) and (
+            region.dataStatus == "placeholder" or (
             region.dataStatus == "bound" and not executable_binding
-        ):
+        )):
             # 方案声明的组件类型与**定稿栏目**原样保留：空壳 + 占位原因，
             # 不降级成纯文字区域（#39 硬要求）。**不编任何数值** ——
             # 数值由模拟业务数据渲染，能力待接通的还要标出来。
@@ -1108,7 +1318,7 @@ def build_template_definition(
                 columns=declared_columns,
             )
             converted["context"] = _plan_context(plan_time_window, plan_grain)
-        elif region.dataStatus == "text":
+        elif not is_batch4_type(kind) and not is_extended_type(kind) and not is_parameter_panel_type(kind) and region.dataStatus == "text":
             text = (region.data or {}).get("template") or (region.data or {}).get("rendered") or title
             converted = {
                 "role": "DESCRIPTION", "component": {
@@ -1119,10 +1329,53 @@ def build_template_definition(
                 },
                 "context": _plan_context(plan_time_window, plan_grain),
             }
-        else:
+        elif not is_batch4_type(kind) and not is_extended_type(kind) and not is_parameter_panel_type(kind):
             raise PlanContractError(
                 f"板块 {index + 1}「{title}」的数据状态无法识别：{region.dataStatus!r}。",
                 section_id=section_id, section_title=title, section_index=index,
+            )
+        # 第五批：方案声明的**条件样式**落成区域级条件样式。
+        #
+        # 条件里可以引用已登记的参数（``parameterRef``）—— 参数变了，
+        # 条件重新求值（阈值提醒就是这样工作的）。
+        plan_styles = section.get("conditionalStyles")
+        if plan_styles:
+            converted["conditionalStyles"] = _normalize_plan_conditional_styles(
+                plan_styles,
+                section_id=section_id,
+                section_title=title,
+                section_index=index,
+                component_type=kind,
+                columns=declared_columns,
+            )
+        # 第五批：方案声明的**比较周期**落成区域级 ``context.comparisons``。
+        #
+        # 比较方式、边界对齐与两期对象口径按协议核对 —— 写错就**硬失败**
+        # （转换层），不静默丢掉一条比较（那样页面会少一块比较结果，
+        # 而用户以为它有）。
+        plan_comparisons = section.get("comparisons")
+        if plan_comparisons:
+            comparisons = _normalize_plan_comparisons(
+                plan_comparisons,
+                section_id=section_id,
+                section_title=title,
+                section_index=index,
+            )
+            context = dict(converted.get("context") or {})
+            context["comparisons"] = comparisons
+            converted["context"] = context
+        # 第七批：方案声明的**点击交互**落成区域级 ``interaction``。
+        #
+        # 动作类型、目标是否已登记、绑定键是否合法 —— 写错就**硬失败**
+        # （转换层），不静默丢掉一条动作（那样用户点了没反应，
+        # 而用户以为它配好了）。
+        plan_interaction = section.get("interaction")
+        if plan_interaction:
+            converted["interaction"] = _normalize_plan_interaction(
+                plan_interaction,
+                section_id=section_id,
+                section_title=title,
+                section_index=index,
             )
         # 角色取**区域结构上那个**（与 preview_service 产出的载荷同构），
         # 载荷层组装 regions[] 时照它带，不自己猜。
@@ -1140,22 +1393,53 @@ def build_template_definition(
         )
         # 指标卡的指标名称按**指标身份**对齐（板块标题 ≠ 指标名称）。
         _align_metric_card_label(converted, preview_spec)
+        # 第四批的新组件：预览描述按**它自己的字段**写（不是指标口径）。
+        if is_batch4_type(kind) or is_extended_type(kind) or is_parameter_panel_type(kind):
+            preview_spec = _build_preview_spec(
+                section_id=region.sectionId or section_id,
+                role=str(converted.get("role") or ""),
+                component_type=kind,
+                intents=[],
+                metric_refs=[],
+                capability_pending=False,
+                pending_reason=None,
+                columns=declared_columns,
+                source_mode=mode.mode,
+                region_id=str(region.id or ""),
+            )
         converted.update({
             "id": region.id, "name": title,
-            "layout": {"placement": _plan_placement(kind, index=index)},
+            "layout": {
+                "placement": (
+                    batch4_placement
+                    if batch4_placement
+                    else _plan_placement(kind, index=index)
+                ),
+                # 第六批：打印排版（槽位 / 重复 / 分页）与网页栅格**正交**，
+                # 单独放在 ``layout.print``，不与 ``layout.placement`` 混。
+                **({"print": batch4_print} if batch4_print else {}),
+            },
             "templateBinding": {
                 "sectionId": region.sectionId,
                 # 绑不上的那一块按**模拟**渲染：状态如实记成占位，
                 # 指标引用清空（不假装绑着某个真实口径）。
                 "dataStatus": (
-                    region.dataStatus
-                    if (region.dataStatus != "bound" or executable_binding)
-                    else "placeholder"
+                    "bound"
+                    if (is_batch4_type(kind) or is_extended_type(kind) or is_parameter_panel_type(kind))
+                    else (
+                        region.dataStatus
+                        if (region.dataStatus != "bound" or executable_binding)
+                        else "placeholder"
+                    )
                 ),
                 "placeholderReason": (
-                    region.placeholderReason
-                    if (region.dataStatus != "bound" or executable_binding)
-                    else _NOT_EXECUTABLE_REASON
+                    None
+                    if (is_batch4_type(kind) or is_extended_type(kind) or is_parameter_panel_type(kind))
+                    else (
+                        region.placeholderReason
+                        if (region.dataStatus != "bound" or executable_binding)
+                        else _NOT_EXECUTABLE_REASON
+                    )
                 ),
                 "dataSourceLabel": region.dataSourceLabel,
                 "metricRefs": list(binding_metric_refs),
@@ -1169,8 +1453,15 @@ def build_template_definition(
                 # 纯结构的示意语义：量身份、单位、列定义、能力标记。
                 # 造数器（#50）与示意载荷（#51）按它造数，不猜口径。
                 "previewSpec": preview_spec,
+                # 第四批：定稿时用到的默认值说明（用户没指定 → 用了登记处的
+                # 默认值）。**说清楚**，不静默改写用户的原话。
+                "notes": list(batch4_notes),
             },
         })
+        # **隐藏声明**：用户说「生成后隐藏但保留定义」时，这块区域定义保留、
+        # 但不进正文（导出的默认策略里也不含它，除非显式要求包含）。
+        if (section or {}).get("hidden") is True:
+            converted["hidden"] = True
         regions.append(converted)
 
     if not regions:
@@ -1256,6 +1547,262 @@ def build_template_definition(
 # --------------------------------------------------------------------------
 # 历史定义的只读语义适配（#51 读取入口调用）
 # --------------------------------------------------------------------------
+
+
+def _normalize_plan_conditional_styles(
+    raw_styles: Any,
+    *,
+    section_id: str,
+    section_title: str,
+    section_index: int,
+    component_type: str = "",
+    columns: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """把方案声明的条件样式**归一成协议形状**。
+
+    形状不对就**硬失败**（转换层）—— 一个画不出来的条件样式不该
+    悄悄变成「没有条件样式」。
+
+    **表格区域还要把字段引用落到列的取值键上**：表格的行是按列的取值键
+    拼的，模型写的却常常是显示名或产品口径名（``energyKwh``）。
+    解析不出来就是**引用了不存在的列** —— 硬失败，不留一条永远不命中的规则。
+    """
+    from app.services.conditional_style_service import (
+        ConditionalStyleError,
+        normalize_conditional_style,
+        resolve_rule_field_refs,
+    )
+
+    is_table = str(component_type or "").strip().lower() == "table"
+    normalized: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_styles or []):
+        try:
+            rule = normalize_conditional_style(
+                raw, field_path=f"conditionalStyles[{index}]"
+            )
+        except ConditionalStyleError as exc:
+            raise PlanContractError(
+                f"板块 {section_index + 1}「{section_title}」的条件样式无法定稿：{exc.message}",
+                section_id=section_id, section_title=section_title,
+                section_index=section_index,
+            ) from exc
+        if is_table and columns:
+            rule, unresolved = resolve_rule_field_refs(rule, columns)
+            if unresolved:
+                declared = "、".join(
+                    str(column.get("fieldRef") or "").strip()
+                    for column in columns
+                    if isinstance(column, dict)
+                    and str(column.get("fieldRef") or "").strip()
+                )
+                raise PlanContractError(
+                    f"板块 {section_index + 1}「{section_title}」的条件样式引用了"
+                    f"本表没有的字段：{'、'.join(unresolved)}；"
+                    f"已登记的列：{declared or '（无）'}。",
+                    section_id=section_id, section_title=section_title,
+                    section_index=section_index,
+                )
+        normalized.append(rule)
+    return normalized
+
+
+def _normalize_plan_interaction(
+    raw_interaction: Any,
+    *,
+    section_id: str,
+    section_title: str,
+    section_index: int,
+) -> dict[str, Any]:
+    """把方案声明的**点击交互**归一成协议形状（``InteractionSpec``）。
+
+    动作类型、目标是否已登记 —— 写错就**硬失败**（转换层）。
+    一条画不出来的动作不该悄悄变成「点了没反应」。
+    """
+    from app.services.extended_contract import INTERACTION_ACTION_TYPES
+    from app.services.interaction_service import registered_target
+
+    if not isinstance(raw_interaction, dict):
+        raise PlanContractError(
+            f"板块 {section_index + 1}「{section_title}」的交互声明不是对象。",
+            section_id=section_id, section_title=section_title,
+            section_index=section_index,
+        )
+    enabled = raw_interaction.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        raise PlanContractError(
+            f"板块 {section_index + 1}「{section_title}」的交互开关必须是 true / false。",
+            section_id=section_id, section_title=section_title,
+            section_index=section_index,
+        )
+    raw_actions = raw_interaction.get("actions")
+    if raw_actions is None:
+        raw_actions = []
+    if not isinstance(raw_actions, list):
+        raise PlanContractError(
+            f"板块 {section_index + 1}「{section_title}」的交互动作必须是数组。",
+            section_id=section_id, section_title=section_title,
+            section_index=section_index,
+        )
+    actions: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_actions):
+        if not isinstance(raw, dict):
+            raise PlanContractError(
+                f"板块 {section_index + 1}「{section_title}」的第 {index + 1} 个交互动作不是对象。",
+                section_id=section_id, section_title=section_title,
+                section_index=section_index,
+            )
+        action_type = str(raw.get("type") or "").strip().upper()
+        if action_type not in INTERACTION_ACTION_TYPES:
+            raise PlanContractError(
+                f"板块 {section_index + 1}「{section_title}」的交互动作类型 "
+                f"{action_type or '（缺失）'!r} 不支持；"
+                f"合法取值为 {' / '.join(sorted(INTERACTION_ACTION_TYPES))}。",
+                section_id=section_id, section_title=section_title,
+                section_index=section_index,
+            )
+        target_ref = str(raw.get("targetRef") or "").strip()
+        if not target_ref:
+            raise PlanContractError(
+                f"板块 {section_index + 1}「{section_title}」的 {action_type} 动作没有声明 targetRef。",
+                section_id=section_id, section_title=section_title,
+                section_index=section_index,
+            )
+        if action_type != "FILTER_PARAMETER" and registered_target(target_ref) is None:
+            raise PlanContractError(
+                f"板块 {section_index + 1}「{section_title}」的 {action_type} 动作指向目标 "
+                f"{target_ref!r}，它没有登记。",
+                section_id=section_id, section_title=section_title,
+                section_index=section_index,
+            )
+        bindings = raw.get("bindings")
+        if bindings is not None and not isinstance(bindings, dict):
+            raise PlanContractError(
+                f"板块 {section_index + 1}「{section_title}」的 {action_type} 动作的 bindings 不是对象。",
+                section_id=section_id, section_title=section_title,
+                section_index=section_index,
+            )
+        actions.append(
+            {
+                "type": action_type,
+                "targetRef": target_ref,
+                "bindings": dict(bindings or {}),
+            }
+        )
+    return {
+        "enabled": bool(enabled) if enabled is not None else bool(actions),
+        "actions": actions,
+    }
+
+
+def _normalize_plan_comparisons(
+    raw_comparisons: Any,
+    *,
+    section_id: str,
+    section_title: str,
+    section_index: int,
+) -> list[dict[str, Any]]:
+    """把方案声明的**比较周期**归一成协议形状。
+
+    形状不对就**硬失败**（转换层）—— 一条画不出来的比较不该悄悄变成
+    「这块没有比较」。
+    """
+    from app.services.report_context_service import (
+        COMPARISON_ALIGNMENTS,
+        COMPARISON_COHORTS,
+        COMPARISON_KINDS,
+    )
+
+    normalized: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_comparisons or []):
+        if not isinstance(raw, dict):
+            raise PlanContractError(
+                f"板块 {section_index + 1}「{section_title}」的比较声明第 {index + 1} 项不是对象。",
+                section_id=section_id, section_title=section_title,
+                section_index=section_index,
+            )
+        kind = str(raw.get("kind") or "").strip().upper()
+        if kind not in COMPARISON_KINDS:
+            raise PlanContractError(
+                f"板块 {section_index + 1}「{section_title}」的比较方式 {kind or '（缺失）'!r} 不支持；"
+                f"合法取值为 {' / '.join(COMPARISON_KINDS)}。",
+                section_id=section_id, section_title=section_title,
+                section_index=section_index,
+            )
+        alignment = str(raw.get("alignment") or "CALENDAR_BOUNDARY").strip().upper()
+        if alignment not in COMPARISON_ALIGNMENTS:
+            raise PlanContractError(
+                f"板块 {section_index + 1}「{section_title}」的比较边界对齐方式 {alignment!r} 不支持；"
+                f"合法取值为 {' / '.join(COMPARISON_ALIGNMENTS)}。",
+                section_id=section_id, section_title=section_title,
+                section_index=section_index,
+            )
+        cohort = str(raw.get("cohort") or "SAME_OBJECT_SET").strip().upper()
+        if cohort not in COMPARISON_COHORTS:
+            raise PlanContractError(
+                f"板块 {section_index + 1}「{section_title}」的两期对象口径 {cohort!r} 不支持；"
+                f"合法取值为 {' / '.join(COMPARISON_COHORTS)}。",
+                section_id=section_id, section_title=section_title,
+                section_index=section_index,
+            )
+        entry: dict[str, Any] = {
+            "id": str(raw.get("id") or "comparison").strip() or "comparison",
+            "kind": kind,
+            "unit": str(raw.get("unit") or "DAY").strip().upper(),
+            "offset": int(raw.get("offset") if raw.get("offset") is not None else -1),
+            "alignment": alignment,
+            "cohort": cohort,
+        }
+        if raw.get("label"):
+            entry["label"] = str(raw.get("label")).strip()
+        if kind == "CUSTOM":
+            window = raw.get("window")
+            if not isinstance(window, dict):
+                raise PlanContractError(
+                    f"板块 {section_index + 1}「{section_title}」的自定义比较必须给出 window。",
+                    section_id=section_id, section_title=section_title,
+                    section_index=section_index,
+                )
+            entry["window"] = dict(window)
+        normalized.append(entry)
+    return normalized
+
+
+def _register_plan_parameters(
+    seed: Any, plan_sections: list[Mapping[str, Any]]
+) -> None:
+    """把方案里声明的**参数定义**登记进定义级 ``parameters``。
+
+    参数定义属于**模板**：它跟着定义走撤销 / 重做 / 保存，
+    「本次运行用哪个值」是运行参数（走面板应用入口），两者不混。
+
+    参数定义不合法 → 抛 :class:`PlanContractError`（转换层硬失败），
+    不静默丢一个参数 —— 那样条件样式会指向一个不存在的参数。
+    """
+    for index, section in enumerate(plan_sections or []):
+        if not isinstance(section, Mapping):
+            continue
+        raw_specs = section.get("parameters")
+        bindings = section.get("fieldBindings")
+        if not raw_specs and isinstance(bindings, Mapping):
+            raw_specs = bindings.get("parameters")
+        if not raw_specs:
+            continue
+        section_id = str(section.get("id") or f"section_{index + 1}")
+        title = str(section.get("title") or f"板块 {index + 1}")
+        try:
+            _, _, parameters = build_parameter_panel_region(
+                title=title,
+                region_id=section_id,
+                bindings=bindings if isinstance(bindings, Mapping) else {},
+                parameter_specs=list(raw_specs),
+            )
+        except ParameterError as exc:
+            raise PlanContractError(
+                f"板块 {index + 1}「{title}」的参数定义无法定稿：{exc.message}",
+                section_id=section_id, section_title=title, section_index=index,
+            ) from exc
+        for name, spec in parameters.items():
+            seed.parameters[name] = spec
 
 
 def _plan_section(

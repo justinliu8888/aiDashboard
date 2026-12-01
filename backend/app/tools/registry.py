@@ -24,6 +24,7 @@ from typing import Any, Callable
 from app.schemas.agent import AgentState
 from app.config import get_settings
 from app.tools import (
+    browse_edit_capabilities_tool,
     build_definition_draft_tool,
     check_capability_tool,
     check_product_capability_tool,
@@ -38,7 +39,6 @@ from app.tools import (
     search_metric_tool,
     submit_edit_answer_tool,
     submit_blocked_tool,
-    submit_change_plan_tool,
     submit_clarification_tool,
     submit_draft_plan_tool,
     submit_edit_plan_tool,
@@ -75,6 +75,8 @@ _TOOLS: list[Any] = [
     # 只读经验检索（20261105 编辑经验库）：检索**已批准且未禁用**的可信经验。
     # 只在编辑态可用 —— 生成态没有「修改经验」这回事。
     search_edit_experience_tool,
+    # 能力树浏览（20261123 重构）：逐层展开编辑操作，选中叶子才给参数契约。
+    browse_edit_capabilities_tool,
     # 编辑能力：把操作清单写进服务端现场（不终结本轮）
     # 确定性组装
     build_definition_draft_tool,
@@ -82,7 +84,9 @@ _TOOLS: list[Any] = [
     submit_draft_plan_tool,
     submit_clarification_tool,
     submit_blocked_tool,
-    submit_change_plan_tool,
+    # submit_change_plan 已从工具箱下线（20261123 重构 05 §3）：新任务统一
+    # 走 submit_edit_plan 的 operations。存量旧候选的恢复/确认/取消与
+    # 旧 changes[] 的等价转换仍由 legacy_change_translation 兼容处理。
     submit_edit_answer_tool,
     submit_edit_plan_tool,
     submit_fix_plan_tool,

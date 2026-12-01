@@ -641,9 +641,9 @@ def test_consumption_write_failure_rolls_back_everything_and_allows_retry(
     retried = _post(client, EDIT_ACCEPT, message_id="m4")
     assert retried.status_code == 200, retried.text
     assert session_service.load_pending_plan(SESSION_ID) is None, "计划没被消费掉"
-    final_choice = session_service.load_pending_choice(SESSION_ID)
-    assert final_choice is not None, "下一菜单没落库"
-    assert final_choice["question"]["id"] == "template_edit_confirm"
+    # 20261123 重构：接受成功不再落「下一动作菜单」（回复不带问题卡，
+    # 也没有 template_edit_confirm 那张卡）。
+    assert session_service.load_pending_choice(SESSION_ID) is None, "下一菜单不该再落库"
     final_state = draft_workspace.load_draft(draft_id)
     assert final_state is not None
     assert final_state.revision == before_state.revision + 1

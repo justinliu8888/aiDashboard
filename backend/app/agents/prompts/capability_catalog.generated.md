@@ -2,10 +2,10 @@
 
 > **本文件是自动生成物，请勿手改。**由 `backend/app/services/capability_catalog_service.py` 从**真实注册项**生成：已注册 Tool、清单能力、旧编辑意图、展示操作白名单、规则快路。参数契约直接取注册项自己的 JSON Schema，不手抄、不另维护参数表。
 
-- **目录版本**（contractFingerprint 派生）：`72d0cc0c0c8adcc7`
-- **契约指纹**：`72d0cc0c0c8adcc71374496f9491b273b3364e5529346c7a16b231a40dc33a4a`
-- **生成时间**：2026-11-09T03:51:46+00:00
-- **条目总数**：74（Agent Tool 20 / 清单能力与展示操作、规则快路 37 / 旧编辑意图 17）
+- **目录版本**（contractFingerprint 派生）：`4028ccbf25e93204`
+- **契约指纹**：`4028ccbf25e93204c77299abfed80bc3c528bf70b0ca617105397032dca05a9b`
+- **生成时间**：2026-12-01T00:05:52+00:00
+- **条目总数**：123（Agent Tool 20 / 清单能力与展示操作、规则快路 86 / 旧编辑意图 17）
 
 ## 入口类型说明
 
@@ -195,7 +195,7 @@
 - **入口类型**：`agent_tool` —— Agent Tool —— 模型可直接调用
 - **分组**：工具 / 事实查询（只读）
 - **状态**：`available`
-- **用途**：读取当前草稿中某个 region（区块）的完整内容，包含数据源、指标、时间范围、粒度和展示方式。用户要修改某个具体区块时，先用 get_current_draft 找到 regionId，再用本工具看细节。
+- **用途**：读取当前草稿中某个 region（区块）的完整内容，包含数据源、指标、时间范围、粒度、展示方式，以及该区块**当前的数值**（currentValues：原始值 + 显示值）。用户要修改某个具体区块时，先用 get_current_draft 找到 regionId，再用本工具看细节。写条件样式的阈值时用**原始值**（currentValues 里的 raw），不是显示串 —— 百分比字段显示 85.0% 时原始值是 0.85。
 - **参数**（JSON Schema，取自真实契约）：
 
 ```json
@@ -432,6 +432,48 @@
   - dispatch：`app/tools/search_edit_experience_tool.py::run`
   - validation：`app/tools/search_edit_experience_tool.py::PARAMETERS`
   - execution：`app/services/edit_experience_service.py::search_experiences`
+
+### browse_edit_capabilities
+
+- **入口类型**：`agent_tool` —— Agent Tool —— 模型可直接调用
+- **分组**：工具 / 事实查询（只读）
+- **状态**：`available`
+- **用途**：按能力树逐层浏览草稿编辑操作：先看操作分组，选中分支看该分支的操作候选与用法边界，选到具体操作后返回它的参数契约与提交位置。拟定草稿修改前必须先用本工具找到要用的操作，再用 submit_edit_plan 整批提交。同一轮可以反复调用、展开多个分支。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "branchId": {
+      "type": "string",
+      "description": "要展开的分支 ID（第一次调用留空看全部分组）。分支里的 SET_PRESENTATION 是一个包装操作：隐藏/删除/复制/移动/样式等子操作在它的 params.operations[] 里。"
+    },
+    "op": {
+      "type": "string",
+      "description": "要看参数契约的具体操作名（第三层）。SET_PRESENTATION 的子操作（如 HIDE_REGION）也在这里查。"
+    }
+  },
+  "required": []
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：见参数契约。
+- **返回值**：事实查询结果；具体字段见该工具的实现。
+- **适用节点**：DEFINITION_DRAFT_READY、WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：是
+- **副作用**：只读：不改草稿、不写业务数据。
+- **主要错误**：
+  - 没有授权范围时直接报错，不返回空结果冒充「查不到」
+  - 工具异常会被统一注册层截断成 error 结果返回
+- **运行限制**：
+  - 结果条数受 observation_max_items 约束
+- **源码定位**：
+  - registration：`app/tools/registry.py::_TOOLS`
+  - dispatch：`app/tools/browse_edit_capabilities_tool.py::run`
+  - validation：`app/tools/browse_edit_capabilities_tool.py::PARAMETERS`
+  - execution：`app/services/capability_tree.py::tree_branches`
 
 ### build_definition_draft
 
@@ -1106,87 +1148,6 @@
   - validation：`app/tools/schemas.py::BlockedPayload`
   - execution：`app/tools/submission.py::submit_payload`
 
-### submit_change_plan
-
-- **入口类型**：`agent_tool` —— Agent Tool —— 模型可直接调用
-- **分组**：工具 / 终结提交
-- **状态**：`available`
-- **用途**：提交对当前草稿的修改方案，这是本轮的最终结论，调用后不要再调用其他工具。每处修改给出 regionId（改哪个区块）、path（改哪个属性）、after（改成什么）和 summary（为什么这么改）。
-- **参数**（JSON Schema，取自真实契约）：
-
-```json
-{
-  "$defs": {
-    "ChangeProposal": {
-      "description": "一处修改提议。",
-      "properties": {
-        "regionId": {
-          "title": "Regionid",
-          "type": "string"
-        },
-        "path": {
-          "title": "Path",
-          "type": "string"
-        },
-        "after": {
-          "default": null,
-          "title": "After"
-        },
-        "summary": {
-          "default": "",
-          "title": "Summary",
-          "type": "string"
-        }
-      },
-      "required": [
-        "regionId",
-        "path"
-      ],
-      "title": "ChangeProposal",
-      "type": "object"
-    }
-  },
-  "description": "节点 4：对已有草稿的修改方案。",
-  "properties": {
-    "baseDefinitionRevision": {
-      "default": 0,
-      "title": "Basedefinitionrevision",
-      "type": "integer"
-    },
-    "changes": {
-      "items": {
-        "$ref": "#/$defs/ChangeProposal"
-      },
-      "title": "Changes",
-      "type": "array"
-    },
-    "reply": {
-      "default": "",
-      "title": "Reply",
-      "type": "string"
-    }
-  },
-  "title": "ChangePlanPayload",
-  "type": "object"
-}
-```
-
-- **必填参数**：（无）
-- **目标 / 引用要求**：修改方案的目标与操作。
-- **返回值**：{accepted: true, tool: 'submit_change_plan'}
-- **适用节点**：ANALYZING、DEFINITION_DRAFT_READY、WAITING_USER_CONFIRM
-- **只读**：否
-- **副作用**：写本轮**提交槽**（会话内），本轮结论由业务 Agent 取走；草稿的正式改动由用户接受候选后的事务落库。
-- **主要错误**：
-  - 载荷不合法 → {accepted: false, error: '载荷不合法：...'}
-- **运行限制**：
-  - 终结工具：一轮只认第一次提交
-- **源码定位**：
-  - registration：`app/tools/registry.py::_TOOLS`
-  - dispatch：`app/tools/submit_change_plan_tool.py::run`
-  - validation：`app/tools/schemas.py::ChangePlanPayload`
-  - execution：`app/tools/submission.py::submit_payload`
-
 ### submit_edit_answer
 
 - **入口类型**：`agent_tool` —— Agent Tool —— 模型可直接调用
@@ -1256,7 +1217,7 @@
 - **入口类型**：`agent_tool` —— Agent Tool —— 模型可直接调用
 - **分组**：工具 / 终结提交
 - **状态**：`available`
-- **用途**：提交对当前草稿的编辑计划，这是本轮的最终结论。两种提交方式：（1）**能力格式**（推荐）：operations 里每一项形如 {"op": "<能力名>", "target": {"regionId" 或 "ref"}, "params": {...}},服务端会先在草稿副本上**整批试做**；新增区块时在 params.ref 里起一个引用名，后续步骤用 target.ref 指它；试做失败会返回**具体错误**（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小结构示例），请按反馈改好 operations 后**再次调用本工具**，不要换别的出口；试做通过才形成待确认候选。（2）单步格式：target 指明改哪个区块（regionId），operation 指明怎么改。**能力名、参数、支持范围、分类维度与源码位置见本轮下发的能力总目录**（编辑说明末尾），不要凭记忆猜能力名或参数。needsClarification 为 true 时说明还缺参数并给出 clarificationQuestion。用户表达含糊（比如'改好看点'）时，把候选解释放进 options 让用户选，不要自己替用户决定。包装能力（子操作要放在它的 params 里，不要放在顶层）：**包装能力 SET_PRESENTATION**：它的 params.operations 是**非空列表**，{"op": "<操作名>", "params": {...}}；允许的 op：CREATE_GROUP、SET_GROUP_ARRANGEMENT、MOVE_REGION、UNGROUP、DELETE_GROUP、COPY_REGION、DELETE_REGION、HIDE_REGION、SHOW_REGION、SET_PLACEMENT、SET_STYLE、SET_FORMAT、SET_PAGE、SET_METADATA、SET_THEME。这些 op **不能**直接作为 operations 的顶层项 —— 顶层项是 SET_PRESENTATION 自己，它的子操作写在 params.operations 里。
+- **用途**：提交对当前草稿的编辑计划，这是本轮的最终结论。**只收 operations 清单**：每一项形如 {"op": "<能力名>", "target": {"regionId" 或 "ref"}, "params": {...}},服务端会先在草稿副本上**整批试做**；新增区块时在 params.ref 里起一个引用名，后续步骤用 target.ref 指它；试做失败会返回**具体错误**（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小结构示例），请按反馈改好 operations 后**再次调用本工具**，不要换别的出口；试做通过才形成待确认候选。**提交前必须先用 browse_edit_capabilities 展开分支、读要用的操作的参数契约** —— 没展开过的操作会被拒收；旧格式（intent/operation）已停止受理，混入旧步骤整批拒绝。needsClarification 为 true 时说明还缺参数并给出 clarificationQuestion。用户表达含糊（比如'改好看点'）时，把候选解释放进 options 让用户选，不要自己替用户决定。包装能力（子操作要放在它的 params 里，不要放在顶层）：**包装能力 SET_PRESENTATION**：它的 params.operations 是**非空列表**，{"op": "<操作名>", "params": {...}}；允许的 op：CREATE_GROUP、SET_GROUP_ARRANGEMENT、MOVE_REGION、UNGROUP、DELETE_GROUP、COPY_REGION、DELETE_REGION、HIDE_REGION、SHOW_REGION、SET_PLACEMENT、SET_STYLE、SET_FORMAT、SET_PAGE、SET_METADATA、SET_THEME。这些 op **不能**直接作为 operations 的顶层项 —— 顶层项是 SET_PRESENTATION 自己，它的子操作写在 params.operations 里。
 - **参数**（JSON Schema，取自真实契约）：
 
 ```json
@@ -2128,16 +2089,33 @@
     },
     "componentType": {
       "type": "string",
-      "description": "组件类型（TEXT / METRIC_CARD / TABLE / CHART）",
+      "description": "组件类型。可用：ANALYSIS / CHART / CONTAINER / DATA_QUALITY / DIAGRAM / DIVIDER / GANTT / IMAGE / LEGEND / MAP / MATRIX / METRIC_CARD / METRIC_GROUP / PAGE_BREAK / PAGE_FOOTER / PAGE_HEADER / PARAMETER_PANEL / PIVOT_TABLE / PLUGIN / REPEATER / SPACER / TABLE / TEXT / TIMELINE / TOC。其中 PAGE_HEADER / PAGE_FOOTER / TOC / PAGE_BREAK 是打印专属组件（页眉 / 页脚 / 目录 / 分页），不消费数据。",
       "enum": [
         "ANALYSIS",
         "CHART",
         "CONTAINER",
         "DATA_QUALITY",
+        "DIAGRAM",
+        "DIVIDER",
+        "GANTT",
+        "IMAGE",
+        "LEGEND",
+        "MAP",
+        "MATRIX",
         "METRIC_CARD",
         "METRIC_GROUP",
+        "PAGE_BREAK",
+        "PAGE_FOOTER",
+        "PAGE_HEADER",
+        "PARAMETER_PANEL",
+        "PIVOT_TABLE",
+        "PLUGIN",
+        "REPEATER",
+        "SPACER",
         "TABLE",
-        "TEXT"
+        "TEXT",
+        "TIMELINE",
+        "TOC"
       ],
       "default": "CHART"
     },
@@ -2147,10 +2125,20 @@
       "enum": [
         "AREA",
         "BAR",
+        "BOXPLOT",
+        "BUBBLE",
+        "COMBO",
         "DONUT",
+        "GAUGE",
+        "HEATMAP",
+        "HISTOGRAM",
         "LINE",
         "PIE",
-        "STACKED_BAR"
+        "RADAR",
+        "SCATTER",
+        "STACKED_AREA",
+        "STACKED_BAR",
+        "WATERFALL"
       ],
       "default": ""
     },
@@ -2188,6 +2176,11 @@
     "unit": {
       "type": "string",
       "default": ""
+    },
+    "componentSpec": {
+      "type": "object",
+      "description": "新组件的定稿参数。只有 componentType 是 IMAGE / LEGEND / DIVIDER / SPACER / REPEATER / TIMELINE / MATRIX / PIVOT_TABLE / PAGE_HEADER / PAGE_FOOTER / TOC / PAGE_BREAK / MAP / GANTT / DIAGRAM / PLUGIN 时才用；键与取值域见能力目录里的字段说明。打印专属组件的键：PAGE_HEADER → {title, logoAssetRef}；PAGE_FOOTER → {content, showPageNumber}；TOC → {includedRegionIds, includedRoles, showPageNumbers}；PAGE_BREAK → {}。地图（MAP）的键：mapMode（POINT 点位图 / CHOROPLETH 分区着色，用户要分区着色时必填 CHOROPLETH）、mapAssetRef（底图，必须在登记表里，默认 china_provinces）、mapValueField（CHOROPLETH 必填：着色依据的数值字段，如 energyKwh）、mapTitle（显示标题）。甘特（GANTT）：ganttTimezone / ganttTaskField / ganttProgressField；关系图（DIAGRAM）：diagramForm（TOPOLOGY / FLOW / PROCESS）与 diagramLayout；插件（PLUGIN）：pluginRef / pluginVersion / pluginConfig。",
+      "additionalProperties": true
     },
     "replaceRegionId": {
       "type": "string",
@@ -2232,8 +2225,8 @@
   - 不需要目标（自己新建区块 / 整批作用于草稿）
   - 新增的区块可用 params.ref 起稳定引用名，后续步骤用 target.ref 指它
   - title 至少 1 个字符
-  - componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、METRIC_CARD、METRIC_GROUP、TABLE、TEXT
-  - chartKind 取值域：AREA、BAR、DONUT、LINE、PIE、STACKED_BAR
+  - componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、DIAGRAM、DIVIDER、GANTT、IMAGE、LEGEND、MAP、MATRIX、METRIC_CARD、METRIC_GROUP、PAGE_BREAK、PAGE_FOOTER、PAGE_HEADER、PARAMETER_PANEL、PIVOT_TABLE、PLUGIN、REPEATER、SPACER、TABLE、TEXT、TIMELINE、TOC
+  - chartKind 取值域：AREA、BAR、BOXPLOT、BUBBLE、COMBO、DONUT、GAUGE、HEATMAP、HISTOGRAM、LINE、PIE、RADAR、SCATTER、STACKED_AREA、STACKED_BAR、WATERFALL
   - dimension 取值域：alertLevel、alertRegion、alertType
   - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
   - 包装要求：{"op": "ADD_SECTION", "params": {"title": "<title>"}}
@@ -2302,10 +2295,27 @@
         "CHART",
         "CONTAINER",
         "DATA_QUALITY",
+        "DIAGRAM",
+        "DIVIDER",
+        "GANTT",
+        "IMAGE",
+        "LEGEND",
+        "MAP",
+        "MATRIX",
         "METRIC_CARD",
         "METRIC_GROUP",
+        "PAGE_BREAK",
+        "PAGE_FOOTER",
+        "PAGE_HEADER",
+        "PARAMETER_PANEL",
+        "PIVOT_TABLE",
+        "PLUGIN",
+        "REPEATER",
+        "SPACER",
         "TABLE",
-        "TEXT"
+        "TEXT",
+        "TIMELINE",
+        "TOC"
       ],
       "default": ""
     },
@@ -2315,10 +2325,20 @@
       "enum": [
         "AREA",
         "BAR",
+        "BOXPLOT",
+        "BUBBLE",
+        "COMBO",
         "DONUT",
+        "GAUGE",
+        "HEATMAP",
+        "HISTOGRAM",
         "LINE",
         "PIE",
-        "STACKED_BAR"
+        "RADAR",
+        "SCATTER",
+        "STACKED_AREA",
+        "STACKED_BAR",
+        "WATERFALL"
       ],
       "default": ""
     }
@@ -2342,8 +2362,8 @@
   - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
 - **运行限制**：
   - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
-  - componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、METRIC_CARD、METRIC_GROUP、TABLE、TEXT
-  - chartKind 取值域：AREA、BAR、DONUT、LINE、PIE、STACKED_BAR
+  - componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、DIAGRAM、DIVIDER、GANTT、IMAGE、LEGEND、MAP、MATRIX、METRIC_CARD、METRIC_GROUP、PAGE_BREAK、PAGE_FOOTER、PAGE_HEADER、PARAMETER_PANEL、PIVOT_TABLE、PLUGIN、REPEATER、SPACER、TABLE、TEXT、TIMELINE、TOC
+  - chartKind 取值域：AREA、BAR、BOXPLOT、BUBBLE、COMBO、DONUT、GAUGE、HEATMAP、HISTOGRAM、LINE、PIE、RADAR、SCATTER、STACKED_AREA、STACKED_BAR、WATERFALL
   - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
   - 包装要求：{"op": "SET_DISPLAY", "target": {"regionId": "<regionId>"}, "params": {}}
   - 最小结构示例（只给格式）：{"op": "SET_DISPLAY", "target": {"regionId": "<regionId>"}, "params": {}}
@@ -2431,7 +2451,7 @@
 - **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
 - **分组**：清单能力 / 设置样式
 - **状态**：`available`
-- **用途**：一批受约束的展示操作（分组 / 排版 / 样式 / 格式 / 页面）。**这是一个包装能力**：展示操作名不是顶层能力，只能放在它的 params.operations 里，每一项形如 {"op": "<展示操作名>", "params": {...}}；operations 是**非空列表**。允许的 op、每个 op 的必填 / 可选键与取值域见能力总目录的「展示操作白名单」一节（由展示服务的白名单自动生成）。**区域级格式（SET_FORMAT）写的是整块卡片的格式**：指标卡 / 指标组里某个指标项的数字显示格式请用 SET_METRIC_ITEM（指标级）—— 区域级格式会连带改掉这张卡上别的指标的单位。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里 SET_PRESENTATION 这一项的 params.operations 里（每一项形如 {"op": "<展示操作名>", "params": {...}}）。**包装要求**：{"op": "SET_PRESENTATION", "params": {"operations": [{"op": "CREATE_GROUP", "params": {"groupId": "<groupId>", "memberRegionIds": ["<memberRegionIds>"]}}]}}。
+- **用途**：一批受约束的展示操作（分组 / 排版 / 样式 / 格式 / 页面）。**这是一个包装能力**：展示操作名不是顶层能力，只能放在它的 params.operations 里，每一项形如 {"op": "<展示操作名>", "params": {...}}；operations 是**非空列表**。允许的 op、每个 op 的必填 / 可选键与取值域见能力总目录的「展示操作白名单」一节（由展示服务的白名单自动生成）。**区域级格式（SET_FORMAT）写的是整块卡片的格式**：指标卡 / 指标组里某个指标项的数字显示格式请用 SET_METRIC_ITEM（指标级）—— 区域级格式会连带改掉这张卡上别的指标的单位。**矩阵 / 透视表 / 重复区里的小数位与总计开关不在区域这一层**（它们在组件上，区域级 SET_FORMAT 改不到）：矩阵用 SET_MATRIX、透视表用 SET_PIVOT_TABLE、重复区组内的子模板用 SET_REPEATER。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里 SET_PRESENTATION 这一项的 params.operations 里（每一项形如 {"op": "<展示操作名>", "params": {...}}）。**包装要求**：{"op": "SET_PRESENTATION", "params": {"operations": [{"op": "CREATE_GROUP", "params": {"groupId": "<groupId>", "memberRegionIds": ["<memberRegionIds>"]}}]}}。
 - **参数**（JSON Schema，取自真实契约）：
 
 ```json
@@ -2470,7 +2490,7 @@
           "params": {
             "type": "object",
             "description": "该展示操作的参数对象",
-            "additionalProperties": false
+            "additionalProperties": true
           }
         },
         "additionalProperties": false
@@ -2525,7 +2545,7 @@
     "fieldAliases": {
       "type": "object",
       "description": "展示字段名 → 实际结果字段名，例如 {\"时间点\":\"timestamp\"}。右侧必须是已声明字段；也兼容可唯一识别的反向映射。",
-      "additionalProperties": false
+      "additionalProperties": true
     },
     "clearFieldAliases": {
       "type": "boolean",
@@ -2682,10 +2702,20 @@
       "enum": [
         "AREA",
         "BAR",
+        "BOXPLOT",
+        "BUBBLE",
+        "COMBO",
         "DONUT",
+        "GAUGE",
+        "HEATMAP",
+        "HISTOGRAM",
         "LINE",
         "PIE",
-        "STACKED_BAR"
+        "RADAR",
+        "SCATTER",
+        "STACKED_AREA",
+        "STACKED_BAR",
+        "WATERFALL"
       ],
       "minLength": 1
     }
@@ -2710,7 +2740,7 @@
   - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
 - **运行限制**：
   - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
-  - chartKind 取值域：AREA、BAR、DONUT、LINE、PIE、STACKED_BAR
+  - chartKind 取值域：AREA、BAR、BOXPLOT、BUBBLE、COMBO、DONUT、GAUGE、HEATMAP、HISTOGRAM、LINE、PIE、RADAR、SCATTER、STACKED_AREA、STACKED_BAR、WATERFALL
   - chartKind 至少 1 个字符
   - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
   - 包装要求：{"op": "SET_CHART_KIND", "target": {"regionId": "<regionId>"}, "params": {"chartKind": "AREA"}}
@@ -2758,7 +2788,7 @@
           "format": {
             "type": "object",
             "description": "该通道的显示格式（可选）",
-            "additionalProperties": false
+            "additionalProperties": true
           }
         },
         "additionalProperties": false
@@ -2810,7 +2840,7 @@
     "axes": {
       "type": "object",
       "description": "要设置的坐标轴：键是 'x' 或 'y'，值形如 {\"title\": \"...\", \"minimum\": 0, \"maximum\": 100, \"format\": {...}, \"scale\": \"LINEAR\"}；给哪个轴就改哪个轴，没给的轴保持原样。",
-      "additionalProperties": false
+      "additionalProperties": true
     },
     "clearAxes": {
       "type": "boolean",
@@ -2864,7 +2894,7 @@
     "seriesColors": {
       "type": "object",
       "description": "稳定系列键 → 颜色（十六进制 / rgb() / 颜色关键字或主题 token 名）",
-      "additionalProperties": false
+      "additionalProperties": true
     },
     "clearSeriesColors": {
       "type": "boolean",
@@ -2964,7 +2994,7 @@
     "referenceLines": {
       "type": "object",
       "description": "参考线：名称 → 表达式，形如 {\"type\": \"LITERAL\", \"value\": 100}；数值按图表数值轴的单位理解。",
-      "additionalProperties": false
+      "additionalProperties": true
     },
     "clearReferenceLines": {
       "type": "boolean",
@@ -2999,12 +3029,2965 @@
   - validation：`app/services/edit_capabilities/base.py::validate_params`
   - execution：`app/services/edit_capabilities/chart_component.py::_set_chart_reference_lines`
 
+### SET_CONDITIONAL_STYLE
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：给区域设置**条件样式规则**：当条件成立时，按 target 作用到整张卡片（REGION）/ 整行（ROW）/ 某一列的单元格（CELL）/ 图表数据点（POINT）/ 图表系列（SERIES）。rule 形如 {'id': '可选（改已有规则时给）', 'name': '规则名', 'target': 'REGION|ROW|CELL|POINT|SERIES', 'fieldRef': 'CELL/POINT/SERIES 必填', 'condition': <条件>, 'priority': 0..1000, 'style': {...}}；condition 用 {'type':'CONDITION','left':<表达式>,'operator':<运算符>,'operands':[...]}，多条件用 {'type':'GROUP','logic':'AND','conditions':[...]}；表达式类型 LITERAL / FIELD / PARAMETER。**比较的是原始类型值**（比 0.9 而不是 90%）：百分比字段的原始值是 0~1 的比率（显示时才乘 100），所以「低于90%」要写 0.9。阈值先用 get_current_region 的 currentValues（raw）核对。**完整示例**（照这个形状写）：{'name': '在线率提醒', 'target': 'REGION', 'condition': {'type': 'CONDITION', 'left': {'type': 'FIELD', 'fieldRef': 'onlineRate'}, 'operator': 'LT', 'operands': [{'type': 'LITERAL', 'value': 0.9}]}, 'style': {'backgroundColor': '#FFF3E0'}}。**什么时候用本能力**：用户说到「规则」「条件」「当…时」「优先级」「命中就变色」「超过阈值标红」「按参数决定显不显示」这类**按数据值决定样式**的要求 —— 全部走本能力。**不要用 SET_TABLE_COLUMNS**：那个是列的**固定**样式与列清单（不看数据、每列都一样）；「当耗电量大于500时这一格标红」是条件样式。**规则名与列名是两回事**：规则名是本区域 conditionalStyles 里的 name，列名是表格 component.columns 里的 label。用户说「已有规则X」「把X的优先级改成N」时，X 指的是**规则名**；先看 get_current_region 的 region.conditionalStyles，那里有每条规则的 id / name / target / fieldRef / condition / priority / style，**照抄它的内容**再改要改的那一项。**改已有规则**：把该规则的完整内容（name/target/fieldRef/condition/style）连同新的 priority 一起给，name 与已有规则**同名即就地改**。**一次要改多条规则时，在 operations 里给多项**（每项一个 op + target + params；先改的那条先写）。**改声明顺序**：params.position 写 'BEFORE:<规则 id 或规则名>' / 'AFTER:<规则 id 或规则名>'。**优先级高的覆盖同属性，同优先级后声明的赢**；**条件样式只影响呈现**：不改数值、分类、来源、全量合计与计算口径。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_CONDITIONAL_STYLE", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_CONDITIONAL_STYLE 的参数对象。",
+  "properties": {
+    "rule": {
+      "type": "object",
+      "description": "一条条件样式规则：{'id': '可选（改已有规则时给，给了但已存在=就地改）', 'name': '规则名（如「高耗电」）', 'target': 'REGION|ROW|CELL|POINT|SERIES', 'fieldRef': 'CELL/POINT/SERIES 必填（字段名或系列名）', 'condition': 条件表达式, 'priority': 0..1000, 'style': {'textColor': '#RRGGBB', 'backgroundColor': '#RRGGBB', ...}}。表格里的字段写**列的显示名或产品口径名**（如「设备耗电」或 'energyKwh'），服务端会解析成这一列的取值键。condition 形如 {'type': 'CONDITION', 'left': {'type': 'FIELD', 'fieldRef': 'energyKwh'}, 'operator': 'GT', 'operands': [{'type': 'LITERAL', 'value': 500}]}；多条件用 {'type': 'GROUP', 'logic': 'AND', 'conditions': [ ... ]}。比较的是**原始类型值**（不是显示串）：百分比字段的原始值是 0~1 的比率，「低于90%」要写 0.9。阈值先用 get_current_region 的 currentValues（raw）核对。",
+      "additionalProperties": true
+    },
+    "position": {
+      "type": "string",
+      "description": "规则位置（可选）：''（默认追加到最后）、'BEFORE:<规则 id 或规则名>'（放到某条规则之前）、'AFTER:<规则 id 或规则名>'（放到某条规则之后）。同优先级时**后声明的赢**，所以位置会决定同属性冲突的结果。",
+      "default": ""
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=target_not_applicable
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_field
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_series
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_rule
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_CONDITIONAL_STYLE", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_CONDITIONAL_STYLE", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/conditional_style.py::_set_conditional_style`
+
+### REMOVE_CONDITIONAL_STYLE
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：删除一条条件样式规则：给出 ruleId 或 ruleName（两者二选一）。只删这一条；同区域的其它规则、列样式、数值格式与字段绑定都不动。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "REMOVE_CONDITIONAL_STYLE", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "REMOVE_CONDITIONAL_STYLE 的参数对象。",
+  "properties": {
+    "ruleId": {
+      "type": "string",
+      "description": "要删除的规则 id（与 ruleName 二选一）",
+      "default": ""
+    },
+    "ruleName": {
+      "type": "string",
+      "description": "要删除的规则名（与 ruleId 二选一）",
+      "default": ""
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_rule_reference
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_rule
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "REMOVE_CONDITIONAL_STYLE", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "REMOVE_CONDITIONAL_STYLE", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/conditional_style.py::_remove_conditional_style`
+
+### CLEAR_CONDITIONAL_STYLES
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：清空目标区域的**全部**条件样式规则。**只清条件样式**：列样式、数值格式、字段绑定、数据与其它区域都不受影响。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "CLEAR_CONDITIONAL_STYLES", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "CLEAR_CONDITIONAL_STYLES 的参数对象。",
+  "properties": {}
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "CLEAR_CONDITIONAL_STYLES", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "CLEAR_CONDITIONAL_STYLES", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/conditional_style.py::_clear_conditional_styles`
+
+### SET_VISIBILITY
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置区域的条件显示：mode='CONDITIONAL' 时按 condition 决定显示 / 隐藏；mode='ALWAYS' 表示始终显示（清除条件显示）。stage='BEFORE_DATA' 表示取数前求值（**只能用参数条件**，不能引用结果）；stage='AFTER_DATA' 表示取数后求值（可以用结果字段）。**隐藏是隐藏，不是删除**：定义保留，被其它区域引用的依赖计算照常执行。**完整示例**（照这个形状写）：{'mode': 'CONDITIONAL', 'stage': 'AFTER_DATA', 'condition': {'type': 'CONDITION', 'left': {'type': 'FIELD', 'fieldRef': 'totalAlarmCount'}, 'operator': 'GT', 'operands': [{'type': 'LITERAL', 'value': 0}]}}。按参数显示：left 写 {'type': 'PARAMETER', 'parameterRef': 'showTrend'}，operator 用 EQ，operands 写 [{'type': 'LITERAL', 'value': true}]。**什么时候用本能力**：用户说到「满足条件才显示」「不满足就隐藏」「按参数决定显不显示」「取数前还是取数后判断」「清除条件显示、改为始终显示」这类**按数据或参数决定这个区域出不出现**的要求 —— 全部走本能力。**不要用条件样式**：条件样式只管样式（颜色、字体），管不了「这个区域出不出现」。**隐藏不是删除**：区域与它的定义都保留，被下游引用的计算照常执行。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_VISIBILITY", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_VISIBILITY 的参数对象。",
+  "properties": {
+    "mode": {
+      "type": "string",
+      "description": "显示方式：ALWAYS（始终显示）/ CONDITIONAL（按条件显示）",
+      "default": "ALWAYS"
+    },
+    "stage": {
+      "type": "string",
+      "description": "条件求值阶段：BEFORE_DATA（取数前，只能用参数）/ AFTER_DATA（取数后，可以用结果字段）",
+      "default": "AFTER_DATA"
+    },
+    "condition": {
+      "type": "object",
+      "description": "条件（mode=CONDITIONAL 时必填）：{'type': 'CONDITION', 'left': <表达式>, 'operator': <运算符>, 'operands': [...]}或 {'type': 'GROUP', 'logic': 'AND', 'conditions': [...]}。表达式类型：LITERAL / FIELD / PARAMETER。",
+      "additionalProperties": true
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_visibility
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_VISIBILITY", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_VISIBILITY", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/conditional_style.py::_set_visibility`
+
+### SET_RENDER_POLICY
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置区域的展示策略：onEmpty（SHOW_PLACEHOLDER 显示自定义说明 / SHOW_EMPTY 保留空表 / HIDE 隐藏）、onFailure（SHOW_ERROR_PLACEHOLDER 该区域显示错误占位、其它区域照常 / FAIL_REPORT 整份报表失败）、emptyText（无数据说明）、showWindowLabel（显示实际统计窗口标签）、showQualityBadge（显示质量标识）。**值为 0 不是无数据**；窗口与质量取不到就显示未知，不编一个。**什么时候用本能力**：用户说到「没有数据时显示什么」「无数据说明」「空结果保留还是隐藏」「失败时显示错误占位 / 整份报表失败」「打开窗口标签 / 质量标识」「关掉窗口标签 / 质量标识」这类**没有数据、失败与呈现口径**的要求 —— 全部走本能力。**四件事不能混**：无结果（没有记录）、值为 0、值为空（null）、**失败**。用户说「值为空」不是失败；用户说「取不到数据」不是值为 0。**质量展示项**用 SET_DATA_QUALITY_FIELDS。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_RENDER_POLICY", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_RENDER_POLICY 的参数对象。",
+  "properties": {
+    "onEmpty": {
+      "type": "string",
+      "description": "无数据行为：SHOW_PLACEHOLDER（显示自定义说明）/ SHOW_EMPTY（保留空表）/ HIDE（隐藏）。**值为 0 不是无数据**，只有没有记录才算。",
+      "default": ""
+    },
+    "onFailure": {
+      "type": "string",
+      "description": "失败行为：SHOW_ERROR_PLACEHOLDER（该区域显示错误占位，其余区域照常）/ FAIL_REPORT（整份报表失败）",
+      "default": ""
+    },
+    "emptyText": {
+      "type": "string",
+      "description": "无数据说明（onEmpty=SHOW_PLACEHOLDER 时显示的文案）",
+      "default": ""
+    },
+    "showWindowLabel": {
+      "type": "boolean",
+      "description": "是否显示实际统计窗口标签（取不到就显示未知，不编一个窗口）"
+    },
+    "showQualityBadge": {
+      "type": "boolean",
+      "description": "是否显示质量标识"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=empty_policy
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_RENDER_POLICY", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_RENDER_POLICY", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/conditional_style.py::_set_render_policy`
+
+### SET_DATA_QUALITY_FIELDS
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置数据质量区域展示哪些质量项与是否显示详情：fields 取 COVERAGE / MISSING / DUPLICATES / INVALID / FRESHNESS / SOURCE_STATUS；showDetails 控制详情。**不传 fields = 不改**；传空数组 = 清空展示项。质量数值来自已有载荷，前端不自己算覆盖率、不填补缺失。**什么时候用本能力**：用户说到「质量展示哪几项」「保留覆盖率和来源状态」「质量要不要详情」「关掉详情」这类**数据质量区域展示哪些指标**的要求 —— 全部走本能力。**窗口标签 / 质量标识开关**用 SET_RENDER_POLICY 的 showWindowLabel / showQualityBadge，不要用本能力。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_DATA_QUALITY_FIELDS", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_DATA_QUALITY_FIELDS 的参数对象。",
+  "properties": {
+    "fields": {
+      "type": "array",
+      "description": "要展示的质量项清单：COVERAGE（覆盖率）/ MISSING（缺失）/ DUPLICATES（重复）/ INVALID（非法值）/ FRESHNESS（新鲜度）/ SOURCE_STATUS（来源状态）。**不传 = 不改**；传空数组 = 清空展示项。",
+      "items": {
+        "type": "object"
+      }
+    },
+    "showDetails": {
+      "type": "boolean",
+      "description": "是否显示质量详情（不传 = 不改）"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=target_not_applicable
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_quality_field
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_DATA_QUALITY_FIELDS", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_DATA_QUALITY_FIELDS", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/conditional_style.py::_set_data_quality_fields`
+
+### SET_MAP_STYLE
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**分区着色地图**的数值色阶（从浅到深）。用户说「把区域分布的颜色改为从浅蓝到深蓝」「换个色阶」时用这一项。只改色阶声明，不动地区代码、数值与底图。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_MAP_STYLE", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_MAP_STYLE 的参数对象。",
+  "properties": {
+    "valueColors": {
+      "type": "array",
+      "description": "分区着色的数值色阶，从低到高（浅到深）。至少两个颜色，只接受十六进制写法（如 #eff6ff）。",
+      "items": {
+        "type": "object"
+      }
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_MAP_STYLE", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_MAP_STYLE", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/extended_component.py::_set_map_style`
+
+### SET_GANTT_TASK_DISPLAY
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**甘特图任务显示名称的模板**（必须含 {name} 占位符）。用户说「任务名加上『计划：』前缀」时用这一项。只改显示名，任务 ID、起止时间、进度与依赖不动。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_GANTT_TASK_DISPLAY", "target": {"regionId": "<regionId>"}, "params": {"taskNameTemplate": "<taskNameTemplate>"}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_GANTT_TASK_DISPLAY 的参数对象。",
+  "properties": {
+    "taskNameTemplate": {
+      "type": "string",
+      "description": "任务显示名称的模板，必须包含 {name} 占位符（例如「计划：{name}」）。只改显示名，任务 ID、起止、进度与依赖不动。"
+    }
+  },
+  "required": [
+    "taskNameTemplate"
+  ]
+}
+```
+
+- **必填参数**：taskNameTemplate
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_GANTT_TASK_DISPLAY", "target": {"regionId": "<regionId>"}, "params": {"taskNameTemplate": "<taskNameTemplate>"}}
+  - 最小结构示例（只给格式）：{"op": "SET_GANTT_TASK_DISPLAY", "target": {"regionId": "<regionId>"}, "params": {"taskNameTemplate": "<taskNameTemplate>"}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/extended_component.py::_set_gantt_task_display`
+
+### SET_DIAGRAM_FORM
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：把**关系图**切换为拓扑 / 流程 / 过程三种形式之一，并可指定已登记的布局（topology_layered / flow_directed / process_grouped）。用户说「改成流程图形式」「恢复拓扑图」时用这一项。节点 ID、标签与所有边保持不变。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_DIAGRAM_FORM", "target": {"regionId": "<regionId>"}, "params": {"form": "<form>"}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_DIAGRAM_FORM 的参数对象。",
+  "properties": {
+    "form": {
+      "type": "string",
+      "description": "关系图形式：TOPOLOGY / FLOW / PROCESS。"
+    },
+    "layout": {
+      "type": "string",
+      "description": "已登记的布局标识（如 topology_layered / flow_directed / process_grouped）。不填就沿用当前布局。"
+    }
+  },
+  "required": [
+    "form"
+  ]
+}
+```
+
+- **必填参数**：form
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_DIAGRAM_FORM", "target": {"regionId": "<regionId>"}, "params": {"form": "<form>"}}
+  - 最小结构示例（只给格式）：{"op": "SET_DIAGRAM_FORM", "target": {"regionId": "<regionId>"}, "params": {"form": "<form>"}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/extended_component.py::_set_diagram_form`
+
+### SET_PLUGIN_CONFIG
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：按插件登记的参数 Schema 更新**注册插件**的受控配置（例如插件自身支持的标题）。不执行用户脚本，配置整体校验不过就整体拒绝。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_PLUGIN_CONFIG", "target": {"regionId": "<regionId>"}, "params": {"config": {}}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_PLUGIN_CONFIG 的参数对象。",
+  "properties": {
+    "config": {
+      "type": "object",
+      "description": "插件的配置对象（按该插件登记的参数 Schema 整体校验）。",
+      "additionalProperties": true
+    }
+  },
+  "required": [
+    "config"
+  ]
+}
+```
+
+- **必填参数**：config
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_PLUGIN_CONFIG", "target": {"regionId": "<regionId>"}, "params": {"config": {}}}
+  - 最小结构示例（只给格式）：{"op": "SET_PLUGIN_CONFIG", "target": {"regionId": "<regionId>"}, "params": {"config": {}}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/extended_component.py::_set_plugin_config`
+
+### SET_INTERACTION
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**某个区块的点击交互**：开/关交互开关，或把点击动作改成筛选参数 / 钻取详情 / 已注册链接，并指定它的目标。用户说「点这个图筛选参数」「点击后看详情」「改成打开已登记的设备详情链接」「关掉这个图的点击」时用这一项。**关闭交互会保留动作配置** —— 重新打开即可恢复。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_INTERACTION", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_INTERACTION 的参数对象。",
+  "properties": {
+    "enabled": {
+      "type": "boolean",
+      "description": "交互开关。false = 关闭点击交互（配置保留，可再打开）。"
+    },
+    "actionType": {
+      "type": "string",
+      "description": "点击动作类型（FILTER_PARAMETER / DRILL_DOWN / REGISTERED_LINK）。不填表示不改动作类型。",
+      "enum": [
+        "DRILL_DOWN",
+        "FILTER_PARAMETER",
+        "REGISTERED_LINK"
+      ]
+    },
+    "targetRef": {
+      "type": "string",
+      "description": "动作目标：FILTER_PARAMETER 填**参数名**；DRILL_DOWN / REGISTERED_LINK 填**已登记的只读目标标识**。"
+    },
+    "bindings": {
+      "type": "object",
+      "description": "动作的受控参数绑定（协议 bindings）。",
+      "additionalProperties": true
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - actionType 取值域：DRILL_DOWN、FILTER_PARAMETER、REGISTERED_LINK
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_INTERACTION", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_INTERACTION", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/interaction_component.py::_set_interaction`
+
+### SET_IMAGE
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**图片区块（IMAGE）**：已登记的本地图片资产、替代文本、适配方式（CONTAIN 完整显示 / COVER 填满裁切）、图注与显示框宽高。用户说「图片改成填满」「图片改回完整显示」「图注改成…」「图片宽多少」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_IMAGE", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_IMAGE 的参数对象。",
+  "properties": {
+    "assetRef": {
+      "type": "string",
+      "description": "已登记的图片资产标识；留空 = 不改",
+      "default": ""
+    },
+    "alt": {
+      "type": "string",
+      "description": "替代文本（图片加载失败时显示它）；留空 = 不改",
+      "default": ""
+    },
+    "fit": {
+      "type": "string",
+      "description": "图片适配：CONTAIN（完整显示，可留边）或 COVER（填满，边缘裁切）；留空 = 不改",
+      "enum": [
+        "CONTAIN",
+        "COVER"
+      ],
+      "default": ""
+    },
+    "caption": {
+      "type": "string",
+      "description": "图注文本；留空 = 不改",
+      "default": ""
+    },
+    "clearCaption": {
+      "type": "boolean",
+      "description": "是否清空图注（true = 清掉 caption 后再应用 caption）",
+      "default": false
+    },
+    "width": {
+      "type": "integer",
+      "description": "显示框宽度（像素）；不填 = 不改。范围 0–400"
+    },
+    "height": {
+      "type": "integer",
+      "description": "显示框高度（像素）；不填 = 不改。范围 0–400"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_image_fit
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_image_asset
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - fit 取值域：CONTAIN、COVER
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_IMAGE", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_IMAGE", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/layout_component.py::_set_image`
+
+### SET_LEGEND
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**独立图例（LEGEND）**：整组替换、单项改名、单项换色、调整顺序。独立图例只解释颜色与符号，不联动其它图表。用户说「图例」「图例改名」「换成蓝色」「图例顺序」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_LEGEND", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_LEGEND 的参数对象。",
+  "properties": {
+    "items": {
+      "type": "array",
+      "description": "整组图例项（按给出的顺序落位）；留空 = 不改",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "图例名称",
+            "minLength": 1
+          },
+          "color": {
+            "type": "string",
+            "description": "色值（例如 #16a34a）",
+            "minLength": 1
+          },
+          "symbolRef": {
+            "type": "string",
+            "description": "已登记的符号标识；留空 = 不带符号",
+            "default": ""
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "rename": {
+      "type": "object",
+      "description": "单项改名：{\"原名称\": \"新名称\"}",
+      "additionalProperties": true
+    },
+    "recolor": {
+      "type": "object",
+      "description": "单项换色：{\"图例名称\": \"色值\"}",
+      "additionalProperties": true
+    },
+    "reorder": {
+      "type": "array",
+      "description": "新的顺序（按图例名称列出全部项）；留空 = 不改",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=empty_legend
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_legend_item
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=incomplete_legend_reorder
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_legend_symbol
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_LEGEND", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_LEGEND", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/layout_component.py::_set_legend`
+
+### SET_DIVIDER
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**分隔线区块（DIVIDER）**的方向（水平 / 垂直）。用户说「分隔线」「改成竖线」「保留水平线」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_DIVIDER", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_DIVIDER 的参数对象。",
+  "properties": {
+    "orientation": {
+      "type": "string",
+      "description": "方向：HORIZONTAL（水平）或 VERTICAL（垂直）；留空 = 不改",
+      "enum": [
+        "HORIZONTAL",
+        "VERTICAL"
+      ],
+      "default": ""
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_orientation
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_divider_orientation
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - orientation 取值域：HORIZONTAL、VERTICAL
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_DIVIDER", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_DIVIDER", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/layout_component.py::_set_divider`
+
+### SET_SPACER
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**留白区块（SPACER）**的尺寸（像素）。用户说「留白」「间距」「留白改成多少像素」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_SPACER", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_SPACER 的参数对象。",
+  "properties": {
+    "size": {
+      "type": "integer",
+      "description": "留白尺寸（像素）；不填 = 不改。范围 0–400"
+    },
+    "unit": {
+      "type": "string",
+      "description": "尺寸单位",
+      "enum": [
+        "PX",
+        "PERCENT"
+      ],
+      "default": "PX"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_spacer_size
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_length_unit
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - unit 取值域：PX、PERCENT
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_SPACER", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_SPACER", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/layout_component.py::_set_spacer`
+
+### SET_REPEATER
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**重复区（REPEATER）**：分组字段、**每组内部**的排列（横向并排 / 竖向叠放），以及**子模板**（文字正文 / 指标卡名称、单位、小数位）。用户说「每组」「组内」「逐设备的…」「重复区的指标」「组内横向排列」「左右并排」时用这一项 —— 区域级的 SET_FORMAT / SET_METRIC_ITEM 改不到组里的子模板。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_REPEATER", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_REPEATER 的参数对象。",
+  "properties": {
+    "groupFields": {
+      "type": "array",
+      "description": "分组字段（例如 [\"deviceName\"]）；留空 = 不改",
+      "items": {
+        "type": "string"
+      }
+    },
+    "arrangement": {
+      "type": "object",
+      "description": "组内排列。横向（左右并排，名称在左、指标在右）= {\"mode\": \"FLOW\", \"direction\": \"HORIZONTAL\"}（或 {\"mode\": \"GRID\", \"columns\": 2}）；竖向（上下叠放）= {\"mode\": \"FLOW\", \"direction\": \"VERTICAL\"}；columns 1-12（GRID 时的列数）、gap 0-96 像素。留空 = 不改",
+      "additionalProperties": true
+    },
+    "children": {
+      "type": "array",
+      "description": "子模板的改法（可多项）；留空 = 不改",
+      "items": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "integer",
+            "description": "子模板序号（0 起）；不填 = 改所有同类型的子模板"
+          },
+          "type": {
+            "type": "string",
+            "description": "子模板类型：text（文字）或 metric_card（指标卡）",
+            "enum": [
+              "text",
+              "metric_card"
+            ],
+            "default": ""
+          },
+          "title": {
+            "type": "string",
+            "description": "子模板标题（区域名）；留空 = 不改",
+            "default": ""
+          },
+          "text": {
+            "type": "string",
+            "description": "文字子模板的完整正文；留空 = 不改",
+            "default": ""
+          },
+          "prefix": {
+            "type": "string",
+            "description": "文字子模板正文的前缀（加在现有正文前面）",
+            "default": ""
+          },
+          "label": {
+            "type": "string",
+            "description": "指标卡的指标名称；留空 = 不改",
+            "default": ""
+          },
+          "fieldRef": {
+            "type": "string",
+            "description": "指标卡绑定的字段；留空 = 不改",
+            "default": ""
+          },
+          "unit": {
+            "type": "string",
+            "description": "指标卡的单位；留空 = 不改",
+            "default": ""
+          },
+          "precision": {
+            "type": "integer",
+            "description": "指标卡的小数位；不填 = 不改"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_arrangement
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=empty_repeater_template
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=out_of_range
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_repeater_child_type
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_REPEATER", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_REPEATER", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/layout_component.py::_set_repeater`
+
+### SET_TIMELINE
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**时间线区块（TIMELINE）**绑定的字段：事件时间、事件标签、事件分类。时间按类型与时区排序，标签与分类可切换。用户说「时间线」「事件标签换成…」「事件分类」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_TIMELINE", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_TIMELINE 的参数对象。",
+  "properties": {
+    "timeFieldRef": {
+      "type": "string",
+      "description": "事件时间字段；留空 = 不改",
+      "default": ""
+    },
+    "labelFieldRef": {
+      "type": "string",
+      "description": "事件标签字段；留空 = 不改",
+      "default": ""
+    },
+    "categoryFieldRef": {
+      "type": "string",
+      "description": "事件分类字段；留空 = 不改",
+      "default": ""
+    },
+    "clearCategory": {
+      "type": "boolean",
+      "description": "是否清空事件分类字段",
+      "default": false
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_TIMELINE", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_TIMELINE", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/layout_component.py::_set_timeline`
+
+### SET_MATRIX
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**矩阵区块（MATRIX）**：行维度字段、列维度字段、值字段、值的显示格式，以及行列对调。用户说「矩阵」「行列对调」「行显示什么列显示什么」「矩阵保留几位小数」时用这一项 —— 区域级的 SET_FORMAT 改不到矩阵的值格式（矩阵的格式在组件上）。**行列对调只说一次**：要么把 rowFieldRef 与 columnFieldRef 互换，要么把 swapAxes 置 true；两个同时用等于对调两次（页面看着没变化）。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_MATRIX", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_MATRIX 的参数对象。",
+  "properties": {
+    "rowFieldRef": {
+      "type": "string",
+      "description": "行维度字段；留空 = 不改",
+      "default": ""
+    },
+    "columnFieldRef": {
+      "type": "string",
+      "description": "列维度字段；留空 = 不改",
+      "default": ""
+    },
+    "valueFieldRef": {
+      "type": "string",
+      "description": "值字段；留空 = 不改",
+      "default": ""
+    },
+    "format": {
+      "type": "object",
+      "description": "值格式：{\"kind\": \"NUMBER\", \"precision\": 1, \"unitLabel\": \"kWh\"}",
+      "additionalProperties": true
+    },
+    "swapAxes": {
+      "type": "boolean",
+      "description": "是否把行列对调（行与列互换，数值跟着位置走）",
+      "default": false
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_matrix_axes
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_MATRIX", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_MATRIX", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/layout_component.py::_set_matrix`
+
+### SET_PIVOT_TABLE
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**透视表区块（PIVOT_TABLE）**：行维度、列维度、值字段、每个值字段各自的显示格式，以及行/列总计开关（总计来自后台已绑定的汇总结果，不是把明细重新求和）。用户说「透视表」「打开行总计」「关闭列总计」「透视表保留几位小数」时用这一项 —— 区域级的 SET_FORMAT 改不到透视表各值字段的格式（格式在组件上）。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_PIVOT_TABLE", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_PIVOT_TABLE 的参数对象。",
+  "properties": {
+    "rowDimensions": {
+      "type": "array",
+      "description": "行维度字段；留空 = 不改",
+      "items": {
+        "type": "string"
+      }
+    },
+    "columnDimensions": {
+      "type": "array",
+      "description": "列维度字段；留空 = 不改",
+      "items": {
+        "type": "string"
+      }
+    },
+    "valueFields": {
+      "type": "array",
+      "description": "值字段；留空 = 不改",
+      "items": {
+        "type": "string"
+      }
+    },
+    "formats": {
+      "type": "object",
+      "description": "每个值字段一份格式：{\"字段名\": {\"kind\", \"precision\", \"unitLabel\"}}",
+      "additionalProperties": true
+    },
+    "showRowTotals": {
+      "type": "boolean",
+      "description": "是否显示行总计；不填 = 不改"
+    },
+    "showColumnTotals": {
+      "type": "boolean",
+      "description": "是否显示列总计；不填 = 不改"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=totals_binding_missing
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_PIVOT_TABLE", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_PIVOT_TABLE", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/layout_component.py::_set_pivot_table`
+
+### ADD_METRICS
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：往一张已有卡片追加一个或多个指标，**原有指标保留**。目录外指标不拒绝：服务端按通用模拟能力出数并标注「口径待确认」；用户明确说「先占位 / 只显示名称」才用 placeholder_only。一次追加多个是一次原子修改。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "ADD_METRICS", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "ADD_METRICS 的参数对象。",
+  "properties": {
+    "addMetrics": {
+      "type": "array",
+      "description": "要追加的指标清单，每项：{label(必填), unit(可空=口径待确认), displayMode(simulated 默认 / placeholder_only 只占位), metricRef(目录内指标给), metricCandidate(目录外由服务端解析)}。",
+      "items": {
+        "type": "object"
+      }
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "ADD_METRICS", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "ADD_METRICS", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/metric_membership.py::_exec_add_metrics`
+
+### DELETE_METRICS
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：从一张已有卡片删掉一个或多个指标实例（previewSpec.metrics 里的稳定身份定位，不按下标），**卡片本身保留**。一次删多个是一次原子修改。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "DELETE_METRICS", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "DELETE_METRICS 的参数对象。",
+  "properties": {
+    "deleteMetrics": {
+      "type": "array",
+      "description": "要删除的指标实例清单，每项至少给 {label, metricKey}；目录外模拟指标同时给 simulatedId。卡片本身保留。",
+      "items": {
+        "type": "object"
+      }
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "DELETE_METRICS", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "DELETE_METRICS", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/metric_membership.py::_exec_delete_metrics`
+
+### CHANGE_METRIC（清单能力 / 设置统计与展示）
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：把卡片的一列指标换成另一个指标：metricRef 给目录内指标；目录外指标给 metricIntent（用户原话），服务端解析候选。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "CHANGE_METRIC", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "CHANGE_METRIC 的参数对象。",
+  "properties": {
+    "metricRef": {
+      "type": "string",
+      "description": "目录内指标的引用",
+      "default": ""
+    },
+    "metricIntent": {
+      "type": "string",
+      "description": "目录外指标的用户原话（服务端解析候选）",
+      "default": ""
+    },
+    "metricCandidate": {
+      "type": "object",
+      "description": "目录外指标的服务端解析结果",
+      "additionalProperties": true
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "CHANGE_METRIC", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "CHANGE_METRIC", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/metric_membership.py::_exec_change_metric`
+
+### SET_DATA_SOURCE
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：换一张卡片的数据源（sourceRef）。换源并改粒度一起提出时，在 operations 里写两步（SET_DATA_SOURCE + SET_GRAIN），整批试做通过才生效。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_DATA_SOURCE", "target": {"regionId": "<regionId>"}, "params": {"sourceRef": "<sourceRef>"}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_DATA_SOURCE 的参数对象。",
+  "properties": {
+    "sourceRef": {
+      "type": "string",
+      "description": "目标数据源引用"
+    }
+  },
+  "required": [
+    "sourceRef"
+  ]
+}
+```
+
+- **必填参数**：sourceRef
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_DATA_SOURCE", "target": {"regionId": "<regionId>"}, "params": {"sourceRef": "<sourceRef>"}}
+  - 最小结构示例（只给格式）：{"op": "SET_DATA_SOURCE", "target": {"regionId": "<regionId>"}, "params": {"sourceRef": "<sourceRef>"}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/metric_membership.py::_exec_set_data_source`
+
+### ADD_SECTION_WITH_METRIC
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：新增一张卡片，同时把指标与数据源一次挂上（目录外指标走服务端解析，不拒绝；组件类型缺省按规则选型）。规则快路迁移专用，模型也可以用：一句「新增一张 XX 卡」就能落位。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "ADD_SECTION_WITH_METRIC", "params": {"sectionTitle": "<sectionTitle>"}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "ADD_SECTION_WITH_METRIC 的参数对象。",
+  "properties": {
+    "sectionTitle": {
+      "type": "string",
+      "description": "新卡片标题（必填）"
+    },
+    "componentType": {
+      "type": "string",
+      "description": "组件类型（缺省按规则选型）",
+      "default": ""
+    },
+    "chartKind": {
+      "type": "string",
+      "description": "图表类型（CHART 时给）",
+      "default": ""
+    },
+    "sourceRef": {
+      "type": "string",
+      "description": "数据源引用",
+      "default": ""
+    },
+    "metricRef": {
+      "type": "string",
+      "description": "目录内指标引用",
+      "default": ""
+    },
+    "metricIntent": {
+      "type": "string",
+      "description": "目录外指标的用户原话",
+      "default": ""
+    },
+    "metricCandidate": {
+      "type": "object",
+      "description": "目录外指标的服务端解析结果",
+      "additionalProperties": true
+    },
+    "insertAfterRegionId": {
+      "type": "string",
+      "description": "插到这张卡片之后",
+      "default": ""
+    }
+  },
+  "required": [
+    "sectionTitle"
+  ]
+}
+```
+
+- **必填参数**：sectionTitle
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 不需要目标（自己新建区块 / 整批作用于草稿）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "ADD_SECTION_WITH_METRIC", "params": {"sectionTitle": "<sectionTitle>"}}
+  - 最小结构示例（只给格式）：{"op": "ADD_SECTION_WITH_METRIC", "params": {"sectionTitle": "<sectionTitle>"}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/metric_membership.py::_exec_add_section_with_metric`
+
+### SET_PAGE_LAYOUT
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置布局
+- **状态**：`available`
+- **用途**：设置**整份报表的默认打印版式**：纸张（A4 / A3 / LETTER / CUSTOM）、方向（纵向 / 横向）、四边页边距（毫米）、是否输出页码。用户说「打印用 A4」「改成横向」「页边距 20 毫米」「加页码」时用这一项。**没给的项不动**；它只改默认打印版式，不影响网页显示，某个格式单独要另一套版式时用 SET_OUTPUT_PROFILE。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_PAGE_LAYOUT", "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_PAGE_LAYOUT 的参数对象。",
+  "properties": {
+    "paperSize": {
+      "type": "string",
+      "description": "纸张：A4 / A3 / LETTER / CUSTOM；留空 = 不改",
+      "enum": [
+        "A4",
+        "A3",
+        "LETTER",
+        "CUSTOM"
+      ],
+      "default": ""
+    },
+    "orientation": {
+      "type": "string",
+      "description": "方向：PORTRAIT（纵向）/ LANDSCAPE（横向）；留空 = 不改",
+      "enum": [
+        "PORTRAIT",
+        "LANDSCAPE"
+      ],
+      "default": ""
+    },
+    "marginTop": {
+      "type": "number",
+      "description": "上页边距（毫米）；不给 = 不改"
+    },
+    "marginRight": {
+      "type": "number",
+      "description": "右页边距（毫米）；不给 = 不改"
+    },
+    "marginBottom": {
+      "type": "number",
+      "description": "下页边距（毫米）；不给 = 不改"
+    },
+    "marginLeft": {
+      "type": "number",
+      "description": "左页边距（毫米）；不给 = 不改"
+    },
+    "paperWidth": {
+      "type": "number",
+      "description": "自定义纸张宽（毫米）；CUSTOM 时必填"
+    },
+    "paperHeight": {
+      "type": "number",
+      "description": "自定义纸张高（毫米）；CUSTOM 时必填"
+    },
+    "pageNumbering": {
+      "type": "boolean",
+      "description": "是否输出页码；不给 = 不改"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 不需要目标（自己新建区块 / 整批作用于草稿）
+  - paperSize 取值域：A4、A3、LETTER、CUSTOM
+  - orientation 取值域：PORTRAIT、LANDSCAPE
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_PAGE_LAYOUT", "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_PAGE_LAYOUT", "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/page_output.py::_set_page_layout`
+
+### SET_PRINT_PLACEMENT
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置布局
+- **状态**：`available`
+- **用途**：设置**某个区块的打印排版**：打印槽位（页眉 / 正文 / 页脚）、重复方式（不重复 / 每页 / 首页 / 末页）、区域前分页、区域后分页、尽量整块留在同一页、允许跨页拆分。用户说「这一块前面分页」「这块别拆开」「这一块每页都出现」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_PRINT_PLACEMENT", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_PRINT_PLACEMENT 的参数对象。",
+  "properties": {
+    "slot": {
+      "type": "string",
+      "description": "打印槽位：HEADER / BODY / FOOTER；留空 = 不改",
+      "enum": [
+        "HEADER",
+        "BODY",
+        "FOOTER"
+      ],
+      "default": ""
+    },
+    "repeat": {
+      "type": "string",
+      "description": "重复方式：NONE / EVERY_PAGE / FIRST_PAGE / LAST_PAGE；留空 = 不改",
+      "enum": [
+        "NONE",
+        "EVERY_PAGE",
+        "FIRST_PAGE",
+        "LAST_PAGE"
+      ],
+      "default": ""
+    },
+    "breakBefore": {
+      "type": "boolean",
+      "description": "区域前分页；不给 = 不改"
+    },
+    "breakAfter": {
+      "type": "boolean",
+      "description": "区域后分页；不给 = 不改"
+    },
+    "keepTogether": {
+      "type": "boolean",
+      "description": "尽量整块留在同一页；不给 = 不改"
+    },
+    "allowSplit": {
+      "type": "boolean",
+      "description": "允许跨页拆分；不给 = 不改"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - slot 取值域：HEADER、BODY、FOOTER
+  - repeat 取值域：NONE、EVERY_PAGE、FIRST_PAGE、LAST_PAGE
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_PRINT_PLACEMENT", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_PRINT_PLACEMENT", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/page_output.py::_set_print_placement`
+
+### SET_PAGE_HEADER
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置布局
+- **状态**：`available`
+- **用途**：设置**页眉区块（PAGE_HEADER）**：页眉标题、已登记的企业标识、重复方式。用户说「页眉改成…」「页眉加 logo」「页眉只在第一页」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_PAGE_HEADER", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_PAGE_HEADER 的参数对象。",
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "页眉标题；留空 = 不改",
+      "default": ""
+    },
+    "logoAssetRef": {
+      "type": "string",
+      "description": "已登记的企业标识资产；留空 = 不改",
+      "default": ""
+    },
+    "repeat": {
+      "type": "string",
+      "description": "重复方式；留空 = 不改",
+      "enum": [
+        "NONE",
+        "EVERY_PAGE",
+        "FIRST_PAGE",
+        "LAST_PAGE"
+      ],
+      "default": ""
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - repeat 取值域：NONE、EVERY_PAGE、FIRST_PAGE、LAST_PAGE
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_PAGE_HEADER", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_PAGE_HEADER", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/page_output.py::_set_page_header`
+
+### SET_PAGE_FOOTER
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置布局
+- **状态**：`available`
+- **用途**：设置**页脚区块（PAGE_FOOTER）**：页脚内容、是否显示页码、重复方式。用户说「页脚改成…」「页脚带页码」「页脚只在最后一页」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_PAGE_FOOTER", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_PAGE_FOOTER 的参数对象。",
+  "properties": {
+    "content": {
+      "type": "string",
+      "description": "页脚内容；留空 = 不改",
+      "default": ""
+    },
+    "showPageNumber": {
+      "type": "boolean",
+      "description": "是否显示页码；不给 = 不改"
+    },
+    "repeat": {
+      "type": "string",
+      "description": "重复方式；留空 = 不改",
+      "enum": [
+        "NONE",
+        "EVERY_PAGE",
+        "FIRST_PAGE",
+        "LAST_PAGE"
+      ],
+      "default": ""
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - repeat 取值域：NONE、EVERY_PAGE、FIRST_PAGE、LAST_PAGE
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_PAGE_FOOTER", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_PAGE_FOOTER", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/page_output.py::_set_page_footer`
+
+### SET_TOC
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置布局
+- **状态**：`available`
+- **用途**：设置**目录区块（TOC）**：收录哪些章节（显式列区域 id，或按区域角色收）、排除哪些章节、是否显示页码。用户说「目录收录…」「目录不要列指标卡」时用这一项。**页码由分页结果算出，不需要（也不该）手写页码。** （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_TOC", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_TOC 的参数对象。",
+  "properties": {
+    "includedRegionIds": {
+      "type": "array",
+      "description": "显式登记为章节的区域 id；留空 = 不改",
+      "items": {
+        "type": "string"
+      }
+    },
+    "includedRoles": {
+      "type": "array",
+      "description": "按区域角色收录（DESCRIPTION / DETAIL …）；留空 = 不改",
+      "items": {
+        "type": "string"
+      }
+    },
+    "excludedRegionIds": {
+      "type": "array",
+      "description": "排除的区域 id；留空 = 不改",
+      "items": {
+        "type": "string"
+      }
+    },
+    "showPageNumbers": {
+      "type": "boolean",
+      "description": "是否显示页码；不给 = 不改"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_TOC", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_TOC", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/page_output.py::_set_toc`
+
+### SET_TABLE_EXPORT
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置布局
+- **状态**：`available`
+- **用途**：设置**表格区块（TABLE）**的导出行为：导出时续页是否重复表头。用户说「长表跨页要重复表头」「导出不要重复表头」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_TABLE_EXPORT", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_TABLE_EXPORT 的参数对象。",
+  "properties": {
+    "repeatHeadersOnExport": {
+      "type": "boolean",
+      "description": "导出时续页是否重复表头；不给 = 不改"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_TABLE_EXPORT", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_TABLE_EXPORT", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/page_output.py::_set_table_export`
+
+### SET_SHEET_PLACEMENT
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置布局
+- **状态**：`available`
+- **用途**：设置**某个区块在 Excel 里的位置**：工作表名、起始行、起始列、预留行数与列数。**行列都是 1 基** —— 「B3」是 row=3、column=2。用户说「把明细放到『设备明细』的 B3」「概览表预留 12 行 8 列」时用这一项。定位**不改变网页顺序与打印版式**。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_SHEET_PLACEMENT", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_SHEET_PLACEMENT 的参数对象。",
+  "properties": {
+    "sheetName": {
+      "type": "string",
+      "description": "工作表名；留空 = 不改",
+      "default": ""
+    },
+    "row": {
+      "type": "integer",
+      "description": "起始行（**1 基**：B3 是 3）；不给 = 不改"
+    },
+    "column": {
+      "type": "integer",
+      "description": "起始列（**1 基**：B3 是 2）；不给 = 不改"
+    },
+    "rowSpan": {
+      "type": "integer",
+      "description": "预留行数；不给 = 不改"
+    },
+    "columnSpan": {
+      "type": "integer",
+      "description": "预留列数；不给 = 不改"
+    },
+    "clear": {
+      "type": "boolean",
+      "description": "是否清除该区域的 Excel 定位",
+      "default": false
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_SHEET_PLACEMENT", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_SHEET_PLACEMENT", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/page_output.py::_set_sheet_placement`
+
+### SET_OUTPUT_PROFILE
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置布局
+- **状态**：`available`
+- **用途**：设置**某个格式的输出配置**（HTML / PDF / XLSX / DOCX）：该输出自己的纸张与方向覆盖、页边距覆盖、是否打页码、遇到不支持的组件时是报错还是用登记过的静态降级、是否显式包含隐藏区域、文件名模板。用户说「PDF 改成横向」「这个输出不要隐藏区域」「文件名用某某」时用这一项。**输出覆盖不污染默认打印版式** —— 两套版式各算各的页码。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_OUTPUT_PROFILE", "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_OUTPUT_PROFILE 的参数对象。",
+  "properties": {
+    "format": {
+      "type": "string",
+      "description": "输出格式：HTML / PDF / XLSX / DOCX；留空 = 不改",
+      "enum": [
+        "HTML",
+        "PDF",
+        "XLSX",
+        "DOCX"
+      ],
+      "default": ""
+    },
+    "pageOverridePaperSize": {
+      "type": "string",
+      "description": "该输出的纸张覆盖；留空 = 不改",
+      "enum": [
+        "A4",
+        "A3",
+        "LETTER",
+        "CUSTOM"
+      ],
+      "default": ""
+    },
+    "pageOverrideOrientation": {
+      "type": "string",
+      "description": "该输出的方向覆盖；留空 = 不改",
+      "enum": [
+        "PORTRAIT",
+        "LANDSCAPE"
+      ],
+      "default": ""
+    },
+    "pageOverrideMargin": {
+      "type": "number",
+      "description": "该输出的四边页边距覆盖（毫米）；不给 = 不改"
+    },
+    "pageOverridePageNumbering": {
+      "type": "boolean",
+      "description": "该输出是否打页码；不给 = 不改"
+    },
+    "unsupportedComponent": {
+      "type": "string",
+      "description": "遇到不支持的组件时：ERROR（报错）/ REGISTERED_STATIC_FALLBACK（登记过的静态降级）",
+      "enum": [
+        "ERROR",
+        "REGISTERED_STATIC_FALLBACK"
+      ],
+      "default": ""
+    },
+    "includeHiddenRegions": {
+      "type": "boolean",
+      "description": "是否显式包含隐藏区域；不给 = 不改"
+    },
+    "fileNameTemplate": {
+      "type": "string",
+      "description": "文件名模板；留空 = 不改",
+      "default": ""
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 不需要目标（自己新建区块 / 整批作用于草稿）
+  - format 取值域：HTML、PDF、XLSX、DOCX
+  - pageOverridePaperSize 取值域：A4、A3、LETTER、CUSTOM
+  - pageOverrideOrientation 取值域：PORTRAIT、LANDSCAPE
+  - unsupportedComponent 取值域：ERROR、REGISTERED_STATIC_FALLBACK
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_OUTPUT_PROFILE", "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_OUTPUT_PROFILE", "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/page_output.py::_set_output_profile`
+
+### SET_REPEATER_PAGE_BREAK
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置布局
+- **状态**：`available`
+- **用途**：设置**重复区（REPEATER）**是否组间分页：每组从新的一页开始。用户说「每组单独一页」「组间不要分页」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_REPEATER_PAGE_BREAK", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_REPEATER_PAGE_BREAK 的参数对象。",
+  "properties": {
+    "pageBreakBetweenGroups": {
+      "type": "boolean",
+      "description": "每组之间是否分页",
+      "default": false
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_REPEATER_PAGE_BREAK", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_REPEATER_PAGE_BREAK", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/page_output.py::_set_repeater_page_break`
+
+### SET_PARAMETER
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：在报表里登记或修改**一个参数**：name（参数名）/ type（STRING / INTEGER / NUMBER / BOOLEAN / DATE / DATETIME / ENUM / MULTI_ENUM / OBJECT_SET）/ label（标签）/ required（必填）/ defaultValue（默认值）/ constraints（minimum / maximum / allowedValues / pattern / maxItems）/ optionSourceRef（已登记的动态选项来源）/ editable（是否允许在面板上改值，只读就不给改）。**改的是模板默认值**：运行值走面板的应用入口，不暗改这里。被引用的参数不能直接改型（会先拒绝）。**完整示例**：{'name': '耗电提醒阈值', 'type': 'NUMBER', 'label': '耗电提醒阈值', 'required': True, 'defaultValue': 3000, 'constraints': {'minimum': 0, 'maximum': 10000}}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_PARAMETER", "target": {"regionId": "<regionId>"}, "params": {"name": "<name>"}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_PARAMETER 的参数对象。",
+  "properties": {
+    "name": {
+      "type": "string",
+      "description": "参数名（报表内唯一引用它的键）"
+    },
+    "type": {
+      "type": "string",
+      "description": "参数类型：STRING / INTEGER / NUMBER / BOOLEAN / DATE / DATETIME / ENUM / MULTI_ENUM / OBJECT_SET",
+      "default": "NUMBER"
+    },
+    "label": {
+      "type": "string",
+      "description": "参数标签（给人看的名字）",
+      "default": ""
+    },
+    "required": {
+      "type": "boolean",
+      "description": "是否必填",
+      "default": false
+    },
+    "defaultValue": {
+      "type": "string",
+      "description": "模板默认值（字符串形式，服务端按 type 解析：数字写 '3000'、布尔写 'true'、多选写 'A,B'）"
+    },
+    "constraints": {
+      "type": "object",
+      "description": "参数约束：minimum / maximum / allowedValues / pattern / maxItems",
+      "additionalProperties": true
+    },
+    "optionSourceRef": {
+      "type": "string",
+      "description": "动态选项来源（必须是已登记的选项能力）",
+      "default": ""
+    },
+    "editable": {
+      "type": "boolean",
+      "description": "是否允许在面板上改值（只读就不给改）",
+      "default": true
+    }
+  },
+  "required": [
+    "name"
+  ]
+}
+```
+
+- **必填参数**：name
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_PARAMETER", "target": {"regionId": "<regionId>"}, "params": {"name": "<name>"}}
+  - 最小结构示例（只给格式）：{"op": "SET_PARAMETER", "target": {"regionId": "<regionId>"}, "params": {"name": "<name>"}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_parameter`
+
+### DELETE_PARAMETER
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：删除一个已登记的参数（给出 name）。**被引用的参数不能删** —— 会明确拒绝并列出引用位置，不会删掉一半留一半。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "DELETE_PARAMETER", "target": {"regionId": "<regionId>"}, "params": {"name": "<name>"}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "DELETE_PARAMETER 的参数对象。",
+  "properties": {
+    "name": {
+      "type": "string",
+      "description": "要删除的参数名"
+    }
+  },
+  "required": [
+    "name"
+  ]
+}
+```
+
+- **必填参数**：name
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "DELETE_PARAMETER", "target": {"regionId": "<regionId>"}, "params": {"name": "<name>"}}
+  - 最小结构示例（只给格式）：{"op": "DELETE_PARAMETER", "target": {"regionId": "<regionId>"}, "params": {"name": "<name>"}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_delete_parameter`
+
+### SET_PARAMETER_PANEL
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：配置**参数面板**区域：parameterRefs（面板上展示哪些参数，为空表示全部已登记参数）/ targetRegionIds（参数作用的目标区域，为空表示整份报表）/ applyMode（ON_SUBMIT 点「应用」才生效 / ON_CHANGE 变化后自动应用）。**参数面板必须先登记参数**：引用没登记的参数会被拒绝。**完整示例**：{'parameterRefs': ['耗电提醒阈值'], 'targetRegionIds': ['region_device_ranking'], 'applyMode': 'ON_SUBMIT'}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_PARAMETER_PANEL", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_PARAMETER_PANEL 的参数对象。",
+  "properties": {
+    "parameterRefs": {
+      "type": "array",
+      "description": "面板上展示哪些参数（为空表示全部已登记参数）",
+      "items": {
+        "type": "string"
+      }
+    },
+    "targetRegionIds": {
+      "type": "array",
+      "description": "参数作用的目标区域（为空表示整份报表）",
+      "items": {
+        "type": "string"
+      }
+    },
+    "applyMode": {
+      "type": "string",
+      "description": "应用方式：ON_SUBMIT（点应用才生效）/ ON_CHANGE（变化后自动应用）",
+      "default": "ON_SUBMIT"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_PARAMETER_PANEL", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_PARAMETER_PANEL", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_parameter_panel`
+
+### SET_SCOPE
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**对象范围**：scope='REPORT' 改报表默认范围，scope='REGION' 改某个区域的覆盖。mode='NARROW' 收窄（selectors：不同字段之间 AND，同一字段值集合内 OR），mode='INHERIT' 恢复继承报表默认。**区域只能收窄默认范围，不能扩大** —— 扩大会明确拒绝。**完整示例**：{'scope': 'REGION', 'mode': 'NARROW', 'subjectRef': 'machine_room', 'selectors': {'deviceId': ['dev_001']}}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_SCOPE", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_SCOPE 的参数对象。",
+  "properties": {
+    "scope": {
+      "type": "string",
+      "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）",
+      "default": "REPORT"
+    },
+    "mode": {
+      "type": "string",
+      "description": "范围覆盖方式：INHERIT（继承报表默认）/ NARROW（收窄）",
+      "default": "NARROW"
+    },
+    "subjectRef": {
+      "type": "string",
+      "description": "业务对象类型（收窄时通常沿用默认）",
+      "default": ""
+    },
+    "selectors": {
+      "type": "object",
+      "description": "对象属性选择集（不同字段 AND，同字段内 OR）",
+      "additionalProperties": true
+    },
+    "includeDescendants": {
+      "type": "boolean",
+      "description": "是否包含层级子对象",
+      "default": false
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_SCOPE", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_SCOPE", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_scope`
+
+### SET_TIME_WINDOW
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**统计窗口**：scope='REPORT' 改报表默认，scope='REGION' 改某个区域。mode='REPLACE' 换窗口，mode='INHERIT' 恢复继承。type='CALENDAR' 自然周期（unit DAY/WEEK/MONTH、offset 相对锚点、count 连续周期数：offset=-1 count=1 是昨天，offset=-7 count=7 是前七个完整自然日）；type='ROLLING' 固定时长滚动（rollingUnit SECOND/MINUTE/HOUR/DAY、amount 数量，DAY 是 24 小时，区别于自然日）；type='ABSOLUTE' 绝对窗口（start / end ISO 时间，**左闭右开**）。timezone 用 IANA 时区名（如 Asia/Shanghai）。**改报表默认时，跟着默认走的区域会自动跟着变**：声明值还等于旧默认的那些区域会改成继承 —— **不要**再逐个区域重复设一遍窗口。**完整示例**：{'scope': 'REGION', 'mode': 'REPLACE', 'type': 'CALENDAR', 'unit': 'DAY', 'offset': -7, 'count': 7, 'timezone': 'Asia/Shanghai'}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_TIME_WINDOW", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_TIME_WINDOW 的参数对象。",
+  "properties": {
+    "scope": {
+      "type": "string",
+      "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）",
+      "default": "REPORT"
+    },
+    "mode": {
+      "type": "string",
+      "description": "窗口覆盖方式：INHERIT（继承）/ REPLACE（替换）",
+      "default": "REPLACE"
+    },
+    "type": {
+      "type": "string",
+      "description": "窗口类型：CALENDAR（自然周期）/ ROLLING（滚动）/ ABSOLUTE 或 FIXED_INTERVAL（绝对时间段，起止 ISO 时间）",
+      "default": "CALENDAR"
+    },
+    "timezone": {
+      "type": "string",
+      "description": "业务时区（IANA 名，如 Asia/Shanghai）",
+      "default": ""
+    },
+    "unit": {
+      "type": "string",
+      "description": "自然周期单位：DAY / WEEK / MONTH",
+      "default": "DAY"
+    },
+    "offset": {
+      "type": "integer",
+      "description": "自然周期偏移（-1 = 昨天）",
+      "default": -1
+    },
+    "count": {
+      "type": "integer",
+      "description": "连续自然周期数量",
+      "default": 1
+    },
+    "amount": {
+      "type": "integer",
+      "description": "滚动窗口的时长数量",
+      "default": 1
+    },
+    "rollingUnit": {
+      "type": "string",
+      "description": "滚动窗口单位：SECOND / MINUTE / HOUR / DAY",
+      "default": "DAY"
+    },
+    "start": {
+      "type": "string",
+      "description": "绝对窗口起点（ISO 时间）",
+      "default": ""
+    },
+    "end": {
+      "type": "string",
+      "description": "绝对窗口终点（ISO 时间，左闭右开）",
+      "default": ""
+    },
+    "anchorType": {
+      "type": "string",
+      "description": "事件锚点表达式类型：LITERAL / CONTEXT / PARAMETER / FIELD（EVENT_RELATIVE 时必填）",
+      "default": ""
+    },
+    "anchorValue": {
+      "type": "string",
+      "description": "事件锚点取值（LITERAL 是 ISO 时间；PARAMETER/FIELD 是键名）",
+      "default": ""
+    },
+    "beforeSeconds": {
+      "type": "integer",
+      "description": "事件相对窗口：锚点之前多少秒",
+      "minimum": 0,
+      "default": 0
+    },
+    "afterSeconds": {
+      "type": "integer",
+      "description": "事件相对窗口：锚点之后多少秒",
+      "minimum": 0,
+      "default": 0
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - beforeSeconds ≥ 0
+  - afterSeconds ≥ 0
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - beforeSeconds 取值范围：0 到 ∞
+  - afterSeconds 取值范围：0 到 ∞
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_TIME_WINDOW", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_TIME_WINDOW", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_time_window`
+
+### SET_GRAIN
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**统计粒度**（区间内怎么分桶）：scope='REPORT' 改报表默认，scope='REGION' 改某个区域；mode='REPLACE' 换粒度，mode='INHERIT' 恢复继承。unit 取已接通的粒度：MINUTE / HOUR / DAY。**粒度会真的改变时间桶**，不只是改标题；不支持的粒度明确拒绝。**改报表默认时，跟着默认走的区域会自动跟着变**（声明值还等于旧默认的那些区域会改成继承）—— **不要**再逐个区域重复设一遍粒度。**完整示例**：{'scope': 'REGION', 'mode': 'REPLACE', 'unit': 'DAY'}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_GRAIN", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_GRAIN 的参数对象。",
+  "properties": {
+    "scope": {
+      "type": "string",
+      "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）",
+      "default": "REPORT"
+    },
+    "mode": {
+      "type": "string",
+      "description": "粒度覆盖方式：INHERIT（继承）/ REPLACE（替换）",
+      "default": "REPLACE"
+    },
+    "unit": {
+      "type": "string",
+      "description": "统计粒度：RAW / SECOND / MINUTE / HOUR / DAY / WEEK / MONTH / QUARTER / YEAR（九种已接通的粒度）",
+      "default": "DAY"
+    },
+    "step": {
+      "type": "integer",
+      "description": "粒度步长（>=1）：例如 MINUTE + step=15 = 按 15 分钟一桶。不填表示步长 1。"
+    },
+    "alignment": {
+      "type": "string",
+      "description": "桶对齐方式：CALENDAR（历法边界）/ WINDOW_START（从窗口起点对齐）。不填保持现有对齐（缺省 CALENDAR）。"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_GRAIN", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_GRAIN", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_grain`
+
+### SET_COMPARISON
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：给区域设置**比较周期**：kind 取 PREVIOUS_CALENDAR_PERIOD（前一个自然周期）/ PREVIOUS_WINDOW（前一个等长窗口）/ SAME_PERIOD_LAST_YEAR（去年同期，按自然日历边界对齐）/ CUSTOM（自定义 window）。alignment 取 CALENDAR_BOUNDARY（自然日历边界）/ SAME_ELAPSED_TIME（等时长）；cohort 取 SAME_OBJECT_SET（两期同一对象集合）/ PER_PERIOD_OBJECT_SET（各期各自的对象集合）。**完整示例**：{'kind': 'PREVIOUS_WINDOW', 'unit': 'DAY', 'alignment': 'CALENDAR_BOUNDARY', 'cohort': 'SAME_OBJECT_SET'}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_COMPARISON", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_COMPARISON 的参数对象。",
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "比较窗口标识（同一区域内唯一）",
+      "default": ""
+    },
+    "kind": {
+      "type": "string",
+      "description": "比较方式：PREVIOUS_CALENDAR_PERIOD（前一自然周期）/ PREVIOUS_WINDOW（前一个等长窗口）/ SAME_PERIOD_LAST_YEAR（去年同期）/ CUSTOM（自定义）",
+      "default": "PREVIOUS_WINDOW"
+    },
+    "unit": {
+      "type": "string",
+      "description": "自然周期比较单位：DAY / WEEK / MONTH",
+      "default": "DAY"
+    },
+    "offset": {
+      "type": "integer",
+      "description": "相对当前窗口起点的周期偏移",
+      "default": -1
+    },
+    "alignment": {
+      "type": "string",
+      "description": "边界对齐：CALENDAR_BOUNDARY（自然日历边界）/ SAME_ELAPSED_TIME（等时长）",
+      "default": "CALENDAR_BOUNDARY"
+    },
+    "cohort": {
+      "type": "string",
+      "description": "两期对象口径：SAME_OBJECT_SET（同一对象集合）/ PER_PERIOD_OBJECT_SET（各期各自）",
+      "default": "SAME_OBJECT_SET"
+    },
+    "window": {
+      "type": "object",
+      "description": "自定义比较窗口（kind=CUSTOM 时必填）",
+      "additionalProperties": true
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_COMPARISON", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_COMPARISON", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_comparison`
+
+### CLEAR_COMPARISON
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：清除区域的比较周期（给出 id 清一条，不给 id 清全部）。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "CLEAR_COMPARISON", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "CLEAR_COMPARISON 的参数对象。",
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "要清除的比较窗口标识（为空表示全部）",
+      "default": ""
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "CLEAR_COMPARISON", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "CLEAR_COMPARISON", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_clear_comparison`
+
+### SET_FILTER
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置**过滤条件**，layer 决定它在哪个阶段生效：PRE（原始数据过滤：取数前，参与统计的原始数据就被过滤，影响全量合计与其它继承区域）/ RESULT（计算结果过滤：计算之后按输出名过滤，形成该区域的最终输出）/ DISPLAY（展示过滤：只裁剪可见行，**不改变全量计算口径**）。scope='REPORT' 改报表默认（只支持 PRE），scope='REGION' 改某个区域。conditions 传空数组 = 清除这一层的过滤。**完整示例**：{'scope': 'REGION', 'layer': 'DISPLAY', 'conditions': [{'fieldRef': 'energyKwh', 'op': 'GT', 'values': [3000]}]}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_FILTER", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_FILTER 的参数对象。",
+  "properties": {
+    "layer": {
+      "type": "string",
+      "description": "过滤层：PRE（原始数据过滤，取数前）/ RESULT（计算结果过滤，计算后）/ DISPLAY（展示过滤，只裁剪可见行）",
+      "default": "DISPLAY"
+    },
+    "scope": {
+      "type": "string",
+      "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）",
+      "default": "REPORT"
+    },
+    "conditions": {
+      "type": "array",
+      "description": "过滤条件列表（传空数组 = 清除这一层的过滤）。条件形状：fieldRef（字段）/ op（运算符）/ values（取值列表）；也接受协议形状 left/operator/operands，服务端会归一。**PRE 层的字段写取数前的源字段名**（本数据源是 deviceId / deviceName / deviceType / energyKwh / timestamp），不是表格列名 —— 写错字段名会被服务端拒绝（不会静默过滤掉全部数据）。",
+      "items": {
+        "type": "object"
+      }
+    },
+    "outputRef": {
+      "type": "string",
+      "description": "计算结果过滤作用的输出名（RESULT 层用）",
+      "default": "main"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_FILTER", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_FILTER", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_filter`
+
+### SET_METRIC_SELECTION
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：把区域的一列（或主指标）**换成已有目录里的指标**：metricRef 取已登记的指标引用（可先用 list_metrics 看清单），columnId 指定列（为空表示区域主指标），label 给新列名（为空沿用目录名）。换完执行绑定与单位标签一起跟着换 —— 不虚构没登记的数据来源。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_METRIC_SELECTION", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_METRIC_SELECTION 的参数对象。",
+  "properties": {
+    "columnId": {
+      "type": "string",
+      "description": "要换的列（为空表示区域主指标）",
+      "default": ""
+    },
+    "metricRef": {
+      "type": "string",
+      "description": "已有目录里的指标引用",
+      "default": ""
+    },
+    "label": {
+      "type": "string",
+      "description": "新的列名（为空表示沿用目录里的名字）",
+      "default": ""
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_METRIC_SELECTION", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_METRIC_SELECTION", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_metric_selection`
+
+### SET_UNIT_CONVERT
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：给区域设置**已有单位转换能力**：fromUnit（原单位）/ toUnit（目标单位）/ precision（保留小数位）/ columnId（作用到哪一列，为空表示区域主指标）。**数值会真的换算**（1000 kWh = 1 MWh），不是只改单位标签；没登记的换算明确拒绝。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_UNIT_CONVERT", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_UNIT_CONVERT 的参数对象。",
+  "properties": {
+    "fromUnit": {
+      "type": "string",
+      "description": "原单位（必须是已登记的换算）",
+      "default": ""
+    },
+    "toUnit": {
+      "type": "string",
+      "description": "目标单位（必须是已登记的换算）",
+      "default": ""
+    },
+    "precision": {
+      "type": "integer",
+      "description": "换算后保留的小数位"
+    },
+    "columnId": {
+      "type": "string",
+      "description": "作用到哪一列（为空表示区域主指标）",
+      "default": ""
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_UNIT_CONVERT", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_UNIT_CONVERT", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_unit_convert`
+
+### CLEAR_UNIT_CONVERT
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：清除区域已设置的单位转换，恢复原单位与原数值。本区域本来就没有转换时明确拒绝。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "CLEAR_UNIT_CONVERT", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "CLEAR_UNIT_CONVERT 的参数对象。",
+  "properties": {}
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "CLEAR_UNIT_CONVERT", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "CLEAR_UNIT_CONVERT", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_clear_unit_convert`
+
+### SET_FORMULA
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：给区域设置**受控公式**：expression（受限表达式：字段 / 数字 / 已登记函数 / 四则运算）/ outputField（结果落到哪一列）。**不 eval 用户代码**：函数走白名单（abs / round / min / max / floor / ceil / safe_divide），字段必须在当前区域已声明。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_FORMULA", "target": {"regionId": "<regionId>"}, "params": {"expression": "<expression>", "outputField": "<outputField>"}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_FORMULA 的参数对象。",
+  "properties": {
+    "expression": {
+      "type": "string",
+      "description": "受限表达式（字段 / 数字 / 已登记函数 / 四则运算）"
+    },
+    "outputField": {
+      "type": "string",
+      "description": "公式结果落到哪一列"
+    },
+    "columnId": {
+      "type": "string",
+      "description": "结果列绑到哪一列（为空表示新建列）",
+      "default": ""
+    }
+  },
+  "required": [
+    "expression",
+    "outputField"
+  ]
+}
+```
+
+- **必填参数**：expression、outputField
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_FORMULA", "target": {"regionId": "<regionId>"}, "params": {"expression": "<expression>", "outputField": "<outputField>"}}
+  - 最小结构示例（只给格式）：{"op": "SET_FORMULA", "target": {"regionId": "<regionId>"}, "params": {"expression": "<expression>", "outputField": "<outputField>"}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_formula`
+
+### SET_QUALITY_POLICY
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置区域的**质量策略**：missing（缺失值：KEEP_NULL / DROP_ROW / FILL_ZERO / FILL_LAST）/ duplicates（重复：KEEP_FIRST / KEEP_LAST / DROP_DUPLICATE）/ invalid（非法值：KEEP / DROP_ROW / SET_NULL）/ failurePolicy（质量失败：CONTINUE / FAIL_REGION）/ coverageThreshold（覆盖率阈值 0~1）/ maxFillGap（最大填补间隔）。**策略在执行端落实** —— 不是只保存一个字段。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_QUALITY_POLICY", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_QUALITY_POLICY 的参数对象。",
+  "properties": {
+    "scope": {
+      "type": "string",
+      "description": "作用对象：REGION（某个区域）/ REPORT（报表默认）",
+      "default": "REGION"
+    },
+    "missing": {
+      "type": "string",
+      "description": "缺失值处理：KEEP_NULL / DROP_ROW / FILL_ZERO / FILL_LAST",
+      "default": "KEEP_NULL"
+    },
+    "duplicates": {
+      "type": "string",
+      "description": "重复处理：KEEP_FIRST / KEEP_LAST / DROP_DUPLICATE",
+      "default": "KEEP_FIRST"
+    },
+    "invalid": {
+      "type": "string",
+      "description": "非法值处理：KEEP / DROP_ROW / SET_NULL",
+      "default": "KEEP"
+    },
+    "failurePolicy": {
+      "type": "string",
+      "description": "质量失败策略：CONTINUE / FAIL_REGION",
+      "default": "CONTINUE"
+    },
+    "coverageThreshold": {
+      "type": "number",
+      "description": "覆盖率阈值（0 到 1）"
+    },
+    "maxFillGap": {
+      "type": "integer",
+      "description": "最大填补间隔"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_QUALITY_POLICY", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_QUALITY_POLICY", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_quality_policy`
+
+### SET_COMPUTATION_DEFAULTS
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 设置统计与展示
+- **状态**：`available`
+- **用途**：设置区域的**计算策略**：divisionByZero（除零：RETURN_NULL / RETURN_ZERO / ERROR）/ missingMerge（缺失合并：KEEP_NULL / SUM_AS_ZERO / AVERAGE_IGNORED）/ rounding（舍入：HALF_UP / HALF_EVEN / TRUNCATE / CEILING / FLOOR）。**除零返回 null 时不会伪造 0**。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_COMPUTATION_DEFAULTS", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_COMPUTATION_DEFAULTS 的参数对象。",
+  "properties": {
+    "scope": {
+      "type": "string",
+      "description": "作用对象：REGION（某个区域）/ REPORT（报表默认）",
+      "default": "REGION"
+    },
+    "divisionByZero": {
+      "type": "string",
+      "description": "除零处理：RETURN_NULL / RETURN_ZERO / ERROR",
+      "default": "RETURN_NULL"
+    },
+    "missingMerge": {
+      "type": "string",
+      "description": "缺失合并：KEEP_NULL / SUM_AS_ZERO / AVERAGE_IGNORED",
+      "default": "KEEP_NULL"
+    },
+    "rounding": {
+      "type": "string",
+      "description": "舍入方式：HALF_UP / HALF_EVEN / TRUNCATE / CEILING / FLOOR",
+      "default": "HALF_UP"
+    }
+  }
+}
+```
+
+- **必填参数**：（无）
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（带 step / op / target / constraint / reason）
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_COMPUTATION_DEFAULTS", "target": {"regionId": "<regionId>"}, "params": {}}
+  - 最小结构示例（只给格式）：{"op": "SET_COMPUTATION_DEFAULTS", "target": {"regionId": "<regionId>"}, "params": {}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/parameter_config.py::_set_computation_defaults`
+
+### SET_REGION_NAME
+
+- **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
+- **分组**：清单能力 / 新增与删除区块
+- **状态**：`available`
+- **用途**：改一张卡片的显示名称：region.name、component.title，以及与旧标题一致的专用标题字段（如地图 mapTitle）一起同步。**整份报表的名称**不在本能力：走 SET_PRESENTATION → SET_METADATA。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_REGION_NAME", "target": {"regionId": "<regionId>"}, "params": {"newName": "<newName>"}}。
+- **参数**（JSON Schema，取自真实契约）：
+
+```json
+{
+  "type": "object",
+  "description": "SET_REGION_NAME 的参数对象。",
+  "properties": {
+    "newName": {
+      "type": "string",
+      "description": "新的卡片名称（必填，非空）"
+    }
+  },
+  "required": [
+    "newName"
+  ]
+}
+```
+
+- **必填参数**：newName
+- **目标 / 引用要求**：每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。
+- **返回值**：CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）
+- **适用节点**：WAITING_USER_CONFIRM、USER_EDITING_TEMPLATE
+- **只读**：否
+- **副作用**：只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。
+- **主要错误**：
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_target
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_new_name
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_region
+  - 参数不合法 → reason=invalid_params，不执行
+  - 目标引用不认识 → reason=unknown_ref / missing_target / unknown_region
+- **运行限制**：
+  - 每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）
+  - 提交位置：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}
+  - 包装要求：{"op": "SET_REGION_NAME", "target": {"regionId": "<regionId>"}, "params": {"newName": "<newName>"}}
+  - 最小结构示例（只给格式）：{"op": "SET_REGION_NAME", "target": {"regionId": "<regionId>"}, "params": {"newName": "<newName>"}}
+- **源码定位**：
+  - registration：`app/services/edit_capabilities/base.py::register`
+  - dispatch：`app/tools/submit_edit_plan_tool.py::run`
+  - validation：`app/services/edit_capabilities/base.py::validate_params`
+  - execution：`app/services/edit_capabilities/region_meta.py::_set_region_name`
+
 ### SET_TABLE_COLUMNS
 
 - **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
 - **分组**：清单能力 / 设置统计与展示
 - **状态**：`available`
-- **用途**：设置表格的**列清单**（完整清单：给了就是全部，顺序即显示顺序）。每一项形如 {"id": "col_1", "label": "机房名称", "fieldRef": "roomName", "format": {"kind": "TEXT"}, "width": {"value": 120, "unit": "PX"}, "style": {"textAlign": "LEFT"}, "headerPath": ["能耗", "总量"]}；给了 id 就是改这一列（id 必须已存在），不给 id 就是新增一列。标题（label）与取值字段（fieldRef）**互相独立**；清单里没有的列**不再显示**，但源字段、输出与指标一个都不删。**只改其中几列时，清单里其余列的相对顺序要照抄当前表格的顺序**（先按 get_current_region 给的顺序列出，再改你要改的那几项）—— **不要按 id 重排**：清单顺序就是显示顺序，按 id 排会把用户刚放好的列挪走。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_TABLE_COLUMNS", "target": {"regionId": "<regionId>"}, "params": {}}。
+- **用途**：设置表格的**列清单**（完整清单：给了就是全部，顺序即显示顺序）。每一项形如 {"id": "col_1", "label": "机房名称", "fieldRef": "roomName", "format": {"kind": "TEXT"}, "width": {"value": 120, "unit": "PX"}, "style": {"textAlign": "LEFT"}, "headerPath": ["能耗", "总量"]}；给了 id 就是改这一列（id 必须已存在），不给 id 就是新增一列。标题（label）与取值字段（fieldRef）**互相独立**；清单里没有的列**不再显示**，但源字段、输出与指标一个都不删。**只改其中几列时，清单里其余列的相对顺序要照抄当前表格的顺序**（先按 get_current_region 给的顺序列出，再改你要改的那几项）—— **不要按 id 重排**：清单顺序就是显示顺序，按 id 排会把用户刚放好的列挪走。**本能力改的是列的固定属性**（标题、取值字段、格式、宽度、对齐），**不看数据**；用户说「当耗电量大于500时把这一格标红」「按规则/优先级变色」这类**按数据值决定样式**的要求，用 SET_CONDITIONAL_STYLE（target=CELL），不要用本能力。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {"op": "<能力名>", "target": {...}, "params": {...}}。**包装要求**：{"op": "SET_TABLE_COLUMNS", "target": {"regionId": "<regionId>"}, "params": {}}。
 - **参数**（JSON Schema，取自真实契约）：
 
 ```json
@@ -3036,17 +6019,17 @@
           "format": {
             "type": "object",
             "description": "这一列的显示格式（可选；不给则沿用原格式）",
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "width": {
             "type": "object",
             "description": "列宽 {\"value\": 120, \"unit\": \"PX\"}（可选）",
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "style": {
             "type": "object",
             "description": "这一列的样式（可选；只认受控的外观键）",
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "headerPath": {
             "type": "array",
@@ -3279,7 +6262,7 @@
     "bindings": {
       "type": "object",
       "description": "占位符 → 表达式：键是占位符名，值形如 {\"type\": \"FIELD\", \"fieldRef\": \"<字段名>\"}；给的项按名字合并进去，没给的保持原样。",
-      "additionalProperties": false
+      "additionalProperties": true
     },
     "clearBindings": {
       "type": "boolean",
@@ -3348,7 +6331,7 @@
     "format": {
       "type": "object",
       "description": "指标的显示格式（空 = 不改）：kind / precision / unitLabel / thousandSeparator / dateTimePattern / nullText / roundingMode",
-      "additionalProperties": false
+      "additionalProperties": true
     },
     "clearFormat": {
       "type": "boolean",
@@ -3423,7 +6406,7 @@
     "arrangement": {
       "type": "object",
       "description": "组内排版：{'mode': 'GRID'|'FLOW'|'ABSOLUTE', 'columns': 1..12, 'direction': 'VERTICAL'|'HORIZONTAL', 'gap': {'value': 0..96, 'unit': 'PX'|'PERCENT'}}",
-      "additionalProperties": false
+      "additionalProperties": true
     },
     "create": {
       "type": "boolean",
@@ -3443,6 +6426,8 @@
 - **主要错误**：
   - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=incompatible_component_type
   - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_metric_item
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=metric_item_not_preservable
+  - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=no_preservable_metrics
   - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_metric_id
   - 能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=incompatible_unit
   - 参数不合法 → reason=invalid_params，不执行
@@ -4215,7 +7200,7 @@
   - validation：`app/schemas/edit_plan.py::EditPlan`
   - execution：`app/services/template_edit_engine.py::TemplateEditEngine._apply_change_time_range`
 
-### CHANGE_METRIC
+### CHANGE_METRIC（旧意图 / 指标增删替换）
 
 - **入口类型**：`legacy_intent` —— 旧格式编辑意图 —— 不是独立 Tool
 - **分组**：旧意图 / 指标增删替换
@@ -4782,13 +7767,17 @@
 - **入口类型**：`operation` —— 后端执行的操作 —— 不是独立 Tool
 - **分组**：展示操作 / 受约束白名单
 - **状态**：`available`
-- **用途**：受约束的展示操作 COPY_REGION（**不是独立 Tool，也不是顶层能力**）：**复制**一张卡片：给 regionId 与 newRegionId（不能与现有 id 重复）。 必须放在 SET_PRESENTATION 的 params.operations 里（形如 {"op": "COPY_REGION", "params": {...}}），不能直接作为 submit_edit_plan.operations 的顶层项。
+- **用途**：受约束的展示操作 COPY_REGION（**不是独立 Tool，也不是顶层能力**）：**复制**一张卡片：给 regionId 与 newRegionId（不能与现有 id 重复）。
+
+``newName``：**用户要求给复制件起新名字时必填**（用户说「复制 X，
+新区域命名为 Y」时写 ``newName="Y"``）—— 不写就沿用原名，
+用户要的那个新名字不会生效。 必须放在 SET_PRESENTATION 的 params.operations 里（形如 {"op": "COPY_REGION", "params": {...}}），不能直接作为 submit_edit_plan.operations 的顶层项。
 - **参数**（JSON Schema，取自真实契约）：
 
 ```json
 {
   "type": "object",
-  "description": "展示操作 COPY_REGION 的参数对象。必填：regionId、newRegionId。多出来的键会被拒绝。",
+  "description": "展示操作 COPY_REGION 的参数对象。必填：regionId、newRegionId。可选：newName。多出来的键会被拒绝。",
   "properties": {
     "regionId": {
       "type": "string",
@@ -4799,6 +7788,10 @@
       "type": "string",
       "description": "newRegionId（取值见展示服务的校验）",
       "x-reference": "新卡片使用的 id（不能与现有区块 id 重复）"
+    },
+    "newName": {
+      "type": "string",
+      "description": "newName（取值见展示服务的校验）"
     }
   },
   "additionalProperties": false,
@@ -5823,9 +8816,9 @@
 <!-- 机器可读元数据（本文件的唯一机器可读来源；上面的正文是给人看的） -->
 ```json
 {
-  "version": "72d0cc0c0c8adcc7",
-  "contractFingerprint": "72d0cc0c0c8adcc71374496f9491b273b3364e5529346c7a16b231a40dc33a4a",
-  "generatedAt": "2026-11-09T03:51:46+00:00",
+  "version": "4028ccbf25e93204",
+  "contractFingerprint": "4028ccbf25e93204c77299abfed80bc3c528bf70b0ca617105397032dca05a9b",
+  "generatedAt": "2026-12-01T00:05:52+00:00",
   "entries": [
     {
       "id": "search_catalog",
@@ -6060,7 +9053,7 @@
       "group": "工具 / 事实查询（只读）",
       "entryType": "agent_tool",
       "status": "available",
-      "purpose": "读取当前草稿中某个 region（区块）的完整内容，包含数据源、指标、时间范围、粒度和展示方式。用户要修改某个具体区块时，先用 get_current_draft 找到 regionId，再用本工具看细节。",
+      "purpose": "读取当前草稿中某个 region（区块）的完整内容，包含数据源、指标、时间范围、粒度、展示方式，以及该区块**当前的数值**（currentValues：原始值 + 显示值）。用户要修改某个具体区块时，先用 get_current_draft 找到 regionId，再用本工具看细节。写条件样式的阈值时用**原始值**（currentValues 里的 raw），不是显示串 —— 百分比字段显示 85.0% 时原始值是 0.85。",
       "params": {
         "type": "object",
         "properties": {
@@ -6376,6 +9369,50 @@
         "dispatch": "app/tools/search_edit_experience_tool.py::run",
         "validation": "app/tools/search_edit_experience_tool.py::PARAMETERS",
         "execution": "app/services/edit_experience_service.py::search_experiences"
+      }
+    },
+    {
+      "id": "browse_edit_capabilities",
+      "group": "工具 / 事实查询（只读）",
+      "entryType": "agent_tool",
+      "status": "available",
+      "purpose": "按能力树逐层浏览草稿编辑操作：先看操作分组，选中分支看该分支的操作候选与用法边界，选到具体操作后返回它的参数契约与提交位置。拟定草稿修改前必须先用本工具找到要用的操作，再用 submit_edit_plan 整批提交。同一轮可以反复调用、展开多个分支。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "branchId": {
+            "type": "string",
+            "description": "要展开的分支 ID（第一次调用留空看全部分组）。分支里的 SET_PRESENTATION 是一个包装操作：隐藏/删除/复制/移动/样式等子操作在它的 params.operations[] 里。"
+          },
+          "op": {
+            "type": "string",
+            "description": "要看参数契约的具体操作名（第三层）。SET_PRESENTATION 的子操作（如 HIDE_REGION）也在这里查。"
+          }
+        },
+        "required": []
+      },
+      "required": [],
+      "targetSpec": "见参数契约。",
+      "resultSpec": "事实查询结果；具体字段见该工具的实现。",
+      "states": [
+        "DEFINITION_DRAFT_READY",
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": true,
+      "sideEffects": "只读：不改草稿、不写业务数据。",
+      "errors": [
+        "没有授权范围时直接报错，不返回空结果冒充「查不到」",
+        "工具异常会被统一注册层截断成 error 结果返回"
+      ],
+      "limits": [
+        "结果条数受 observation_max_items 约束"
+      ],
+      "code": {
+        "registration": "app/tools/registry.py::_TOOLS",
+        "dispatch": "app/tools/browse_edit_capabilities_tool.py::run",
+        "validation": "app/tools/browse_edit_capabilities_tool.py::PARAMETERS",
+        "execution": "app/services/capability_tree.py::tree_branches"
       }
     },
     {
@@ -7063,89 +10100,6 @@
       }
     },
     {
-      "id": "submit_change_plan",
-      "group": "工具 / 终结提交",
-      "entryType": "agent_tool",
-      "status": "available",
-      "purpose": "提交对当前草稿的修改方案，这是本轮的最终结论，调用后不要再调用其他工具。每处修改给出 regionId（改哪个区块）、path（改哪个属性）、after（改成什么）和 summary（为什么这么改）。",
-      "params": {
-        "$defs": {
-          "ChangeProposal": {
-            "description": "一处修改提议。",
-            "properties": {
-              "regionId": {
-                "title": "Regionid",
-                "type": "string"
-              },
-              "path": {
-                "title": "Path",
-                "type": "string"
-              },
-              "after": {
-                "default": null,
-                "title": "After"
-              },
-              "summary": {
-                "default": "",
-                "title": "Summary",
-                "type": "string"
-              }
-            },
-            "required": [
-              "regionId",
-              "path"
-            ],
-            "title": "ChangeProposal",
-            "type": "object"
-          }
-        },
-        "description": "节点 4：对已有草稿的修改方案。",
-        "properties": {
-          "baseDefinitionRevision": {
-            "default": 0,
-            "title": "Basedefinitionrevision",
-            "type": "integer"
-          },
-          "changes": {
-            "items": {
-              "$ref": "#/$defs/ChangeProposal"
-            },
-            "title": "Changes",
-            "type": "array"
-          },
-          "reply": {
-            "default": "",
-            "title": "Reply",
-            "type": "string"
-          }
-        },
-        "title": "ChangePlanPayload",
-        "type": "object"
-      },
-      "required": [],
-      "targetSpec": "修改方案的目标与操作。",
-      "resultSpec": "{accepted: true, tool: 'submit_change_plan'}",
-      "states": [
-        "ANALYZING",
-        "DEFINITION_DRAFT_READY",
-        "WAITING_USER_CONFIRM"
-      ],
-      "readOnly": false,
-      "sideEffects": "写本轮**提交槽**（会话内），本轮结论由业务 Agent 取走；草稿的正式改动由用户接受候选后的事务落库。",
-      "errors": [
-        "载荷不合法 → {accepted: false, error: '载荷不合法：...'}"
-      ],
-      "limits": [
-        "终结工具：一轮只认第一次提交"
-      ],
-      "code": {
-        "registration": "app/tools/registry.py::_TOOLS",
-        "dispatch": "app/tools/submit_change_plan_tool.py::run",
-        "validation": "app/tools/schemas.py::ChangePlanPayload",
-        "execution": "app/tools/submission.py::submit_payload"
-      }
-    },
-    {
       "id": "submit_edit_answer",
       "group": "工具 / 终结提交",
       "entryType": "agent_tool",
@@ -7217,7 +10171,7 @@
       "group": "工具 / 终结提交",
       "entryType": "agent_tool",
       "status": "available",
-      "purpose": "提交对当前草稿的编辑计划，这是本轮的最终结论。两种提交方式：（1）**能力格式**（推荐）：operations 里每一项形如 {\"op\": \"<能力名>\", \"target\": {\"regionId\" 或 \"ref\"}, \"params\": {...}},服务端会先在草稿副本上**整批试做**；新增区块时在 params.ref 里起一个引用名，后续步骤用 target.ref 指它；试做失败会返回**具体错误**（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小结构示例），请按反馈改好 operations 后**再次调用本工具**，不要换别的出口；试做通过才形成待确认候选。（2）单步格式：target 指明改哪个区块（regionId），operation 指明怎么改。**能力名、参数、支持范围、分类维度与源码位置见本轮下发的能力总目录**（编辑说明末尾），不要凭记忆猜能力名或参数。needsClarification 为 true 时说明还缺参数并给出 clarificationQuestion。用户表达含糊（比如'改好看点'）时，把候选解释放进 options 让用户选，不要自己替用户决定。包装能力（子操作要放在它的 params 里，不要放在顶层）：**包装能力 SET_PRESENTATION**：它的 params.operations 是**非空列表**，{\"op\": \"<操作名>\", \"params\": {...}}；允许的 op：CREATE_GROUP、SET_GROUP_ARRANGEMENT、MOVE_REGION、UNGROUP、DELETE_GROUP、COPY_REGION、DELETE_REGION、HIDE_REGION、SHOW_REGION、SET_PLACEMENT、SET_STYLE、SET_FORMAT、SET_PAGE、SET_METADATA、SET_THEME。这些 op **不能**直接作为 operations 的顶层项 —— 顶层项是 SET_PRESENTATION 自己，它的子操作写在 params.operations 里。",
+      "purpose": "提交对当前草稿的编辑计划，这是本轮的最终结论。**只收 operations 清单**：每一项形如 {\"op\": \"<能力名>\", \"target\": {\"regionId\" 或 \"ref\"}, \"params\": {...}},服务端会先在草稿副本上**整批试做**；新增区块时在 params.ref 里起一个引用名，后续步骤用 target.ref 指它；试做失败会返回**具体错误**（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小结构示例），请按反馈改好 operations 后**再次调用本工具**，不要换别的出口；试做通过才形成待确认候选。**提交前必须先用 browse_edit_capabilities 展开分支、读要用的操作的参数契约** —— 没展开过的操作会被拒收；旧格式（intent/operation）已停止受理，混入旧步骤整批拒绝。needsClarification 为 true 时说明还缺参数并给出 clarificationQuestion。用户表达含糊（比如'改好看点'）时，把候选解释放进 options 让用户选，不要自己替用户决定。包装能力（子操作要放在它的 params 里，不要放在顶层）：**包装能力 SET_PRESENTATION**：它的 params.operations 是**非空列表**，{\"op\": \"<操作名>\", \"params\": {...}}；允许的 op：CREATE_GROUP、SET_GROUP_ARRANGEMENT、MOVE_REGION、UNGROUP、DELETE_GROUP、COPY_REGION、DELETE_REGION、HIDE_REGION、SHOW_REGION、SET_PLACEMENT、SET_STYLE、SET_FORMAT、SET_PAGE、SET_METADATA、SET_THEME。这些 op **不能**直接作为 operations 的顶层项 —— 顶层项是 SET_PRESENTATION 自己，它的子操作写在 params.operations 里。",
       "params": {
         "$defs": {
           "EditIntent": {
@@ -8100,16 +11054,33 @@
           },
           "componentType": {
             "type": "string",
-            "description": "组件类型（TEXT / METRIC_CARD / TABLE / CHART）",
+            "description": "组件类型。可用：ANALYSIS / CHART / CONTAINER / DATA_QUALITY / DIAGRAM / DIVIDER / GANTT / IMAGE / LEGEND / MAP / MATRIX / METRIC_CARD / METRIC_GROUP / PAGE_BREAK / PAGE_FOOTER / PAGE_HEADER / PARAMETER_PANEL / PIVOT_TABLE / PLUGIN / REPEATER / SPACER / TABLE / TEXT / TIMELINE / TOC。其中 PAGE_HEADER / PAGE_FOOTER / TOC / PAGE_BREAK 是打印专属组件（页眉 / 页脚 / 目录 / 分页），不消费数据。",
             "enum": [
               "ANALYSIS",
               "CHART",
               "CONTAINER",
               "DATA_QUALITY",
+              "DIAGRAM",
+              "DIVIDER",
+              "GANTT",
+              "IMAGE",
+              "LEGEND",
+              "MAP",
+              "MATRIX",
               "METRIC_CARD",
               "METRIC_GROUP",
+              "PAGE_BREAK",
+              "PAGE_FOOTER",
+              "PAGE_HEADER",
+              "PARAMETER_PANEL",
+              "PIVOT_TABLE",
+              "PLUGIN",
+              "REPEATER",
+              "SPACER",
               "TABLE",
-              "TEXT"
+              "TEXT",
+              "TIMELINE",
+              "TOC"
             ],
             "default": "CHART"
           },
@@ -8119,10 +11090,20 @@
             "enum": [
               "AREA",
               "BAR",
+              "BOXPLOT",
+              "BUBBLE",
+              "COMBO",
               "DONUT",
+              "GAUGE",
+              "HEATMAP",
+              "HISTOGRAM",
               "LINE",
               "PIE",
-              "STACKED_BAR"
+              "RADAR",
+              "SCATTER",
+              "STACKED_AREA",
+              "STACKED_BAR",
+              "WATERFALL"
             ],
             "default": ""
           },
@@ -8160,6 +11141,11 @@
           "unit": {
             "type": "string",
             "default": ""
+          },
+          "componentSpec": {
+            "type": "object",
+            "description": "新组件的定稿参数。只有 componentType 是 IMAGE / LEGEND / DIVIDER / SPACER / REPEATER / TIMELINE / MATRIX / PIVOT_TABLE / PAGE_HEADER / PAGE_FOOTER / TOC / PAGE_BREAK / MAP / GANTT / DIAGRAM / PLUGIN 时才用；键与取值域见能力目录里的字段说明。打印专属组件的键：PAGE_HEADER → {title, logoAssetRef}；PAGE_FOOTER → {content, showPageNumber}；TOC → {includedRegionIds, includedRoles, showPageNumbers}；PAGE_BREAK → {}。地图（MAP）的键：mapMode（POINT 点位图 / CHOROPLETH 分区着色，用户要分区着色时必填 CHOROPLETH）、mapAssetRef（底图，必须在登记表里，默认 china_provinces）、mapValueField（CHOROPLETH 必填：着色依据的数值字段，如 energyKwh）、mapTitle（显示标题）。甘特（GANTT）：ganttTimezone / ganttTaskField / ganttProgressField；关系图（DIAGRAM）：diagramForm（TOPOLOGY / FLOW / PROCESS）与 diagramLayout；插件（PLUGIN）：pluginRef / pluginVersion / pluginConfig。",
+            "additionalProperties": true
           },
           "replaceRegionId": {
             "type": "string",
@@ -8208,8 +11194,8 @@
         "不需要目标（自己新建区块 / 整批作用于草稿）",
         "新增的区块可用 params.ref 起稳定引用名，后续步骤用 target.ref 指它",
         "title 至少 1 个字符",
-        "componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、METRIC_CARD、METRIC_GROUP、TABLE、TEXT",
-        "chartKind 取值域：AREA、BAR、DONUT、LINE、PIE、STACKED_BAR",
+        "componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、DIAGRAM、DIVIDER、GANTT、IMAGE、LEGEND、MAP、MATRIX、METRIC_CARD、METRIC_GROUP、PAGE_BREAK、PAGE_FOOTER、PAGE_HEADER、PARAMETER_PANEL、PIVOT_TABLE、PLUGIN、REPEATER、SPACER、TABLE、TEXT、TIMELINE、TOC",
+        "chartKind 取值域：AREA、BAR、BOXPLOT、BUBBLE、COMBO、DONUT、GAUGE、HEATMAP、HISTOGRAM、LINE、PIE、RADAR、SCATTER、STACKED_AREA、STACKED_BAR、WATERFALL",
         "dimension 取值域：alertLevel、alertRegion、alertType",
         "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
         "包装要求：{\"op\": \"ADD_SECTION\", \"params\": {\"title\": \"<title>\"}}",
@@ -8278,10 +11264,27 @@
               "CHART",
               "CONTAINER",
               "DATA_QUALITY",
+              "DIAGRAM",
+              "DIVIDER",
+              "GANTT",
+              "IMAGE",
+              "LEGEND",
+              "MAP",
+              "MATRIX",
               "METRIC_CARD",
               "METRIC_GROUP",
+              "PAGE_BREAK",
+              "PAGE_FOOTER",
+              "PAGE_HEADER",
+              "PARAMETER_PANEL",
+              "PIVOT_TABLE",
+              "PLUGIN",
+              "REPEATER",
+              "SPACER",
               "TABLE",
-              "TEXT"
+              "TEXT",
+              "TIMELINE",
+              "TOC"
             ],
             "default": ""
           },
@@ -8291,10 +11294,20 @@
             "enum": [
               "AREA",
               "BAR",
+              "BOXPLOT",
+              "BUBBLE",
+              "COMBO",
               "DONUT",
+              "GAUGE",
+              "HEATMAP",
+              "HISTOGRAM",
               "LINE",
               "PIE",
-              "STACKED_BAR"
+              "RADAR",
+              "SCATTER",
+              "STACKED_AREA",
+              "STACKED_BAR",
+              "WATERFALL"
             ],
             "default": ""
           }
@@ -8320,8 +11333,8 @@
       ],
       "limits": [
         "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
-        "componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、METRIC_CARD、METRIC_GROUP、TABLE、TEXT",
-        "chartKind 取值域：AREA、BAR、DONUT、LINE、PIE、STACKED_BAR",
+        "componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、DIAGRAM、DIVIDER、GANTT、IMAGE、LEGEND、MAP、MATRIX、METRIC_CARD、METRIC_GROUP、PAGE_BREAK、PAGE_FOOTER、PAGE_HEADER、PARAMETER_PANEL、PIVOT_TABLE、PLUGIN、REPEATER、SPACER、TABLE、TEXT、TIMELINE、TOC",
+        "chartKind 取值域：AREA、BAR、BOXPLOT、BUBBLE、COMBO、DONUT、GAUGE、HEATMAP、HISTOGRAM、LINE、PIE、RADAR、SCATTER、STACKED_AREA、STACKED_BAR、WATERFALL",
         "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
         "包装要求：{\"op\": \"SET_DISPLAY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
         "最小结构示例（只给格式）：{\"op\": \"SET_DISPLAY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
@@ -8412,7 +11425,7 @@
       "group": "清单能力 / 设置样式",
       "entryType": "operation",
       "status": "available",
-      "purpose": "一批受约束的展示操作（分组 / 排版 / 样式 / 格式 / 页面）。**这是一个包装能力**：展示操作名不是顶层能力，只能放在它的 params.operations 里，每一项形如 {\"op\": \"<展示操作名>\", \"params\": {...}}；operations 是**非空列表**。允许的 op、每个 op 的必填 / 可选键与取值域见能力总目录的「展示操作白名单」一节（由展示服务的白名单自动生成）。**区域级格式（SET_FORMAT）写的是整块卡片的格式**：指标卡 / 指标组里某个指标项的数字显示格式请用 SET_METRIC_ITEM（指标级）—— 区域级格式会连带改掉这张卡上别的指标的单位。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里 SET_PRESENTATION 这一项的 params.operations 里（每一项形如 {\"op\": \"<展示操作名>\", \"params\": {...}}）。**包装要求**：{\"op\": \"SET_PRESENTATION\", \"params\": {\"operations\": [{\"op\": \"CREATE_GROUP\", \"params\": {\"groupId\": \"<groupId>\", \"memberRegionIds\": [\"<memberRegionIds>\"]}}]}}。",
+      "purpose": "一批受约束的展示操作（分组 / 排版 / 样式 / 格式 / 页面）。**这是一个包装能力**：展示操作名不是顶层能力，只能放在它的 params.operations 里，每一项形如 {\"op\": \"<展示操作名>\", \"params\": {...}}；operations 是**非空列表**。允许的 op、每个 op 的必填 / 可选键与取值域见能力总目录的「展示操作白名单」一节（由展示服务的白名单自动生成）。**区域级格式（SET_FORMAT）写的是整块卡片的格式**：指标卡 / 指标组里某个指标项的数字显示格式请用 SET_METRIC_ITEM（指标级）—— 区域级格式会连带改掉这张卡上别的指标的单位。**矩阵 / 透视表 / 重复区里的小数位与总计开关不在区域这一层**（它们在组件上，区域级 SET_FORMAT 改不到）：矩阵用 SET_MATRIX、透视表用 SET_PIVOT_TABLE、重复区组内的子模板用 SET_REPEATER。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里 SET_PRESENTATION 这一项的 params.operations 里（每一项形如 {\"op\": \"<展示操作名>\", \"params\": {...}}）。**包装要求**：{\"op\": \"SET_PRESENTATION\", \"params\": {\"operations\": [{\"op\": \"CREATE_GROUP\", \"params\": {\"groupId\": \"<groupId>\", \"memberRegionIds\": [\"<memberRegionIds>\"]}}]}}。",
       "params": {
         "type": "object",
         "description": "SET_PRESENTATION 的参数对象。",
@@ -8448,7 +11461,7 @@
                 "params": {
                   "type": "object",
                   "description": "该展示操作的参数对象",
-                  "additionalProperties": false
+                  "additionalProperties": true
                 }
               },
               "additionalProperties": false
@@ -8504,7 +11517,7 @@
           "fieldAliases": {
             "type": "object",
             "description": "展示字段名 → 实际结果字段名，例如 {\"时间点\":\"timestamp\"}。右侧必须是已声明字段；也兼容可唯一识别的反向映射。",
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "clearFieldAliases": {
             "type": "boolean",
@@ -8662,10 +11675,20 @@
             "enum": [
               "AREA",
               "BAR",
+              "BOXPLOT",
+              "BUBBLE",
+              "COMBO",
               "DONUT",
+              "GAUGE",
+              "HEATMAP",
+              "HISTOGRAM",
               "LINE",
               "PIE",
-              "STACKED_BAR"
+              "RADAR",
+              "SCATTER",
+              "STACKED_AREA",
+              "STACKED_BAR",
+              "WATERFALL"
             ],
             "minLength": 1
           }
@@ -8694,7 +11717,7 @@
       ],
       "limits": [
         "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
-        "chartKind 取值域：AREA、BAR、DONUT、LINE、PIE、STACKED_BAR",
+        "chartKind 取值域：AREA、BAR、BOXPLOT、BUBBLE、COMBO、DONUT、GAUGE、HEATMAP、HISTOGRAM、LINE、PIE、RADAR、SCATTER、STACKED_AREA、STACKED_BAR、WATERFALL",
         "chartKind 至少 1 个字符",
         "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
         "包装要求：{\"op\": \"SET_CHART_KIND\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"chartKind\": \"AREA\"}}",
@@ -8741,7 +11764,7 @@
                 "format": {
                   "type": "object",
                   "description": "该通道的显示格式（可选）",
-                  "additionalProperties": false
+                  "additionalProperties": true
                 }
               },
               "additionalProperties": false
@@ -8794,7 +11817,7 @@
           "axes": {
             "type": "object",
             "description": "要设置的坐标轴：键是 'x' 或 'y'，值形如 {\"title\": \"...\", \"minimum\": 0, \"maximum\": 100, \"format\": {...}, \"scale\": \"LINEAR\"}；给哪个轴就改哪个轴，没给的轴保持原样。",
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "clearAxes": {
             "type": "boolean",
@@ -8849,7 +11872,7 @@
           "seriesColors": {
             "type": "object",
             "description": "稳定系列键 → 颜色（十六进制 / rgb() / 颜色关键字或主题 token 名）",
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "clearSeriesColors": {
             "type": "boolean",
@@ -8951,7 +11974,7 @@
           "referenceLines": {
             "type": "object",
             "description": "参考线：名称 → 表达式，形如 {\"type\": \"LITERAL\", \"value\": 100}；数值按图表数值轴的单位理解。",
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "clearReferenceLines": {
             "type": "boolean",
@@ -8991,11 +12014,3032 @@
       }
     },
     {
+      "id": "SET_CONDITIONAL_STYLE",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "给区域设置**条件样式规则**：当条件成立时，按 target 作用到整张卡片（REGION）/ 整行（ROW）/ 某一列的单元格（CELL）/ 图表数据点（POINT）/ 图表系列（SERIES）。rule 形如 {'id': '可选（改已有规则时给）', 'name': '规则名', 'target': 'REGION|ROW|CELL|POINT|SERIES', 'fieldRef': 'CELL/POINT/SERIES 必填', 'condition': <条件>, 'priority': 0..1000, 'style': {...}}；condition 用 {'type':'CONDITION','left':<表达式>,'operator':<运算符>,'operands':[...]}，多条件用 {'type':'GROUP','logic':'AND','conditions':[...]}；表达式类型 LITERAL / FIELD / PARAMETER。**比较的是原始类型值**（比 0.9 而不是 90%）：百分比字段的原始值是 0~1 的比率（显示时才乘 100），所以「低于90%」要写 0.9。阈值先用 get_current_region 的 currentValues（raw）核对。**完整示例**（照这个形状写）：{'name': '在线率提醒', 'target': 'REGION', 'condition': {'type': 'CONDITION', 'left': {'type': 'FIELD', 'fieldRef': 'onlineRate'}, 'operator': 'LT', 'operands': [{'type': 'LITERAL', 'value': 0.9}]}, 'style': {'backgroundColor': '#FFF3E0'}}。**什么时候用本能力**：用户说到「规则」「条件」「当…时」「优先级」「命中就变色」「超过阈值标红」「按参数决定显不显示」这类**按数据值决定样式**的要求 —— 全部走本能力。**不要用 SET_TABLE_COLUMNS**：那个是列的**固定**样式与列清单（不看数据、每列都一样）；「当耗电量大于500时这一格标红」是条件样式。**规则名与列名是两回事**：规则名是本区域 conditionalStyles 里的 name，列名是表格 component.columns 里的 label。用户说「已有规则X」「把X的优先级改成N」时，X 指的是**规则名**；先看 get_current_region 的 region.conditionalStyles，那里有每条规则的 id / name / target / fieldRef / condition / priority / style，**照抄它的内容**再改要改的那一项。**改已有规则**：把该规则的完整内容（name/target/fieldRef/condition/style）连同新的 priority 一起给，name 与已有规则**同名即就地改**。**一次要改多条规则时，在 operations 里给多项**（每项一个 op + target + params；先改的那条先写）。**改声明顺序**：params.position 写 'BEFORE:<规则 id 或规则名>' / 'AFTER:<规则 id 或规则名>'。**优先级高的覆盖同属性，同优先级后声明的赢**；**条件样式只影响呈现**：不改数值、分类、来源、全量合计与计算口径。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_CONDITIONAL_STYLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_CONDITIONAL_STYLE 的参数对象。",
+        "properties": {
+          "rule": {
+            "type": "object",
+            "description": "一条条件样式规则：{'id': '可选（改已有规则时给，给了但已存在=就地改）', 'name': '规则名（如「高耗电」）', 'target': 'REGION|ROW|CELL|POINT|SERIES', 'fieldRef': 'CELL/POINT/SERIES 必填（字段名或系列名）', 'condition': 条件表达式, 'priority': 0..1000, 'style': {'textColor': '#RRGGBB', 'backgroundColor': '#RRGGBB', ...}}。表格里的字段写**列的显示名或产品口径名**（如「设备耗电」或 'energyKwh'），服务端会解析成这一列的取值键。condition 形如 {'type': 'CONDITION', 'left': {'type': 'FIELD', 'fieldRef': 'energyKwh'}, 'operator': 'GT', 'operands': [{'type': 'LITERAL', 'value': 500}]}；多条件用 {'type': 'GROUP', 'logic': 'AND', 'conditions': [ ... ]}。比较的是**原始类型值**（不是显示串）：百分比字段的原始值是 0~1 的比率，「低于90%」要写 0.9。阈值先用 get_current_region 的 currentValues（raw）核对。",
+            "additionalProperties": true
+          },
+          "position": {
+            "type": "string",
+            "description": "规则位置（可选）：''（默认追加到最后）、'BEFORE:<规则 id 或规则名>'（放到某条规则之前）、'AFTER:<规则 id 或规则名>'（放到某条规则之后）。同优先级时**后声明的赢**，所以位置会决定同属性冲突的结果。",
+            "default": ""
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=target_not_applicable",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_field",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_series",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_rule",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_CONDITIONAL_STYLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_CONDITIONAL_STYLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/conditional_style.py::_set_conditional_style"
+      }
+    },
+    {
+      "id": "REMOVE_CONDITIONAL_STYLE",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "删除一条条件样式规则：给出 ruleId 或 ruleName（两者二选一）。只删这一条；同区域的其它规则、列样式、数值格式与字段绑定都不动。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"REMOVE_CONDITIONAL_STYLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "REMOVE_CONDITIONAL_STYLE 的参数对象。",
+        "properties": {
+          "ruleId": {
+            "type": "string",
+            "description": "要删除的规则 id（与 ruleName 二选一）",
+            "default": ""
+          },
+          "ruleName": {
+            "type": "string",
+            "description": "要删除的规则名（与 ruleId 二选一）",
+            "default": ""
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_rule_reference",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_rule",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"REMOVE_CONDITIONAL_STYLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"REMOVE_CONDITIONAL_STYLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/conditional_style.py::_remove_conditional_style"
+      }
+    },
+    {
+      "id": "CLEAR_CONDITIONAL_STYLES",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "清空目标区域的**全部**条件样式规则。**只清条件样式**：列样式、数值格式、字段绑定、数据与其它区域都不受影响。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"CLEAR_CONDITIONAL_STYLES\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "CLEAR_CONDITIONAL_STYLES 的参数对象。",
+        "properties": {}
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"CLEAR_CONDITIONAL_STYLES\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"CLEAR_CONDITIONAL_STYLES\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/conditional_style.py::_clear_conditional_styles"
+      }
+    },
+    {
+      "id": "SET_VISIBILITY",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置区域的条件显示：mode='CONDITIONAL' 时按 condition 决定显示 / 隐藏；mode='ALWAYS' 表示始终显示（清除条件显示）。stage='BEFORE_DATA' 表示取数前求值（**只能用参数条件**，不能引用结果）；stage='AFTER_DATA' 表示取数后求值（可以用结果字段）。**隐藏是隐藏，不是删除**：定义保留，被其它区域引用的依赖计算照常执行。**完整示例**（照这个形状写）：{'mode': 'CONDITIONAL', 'stage': 'AFTER_DATA', 'condition': {'type': 'CONDITION', 'left': {'type': 'FIELD', 'fieldRef': 'totalAlarmCount'}, 'operator': 'GT', 'operands': [{'type': 'LITERAL', 'value': 0}]}}。按参数显示：left 写 {'type': 'PARAMETER', 'parameterRef': 'showTrend'}，operator 用 EQ，operands 写 [{'type': 'LITERAL', 'value': true}]。**什么时候用本能力**：用户说到「满足条件才显示」「不满足就隐藏」「按参数决定显不显示」「取数前还是取数后判断」「清除条件显示、改为始终显示」这类**按数据或参数决定这个区域出不出现**的要求 —— 全部走本能力。**不要用条件样式**：条件样式只管样式（颜色、字体），管不了「这个区域出不出现」。**隐藏不是删除**：区域与它的定义都保留，被下游引用的计算照常执行。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_VISIBILITY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_VISIBILITY 的参数对象。",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "description": "显示方式：ALWAYS（始终显示）/ CONDITIONAL（按条件显示）",
+            "default": "ALWAYS"
+          },
+          "stage": {
+            "type": "string",
+            "description": "条件求值阶段：BEFORE_DATA（取数前，只能用参数）/ AFTER_DATA（取数后，可以用结果字段）",
+            "default": "AFTER_DATA"
+          },
+          "condition": {
+            "type": "object",
+            "description": "条件（mode=CONDITIONAL 时必填）：{'type': 'CONDITION', 'left': <表达式>, 'operator': <运算符>, 'operands': [...]}或 {'type': 'GROUP', 'logic': 'AND', 'conditions': [...]}。表达式类型：LITERAL / FIELD / PARAMETER。",
+            "additionalProperties": true
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_visibility",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_VISIBILITY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_VISIBILITY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/conditional_style.py::_set_visibility"
+      }
+    },
+    {
+      "id": "SET_RENDER_POLICY",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置区域的展示策略：onEmpty（SHOW_PLACEHOLDER 显示自定义说明 / SHOW_EMPTY 保留空表 / HIDE 隐藏）、onFailure（SHOW_ERROR_PLACEHOLDER 该区域显示错误占位、其它区域照常 / FAIL_REPORT 整份报表失败）、emptyText（无数据说明）、showWindowLabel（显示实际统计窗口标签）、showQualityBadge（显示质量标识）。**值为 0 不是无数据**；窗口与质量取不到就显示未知，不编一个。**什么时候用本能力**：用户说到「没有数据时显示什么」「无数据说明」「空结果保留还是隐藏」「失败时显示错误占位 / 整份报表失败」「打开窗口标签 / 质量标识」「关掉窗口标签 / 质量标识」这类**没有数据、失败与呈现口径**的要求 —— 全部走本能力。**四件事不能混**：无结果（没有记录）、值为 0、值为空（null）、**失败**。用户说「值为空」不是失败；用户说「取不到数据」不是值为 0。**质量展示项**用 SET_DATA_QUALITY_FIELDS。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_RENDER_POLICY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_RENDER_POLICY 的参数对象。",
+        "properties": {
+          "onEmpty": {
+            "type": "string",
+            "description": "无数据行为：SHOW_PLACEHOLDER（显示自定义说明）/ SHOW_EMPTY（保留空表）/ HIDE（隐藏）。**值为 0 不是无数据**，只有没有记录才算。",
+            "default": ""
+          },
+          "onFailure": {
+            "type": "string",
+            "description": "失败行为：SHOW_ERROR_PLACEHOLDER（该区域显示错误占位，其余区域照常）/ FAIL_REPORT（整份报表失败）",
+            "default": ""
+          },
+          "emptyText": {
+            "type": "string",
+            "description": "无数据说明（onEmpty=SHOW_PLACEHOLDER 时显示的文案）",
+            "default": ""
+          },
+          "showWindowLabel": {
+            "type": "boolean",
+            "description": "是否显示实际统计窗口标签（取不到就显示未知，不编一个窗口）"
+          },
+          "showQualityBadge": {
+            "type": "boolean",
+            "description": "是否显示质量标识"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=empty_policy",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_RENDER_POLICY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_RENDER_POLICY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/conditional_style.py::_set_render_policy"
+      }
+    },
+    {
+      "id": "SET_DATA_QUALITY_FIELDS",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置数据质量区域展示哪些质量项与是否显示详情：fields 取 COVERAGE / MISSING / DUPLICATES / INVALID / FRESHNESS / SOURCE_STATUS；showDetails 控制详情。**不传 fields = 不改**；传空数组 = 清空展示项。质量数值来自已有载荷，前端不自己算覆盖率、不填补缺失。**什么时候用本能力**：用户说到「质量展示哪几项」「保留覆盖率和来源状态」「质量要不要详情」「关掉详情」这类**数据质量区域展示哪些指标**的要求 —— 全部走本能力。**窗口标签 / 质量标识开关**用 SET_RENDER_POLICY 的 showWindowLabel / showQualityBadge，不要用本能力。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_DATA_QUALITY_FIELDS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_DATA_QUALITY_FIELDS 的参数对象。",
+        "properties": {
+          "fields": {
+            "type": "array",
+            "description": "要展示的质量项清单：COVERAGE（覆盖率）/ MISSING（缺失）/ DUPLICATES（重复）/ INVALID（非法值）/ FRESHNESS（新鲜度）/ SOURCE_STATUS（来源状态）。**不传 = 不改**；传空数组 = 清空展示项。",
+            "items": {
+              "type": "object"
+            }
+          },
+          "showDetails": {
+            "type": "boolean",
+            "description": "是否显示质量详情（不传 = 不改）"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=target_not_applicable",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_quality_field",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_DATA_QUALITY_FIELDS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_DATA_QUALITY_FIELDS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/conditional_style.py::_set_data_quality_fields"
+      }
+    },
+    {
+      "id": "SET_MAP_STYLE",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**分区着色地图**的数值色阶（从浅到深）。用户说「把区域分布的颜色改为从浅蓝到深蓝」「换个色阶」时用这一项。只改色阶声明，不动地区代码、数值与底图。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_MAP_STYLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_MAP_STYLE 的参数对象。",
+        "properties": {
+          "valueColors": {
+            "type": "array",
+            "description": "分区着色的数值色阶，从低到高（浅到深）。至少两个颜色，只接受十六进制写法（如 #eff6ff）。",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_MAP_STYLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_MAP_STYLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/extended_component.py::_set_map_style"
+      }
+    },
+    {
+      "id": "SET_GANTT_TASK_DISPLAY",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**甘特图任务显示名称的模板**（必须含 {name} 占位符）。用户说「任务名加上『计划：』前缀」时用这一项。只改显示名，任务 ID、起止时间、进度与依赖不动。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_GANTT_TASK_DISPLAY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"taskNameTemplate\": \"<taskNameTemplate>\"}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_GANTT_TASK_DISPLAY 的参数对象。",
+        "properties": {
+          "taskNameTemplate": {
+            "type": "string",
+            "description": "任务显示名称的模板，必须包含 {name} 占位符（例如「计划：{name}」）。只改显示名，任务 ID、起止、进度与依赖不动。"
+          }
+        },
+        "required": [
+          "taskNameTemplate"
+        ]
+      },
+      "required": [
+        "taskNameTemplate"
+      ],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_GANTT_TASK_DISPLAY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"taskNameTemplate\": \"<taskNameTemplate>\"}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_GANTT_TASK_DISPLAY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"taskNameTemplate\": \"<taskNameTemplate>\"}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/extended_component.py::_set_gantt_task_display"
+      }
+    },
+    {
+      "id": "SET_DIAGRAM_FORM",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "把**关系图**切换为拓扑 / 流程 / 过程三种形式之一，并可指定已登记的布局（topology_layered / flow_directed / process_grouped）。用户说「改成流程图形式」「恢复拓扑图」时用这一项。节点 ID、标签与所有边保持不变。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_DIAGRAM_FORM\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"form\": \"<form>\"}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_DIAGRAM_FORM 的参数对象。",
+        "properties": {
+          "form": {
+            "type": "string",
+            "description": "关系图形式：TOPOLOGY / FLOW / PROCESS。"
+          },
+          "layout": {
+            "type": "string",
+            "description": "已登记的布局标识（如 topology_layered / flow_directed / process_grouped）。不填就沿用当前布局。"
+          }
+        },
+        "required": [
+          "form"
+        ]
+      },
+      "required": [
+        "form"
+      ],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_DIAGRAM_FORM\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"form\": \"<form>\"}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_DIAGRAM_FORM\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"form\": \"<form>\"}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/extended_component.py::_set_diagram_form"
+      }
+    },
+    {
+      "id": "SET_PLUGIN_CONFIG",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "按插件登记的参数 Schema 更新**注册插件**的受控配置（例如插件自身支持的标题）。不执行用户脚本，配置整体校验不过就整体拒绝。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_PLUGIN_CONFIG\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"config\": {}}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_PLUGIN_CONFIG 的参数对象。",
+        "properties": {
+          "config": {
+            "type": "object",
+            "description": "插件的配置对象（按该插件登记的参数 Schema 整体校验）。",
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "config"
+        ]
+      },
+      "required": [
+        "config"
+      ],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_PLUGIN_CONFIG\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"config\": {}}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_PLUGIN_CONFIG\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"config\": {}}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/extended_component.py::_set_plugin_config"
+      }
+    },
+    {
+      "id": "SET_INTERACTION",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**某个区块的点击交互**：开/关交互开关，或把点击动作改成筛选参数 / 钻取详情 / 已注册链接，并指定它的目标。用户说「点这个图筛选参数」「点击后看详情」「改成打开已登记的设备详情链接」「关掉这个图的点击」时用这一项。**关闭交互会保留动作配置** —— 重新打开即可恢复。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_INTERACTION\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_INTERACTION 的参数对象。",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "交互开关。false = 关闭点击交互（配置保留，可再打开）。"
+          },
+          "actionType": {
+            "type": "string",
+            "description": "点击动作类型（FILTER_PARAMETER / DRILL_DOWN / REGISTERED_LINK）。不填表示不改动作类型。",
+            "enum": [
+              "DRILL_DOWN",
+              "FILTER_PARAMETER",
+              "REGISTERED_LINK"
+            ]
+          },
+          "targetRef": {
+            "type": "string",
+            "description": "动作目标：FILTER_PARAMETER 填**参数名**；DRILL_DOWN / REGISTERED_LINK 填**已登记的只读目标标识**。"
+          },
+          "bindings": {
+            "type": "object",
+            "description": "动作的受控参数绑定（协议 bindings）。",
+            "additionalProperties": true
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "actionType 取值域：DRILL_DOWN、FILTER_PARAMETER、REGISTERED_LINK",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_INTERACTION\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_INTERACTION\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/interaction_component.py::_set_interaction"
+      }
+    },
+    {
+      "id": "SET_IMAGE",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**图片区块（IMAGE）**：已登记的本地图片资产、替代文本、适配方式（CONTAIN 完整显示 / COVER 填满裁切）、图注与显示框宽高。用户说「图片改成填满」「图片改回完整显示」「图注改成…」「图片宽多少」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_IMAGE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_IMAGE 的参数对象。",
+        "properties": {
+          "assetRef": {
+            "type": "string",
+            "description": "已登记的图片资产标识；留空 = 不改",
+            "default": ""
+          },
+          "alt": {
+            "type": "string",
+            "description": "替代文本（图片加载失败时显示它）；留空 = 不改",
+            "default": ""
+          },
+          "fit": {
+            "type": "string",
+            "description": "图片适配：CONTAIN（完整显示，可留边）或 COVER（填满，边缘裁切）；留空 = 不改",
+            "enum": [
+              "CONTAIN",
+              "COVER"
+            ],
+            "default": ""
+          },
+          "caption": {
+            "type": "string",
+            "description": "图注文本；留空 = 不改",
+            "default": ""
+          },
+          "clearCaption": {
+            "type": "boolean",
+            "description": "是否清空图注（true = 清掉 caption 后再应用 caption）",
+            "default": false
+          },
+          "width": {
+            "type": "integer",
+            "description": "显示框宽度（像素）；不填 = 不改。范围 0–400"
+          },
+          "height": {
+            "type": "integer",
+            "description": "显示框高度（像素）；不填 = 不改。范围 0–400"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_image_fit",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_image_asset",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "fit 取值域：CONTAIN、COVER",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_IMAGE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_IMAGE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/layout_component.py::_set_image"
+      }
+    },
+    {
+      "id": "SET_LEGEND",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**独立图例（LEGEND）**：整组替换、单项改名、单项换色、调整顺序。独立图例只解释颜色与符号，不联动其它图表。用户说「图例」「图例改名」「换成蓝色」「图例顺序」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_LEGEND\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_LEGEND 的参数对象。",
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "整组图例项（按给出的顺序落位）；留空 = 不改",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "description": "图例名称",
+                  "minLength": 1
+                },
+                "color": {
+                  "type": "string",
+                  "description": "色值（例如 #16a34a）",
+                  "minLength": 1
+                },
+                "symbolRef": {
+                  "type": "string",
+                  "description": "已登记的符号标识；留空 = 不带符号",
+                  "default": ""
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "rename": {
+            "type": "object",
+            "description": "单项改名：{\"原名称\": \"新名称\"}",
+            "additionalProperties": true
+          },
+          "recolor": {
+            "type": "object",
+            "description": "单项换色：{\"图例名称\": \"色值\"}",
+            "additionalProperties": true
+          },
+          "reorder": {
+            "type": "array",
+            "description": "新的顺序（按图例名称列出全部项）；留空 = 不改",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=empty_legend",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_legend_item",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=incomplete_legend_reorder",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_legend_symbol",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_LEGEND\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_LEGEND\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/layout_component.py::_set_legend"
+      }
+    },
+    {
+      "id": "SET_DIVIDER",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**分隔线区块（DIVIDER）**的方向（水平 / 垂直）。用户说「分隔线」「改成竖线」「保留水平线」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_DIVIDER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_DIVIDER 的参数对象。",
+        "properties": {
+          "orientation": {
+            "type": "string",
+            "description": "方向：HORIZONTAL（水平）或 VERTICAL（垂直）；留空 = 不改",
+            "enum": [
+              "HORIZONTAL",
+              "VERTICAL"
+            ],
+            "default": ""
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_orientation",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_divider_orientation",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "orientation 取值域：HORIZONTAL、VERTICAL",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_DIVIDER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_DIVIDER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/layout_component.py::_set_divider"
+      }
+    },
+    {
+      "id": "SET_SPACER",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**留白区块（SPACER）**的尺寸（像素）。用户说「留白」「间距」「留白改成多少像素」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_SPACER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_SPACER 的参数对象。",
+        "properties": {
+          "size": {
+            "type": "integer",
+            "description": "留白尺寸（像素）；不填 = 不改。范围 0–400"
+          },
+          "unit": {
+            "type": "string",
+            "description": "尺寸单位",
+            "enum": [
+              "PX",
+              "PERCENT"
+            ],
+            "default": "PX"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_spacer_size",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_length_unit",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "unit 取值域：PX、PERCENT",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_SPACER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_SPACER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/layout_component.py::_set_spacer"
+      }
+    },
+    {
+      "id": "SET_REPEATER",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**重复区（REPEATER）**：分组字段、**每组内部**的排列（横向并排 / 竖向叠放），以及**子模板**（文字正文 / 指标卡名称、单位、小数位）。用户说「每组」「组内」「逐设备的…」「重复区的指标」「组内横向排列」「左右并排」时用这一项 —— 区域级的 SET_FORMAT / SET_METRIC_ITEM 改不到组里的子模板。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_REPEATER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_REPEATER 的参数对象。",
+        "properties": {
+          "groupFields": {
+            "type": "array",
+            "description": "分组字段（例如 [\"deviceName\"]）；留空 = 不改",
+            "items": {
+              "type": "string"
+            }
+          },
+          "arrangement": {
+            "type": "object",
+            "description": "组内排列。横向（左右并排，名称在左、指标在右）= {\"mode\": \"FLOW\", \"direction\": \"HORIZONTAL\"}（或 {\"mode\": \"GRID\", \"columns\": 2}）；竖向（上下叠放）= {\"mode\": \"FLOW\", \"direction\": \"VERTICAL\"}；columns 1-12（GRID 时的列数）、gap 0-96 像素。留空 = 不改",
+            "additionalProperties": true
+          },
+          "children": {
+            "type": "array",
+            "description": "子模板的改法（可多项）；留空 = 不改",
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "description": "子模板序号（0 起）；不填 = 改所有同类型的子模板"
+                },
+                "type": {
+                  "type": "string",
+                  "description": "子模板类型：text（文字）或 metric_card（指标卡）",
+                  "enum": [
+                    "text",
+                    "metric_card"
+                  ],
+                  "default": ""
+                },
+                "title": {
+                  "type": "string",
+                  "description": "子模板标题（区域名）；留空 = 不改",
+                  "default": ""
+                },
+                "text": {
+                  "type": "string",
+                  "description": "文字子模板的完整正文；留空 = 不改",
+                  "default": ""
+                },
+                "prefix": {
+                  "type": "string",
+                  "description": "文字子模板正文的前缀（加在现有正文前面）",
+                  "default": ""
+                },
+                "label": {
+                  "type": "string",
+                  "description": "指标卡的指标名称；留空 = 不改",
+                  "default": ""
+                },
+                "fieldRef": {
+                  "type": "string",
+                  "description": "指标卡绑定的字段；留空 = 不改",
+                  "default": ""
+                },
+                "unit": {
+                  "type": "string",
+                  "description": "指标卡的单位；留空 = 不改",
+                  "default": ""
+                },
+                "precision": {
+                  "type": "integer",
+                  "description": "指标卡的小数位；不填 = 不改"
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_arrangement",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=empty_repeater_template",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=out_of_range",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_repeater_child_type",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_REPEATER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_REPEATER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/layout_component.py::_set_repeater"
+      }
+    },
+    {
+      "id": "SET_TIMELINE",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**时间线区块（TIMELINE）**绑定的字段：事件时间、事件标签、事件分类。时间按类型与时区排序，标签与分类可切换。用户说「时间线」「事件标签换成…」「事件分类」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_TIMELINE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_TIMELINE 的参数对象。",
+        "properties": {
+          "timeFieldRef": {
+            "type": "string",
+            "description": "事件时间字段；留空 = 不改",
+            "default": ""
+          },
+          "labelFieldRef": {
+            "type": "string",
+            "description": "事件标签字段；留空 = 不改",
+            "default": ""
+          },
+          "categoryFieldRef": {
+            "type": "string",
+            "description": "事件分类字段；留空 = 不改",
+            "default": ""
+          },
+          "clearCategory": {
+            "type": "boolean",
+            "description": "是否清空事件分类字段",
+            "default": false
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_TIMELINE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_TIMELINE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/layout_component.py::_set_timeline"
+      }
+    },
+    {
+      "id": "SET_MATRIX",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**矩阵区块（MATRIX）**：行维度字段、列维度字段、值字段、值的显示格式，以及行列对调。用户说「矩阵」「行列对调」「行显示什么列显示什么」「矩阵保留几位小数」时用这一项 —— 区域级的 SET_FORMAT 改不到矩阵的值格式（矩阵的格式在组件上）。**行列对调只说一次**：要么把 rowFieldRef 与 columnFieldRef 互换，要么把 swapAxes 置 true；两个同时用等于对调两次（页面看着没变化）。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_MATRIX\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_MATRIX 的参数对象。",
+        "properties": {
+          "rowFieldRef": {
+            "type": "string",
+            "description": "行维度字段；留空 = 不改",
+            "default": ""
+          },
+          "columnFieldRef": {
+            "type": "string",
+            "description": "列维度字段；留空 = 不改",
+            "default": ""
+          },
+          "valueFieldRef": {
+            "type": "string",
+            "description": "值字段；留空 = 不改",
+            "default": ""
+          },
+          "format": {
+            "type": "object",
+            "description": "值格式：{\"kind\": \"NUMBER\", \"precision\": 1, \"unitLabel\": \"kWh\"}",
+            "additionalProperties": true
+          },
+          "swapAxes": {
+            "type": "boolean",
+            "description": "是否把行列对调（行与列互换，数值跟着位置走）",
+            "default": false
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_matrix_axes",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_MATRIX\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_MATRIX\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/layout_component.py::_set_matrix"
+      }
+    },
+    {
+      "id": "SET_PIVOT_TABLE",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**透视表区块（PIVOT_TABLE）**：行维度、列维度、值字段、每个值字段各自的显示格式，以及行/列总计开关（总计来自后台已绑定的汇总结果，不是把明细重新求和）。用户说「透视表」「打开行总计」「关闭列总计」「透视表保留几位小数」时用这一项 —— 区域级的 SET_FORMAT 改不到透视表各值字段的格式（格式在组件上）。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_PIVOT_TABLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_PIVOT_TABLE 的参数对象。",
+        "properties": {
+          "rowDimensions": {
+            "type": "array",
+            "description": "行维度字段；留空 = 不改",
+            "items": {
+              "type": "string"
+            }
+          },
+          "columnDimensions": {
+            "type": "array",
+            "description": "列维度字段；留空 = 不改",
+            "items": {
+              "type": "string"
+            }
+          },
+          "valueFields": {
+            "type": "array",
+            "description": "值字段；留空 = 不改",
+            "items": {
+              "type": "string"
+            }
+          },
+          "formats": {
+            "type": "object",
+            "description": "每个值字段一份格式：{\"字段名\": {\"kind\", \"precision\", \"unitLabel\"}}",
+            "additionalProperties": true
+          },
+          "showRowTotals": {
+            "type": "boolean",
+            "description": "是否显示行总计；不填 = 不改"
+          },
+          "showColumnTotals": {
+            "type": "boolean",
+            "description": "是否显示列总计；不填 = 不改"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=totals_binding_missing",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_PIVOT_TABLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_PIVOT_TABLE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/layout_component.py::_set_pivot_table"
+      }
+    },
+    {
+      "id": "ADD_METRICS",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "往一张已有卡片追加一个或多个指标，**原有指标保留**。目录外指标不拒绝：服务端按通用模拟能力出数并标注「口径待确认」；用户明确说「先占位 / 只显示名称」才用 placeholder_only。一次追加多个是一次原子修改。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"ADD_METRICS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "ADD_METRICS 的参数对象。",
+        "properties": {
+          "addMetrics": {
+            "type": "array",
+            "description": "要追加的指标清单，每项：{label(必填), unit(可空=口径待确认), displayMode(simulated 默认 / placeholder_only 只占位), metricRef(目录内指标给), metricCandidate(目录外由服务端解析)}。",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"ADD_METRICS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"ADD_METRICS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/metric_membership.py::_exec_add_metrics"
+      }
+    },
+    {
+      "id": "DELETE_METRICS",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "从一张已有卡片删掉一个或多个指标实例（previewSpec.metrics 里的稳定身份定位，不按下标），**卡片本身保留**。一次删多个是一次原子修改。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"DELETE_METRICS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "DELETE_METRICS 的参数对象。",
+        "properties": {
+          "deleteMetrics": {
+            "type": "array",
+            "description": "要删除的指标实例清单，每项至少给 {label, metricKey}；目录外模拟指标同时给 simulatedId。卡片本身保留。",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"DELETE_METRICS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"DELETE_METRICS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/metric_membership.py::_exec_delete_metrics"
+      }
+    },
+    {
+      "id": "CHANGE_METRIC",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "把卡片的一列指标换成另一个指标：metricRef 给目录内指标；目录外指标给 metricIntent（用户原话），服务端解析候选。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"CHANGE_METRIC\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "CHANGE_METRIC 的参数对象。",
+        "properties": {
+          "metricRef": {
+            "type": "string",
+            "description": "目录内指标的引用",
+            "default": ""
+          },
+          "metricIntent": {
+            "type": "string",
+            "description": "目录外指标的用户原话（服务端解析候选）",
+            "default": ""
+          },
+          "metricCandidate": {
+            "type": "object",
+            "description": "目录外指标的服务端解析结果",
+            "additionalProperties": true
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"CHANGE_METRIC\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"CHANGE_METRIC\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/metric_membership.py::_exec_change_metric"
+      }
+    },
+    {
+      "id": "SET_DATA_SOURCE",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "换一张卡片的数据源（sourceRef）。换源并改粒度一起提出时，在 operations 里写两步（SET_DATA_SOURCE + SET_GRAIN），整批试做通过才生效。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_DATA_SOURCE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"sourceRef\": \"<sourceRef>\"}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_DATA_SOURCE 的参数对象。",
+        "properties": {
+          "sourceRef": {
+            "type": "string",
+            "description": "目标数据源引用"
+          }
+        },
+        "required": [
+          "sourceRef"
+        ]
+      },
+      "required": [
+        "sourceRef"
+      ],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_DATA_SOURCE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"sourceRef\": \"<sourceRef>\"}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_DATA_SOURCE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"sourceRef\": \"<sourceRef>\"}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/metric_membership.py::_exec_set_data_source"
+      }
+    },
+    {
+      "id": "ADD_SECTION_WITH_METRIC",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "新增一张卡片，同时把指标与数据源一次挂上（目录外指标走服务端解析，不拒绝；组件类型缺省按规则选型）。规则快路迁移专用，模型也可以用：一句「新增一张 XX 卡」就能落位。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"ADD_SECTION_WITH_METRIC\", \"params\": {\"sectionTitle\": \"<sectionTitle>\"}}。",
+      "params": {
+        "type": "object",
+        "description": "ADD_SECTION_WITH_METRIC 的参数对象。",
+        "properties": {
+          "sectionTitle": {
+            "type": "string",
+            "description": "新卡片标题（必填）"
+          },
+          "componentType": {
+            "type": "string",
+            "description": "组件类型（缺省按规则选型）",
+            "default": ""
+          },
+          "chartKind": {
+            "type": "string",
+            "description": "图表类型（CHART 时给）",
+            "default": ""
+          },
+          "sourceRef": {
+            "type": "string",
+            "description": "数据源引用",
+            "default": ""
+          },
+          "metricRef": {
+            "type": "string",
+            "description": "目录内指标引用",
+            "default": ""
+          },
+          "metricIntent": {
+            "type": "string",
+            "description": "目录外指标的用户原话",
+            "default": ""
+          },
+          "metricCandidate": {
+            "type": "object",
+            "description": "目录外指标的服务端解析结果",
+            "additionalProperties": true
+          },
+          "insertAfterRegionId": {
+            "type": "string",
+            "description": "插到这张卡片之后",
+            "default": ""
+          }
+        },
+        "required": [
+          "sectionTitle"
+        ]
+      },
+      "required": [
+        "sectionTitle"
+      ],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "不需要目标（自己新建区块 / 整批作用于草稿）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"ADD_SECTION_WITH_METRIC\", \"params\": {\"sectionTitle\": \"<sectionTitle>\"}}",
+        "最小结构示例（只给格式）：{\"op\": \"ADD_SECTION_WITH_METRIC\", \"params\": {\"sectionTitle\": \"<sectionTitle>\"}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/metric_membership.py::_exec_add_section_with_metric"
+      }
+    },
+    {
+      "id": "SET_PAGE_LAYOUT",
+      "group": "清单能力 / 设置布局",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**整份报表的默认打印版式**：纸张（A4 / A3 / LETTER / CUSTOM）、方向（纵向 / 横向）、四边页边距（毫米）、是否输出页码。用户说「打印用 A4」「改成横向」「页边距 20 毫米」「加页码」时用这一项。**没给的项不动**；它只改默认打印版式，不影响网页显示，某个格式单独要另一套版式时用 SET_OUTPUT_PROFILE。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_PAGE_LAYOUT\", \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_PAGE_LAYOUT 的参数对象。",
+        "properties": {
+          "paperSize": {
+            "type": "string",
+            "description": "纸张：A4 / A3 / LETTER / CUSTOM；留空 = 不改",
+            "enum": [
+              "A4",
+              "A3",
+              "LETTER",
+              "CUSTOM"
+            ],
+            "default": ""
+          },
+          "orientation": {
+            "type": "string",
+            "description": "方向：PORTRAIT（纵向）/ LANDSCAPE（横向）；留空 = 不改",
+            "enum": [
+              "PORTRAIT",
+              "LANDSCAPE"
+            ],
+            "default": ""
+          },
+          "marginTop": {
+            "type": "number",
+            "description": "上页边距（毫米）；不给 = 不改"
+          },
+          "marginRight": {
+            "type": "number",
+            "description": "右页边距（毫米）；不给 = 不改"
+          },
+          "marginBottom": {
+            "type": "number",
+            "description": "下页边距（毫米）；不给 = 不改"
+          },
+          "marginLeft": {
+            "type": "number",
+            "description": "左页边距（毫米）；不给 = 不改"
+          },
+          "paperWidth": {
+            "type": "number",
+            "description": "自定义纸张宽（毫米）；CUSTOM 时必填"
+          },
+          "paperHeight": {
+            "type": "number",
+            "description": "自定义纸张高（毫米）；CUSTOM 时必填"
+          },
+          "pageNumbering": {
+            "type": "boolean",
+            "description": "是否输出页码；不给 = 不改"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "不需要目标（自己新建区块 / 整批作用于草稿）",
+        "paperSize 取值域：A4、A3、LETTER、CUSTOM",
+        "orientation 取值域：PORTRAIT、LANDSCAPE",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_PAGE_LAYOUT\", \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_PAGE_LAYOUT\", \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/page_output.py::_set_page_layout"
+      }
+    },
+    {
+      "id": "SET_PRINT_PLACEMENT",
+      "group": "清单能力 / 设置布局",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**某个区块的打印排版**：打印槽位（页眉 / 正文 / 页脚）、重复方式（不重复 / 每页 / 首页 / 末页）、区域前分页、区域后分页、尽量整块留在同一页、允许跨页拆分。用户说「这一块前面分页」「这块别拆开」「这一块每页都出现」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_PRINT_PLACEMENT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_PRINT_PLACEMENT 的参数对象。",
+        "properties": {
+          "slot": {
+            "type": "string",
+            "description": "打印槽位：HEADER / BODY / FOOTER；留空 = 不改",
+            "enum": [
+              "HEADER",
+              "BODY",
+              "FOOTER"
+            ],
+            "default": ""
+          },
+          "repeat": {
+            "type": "string",
+            "description": "重复方式：NONE / EVERY_PAGE / FIRST_PAGE / LAST_PAGE；留空 = 不改",
+            "enum": [
+              "NONE",
+              "EVERY_PAGE",
+              "FIRST_PAGE",
+              "LAST_PAGE"
+            ],
+            "default": ""
+          },
+          "breakBefore": {
+            "type": "boolean",
+            "description": "区域前分页；不给 = 不改"
+          },
+          "breakAfter": {
+            "type": "boolean",
+            "description": "区域后分页；不给 = 不改"
+          },
+          "keepTogether": {
+            "type": "boolean",
+            "description": "尽量整块留在同一页；不给 = 不改"
+          },
+          "allowSplit": {
+            "type": "boolean",
+            "description": "允许跨页拆分；不给 = 不改"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "slot 取值域：HEADER、BODY、FOOTER",
+        "repeat 取值域：NONE、EVERY_PAGE、FIRST_PAGE、LAST_PAGE",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_PRINT_PLACEMENT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_PRINT_PLACEMENT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/page_output.py::_set_print_placement"
+      }
+    },
+    {
+      "id": "SET_PAGE_HEADER",
+      "group": "清单能力 / 设置布局",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**页眉区块（PAGE_HEADER）**：页眉标题、已登记的企业标识、重复方式。用户说「页眉改成…」「页眉加 logo」「页眉只在第一页」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_PAGE_HEADER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_PAGE_HEADER 的参数对象。",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "页眉标题；留空 = 不改",
+            "default": ""
+          },
+          "logoAssetRef": {
+            "type": "string",
+            "description": "已登记的企业标识资产；留空 = 不改",
+            "default": ""
+          },
+          "repeat": {
+            "type": "string",
+            "description": "重复方式；留空 = 不改",
+            "enum": [
+              "NONE",
+              "EVERY_PAGE",
+              "FIRST_PAGE",
+              "LAST_PAGE"
+            ],
+            "default": ""
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "repeat 取值域：NONE、EVERY_PAGE、FIRST_PAGE、LAST_PAGE",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_PAGE_HEADER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_PAGE_HEADER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/page_output.py::_set_page_header"
+      }
+    },
+    {
+      "id": "SET_PAGE_FOOTER",
+      "group": "清单能力 / 设置布局",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**页脚区块（PAGE_FOOTER）**：页脚内容、是否显示页码、重复方式。用户说「页脚改成…」「页脚带页码」「页脚只在最后一页」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_PAGE_FOOTER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_PAGE_FOOTER 的参数对象。",
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "页脚内容；留空 = 不改",
+            "default": ""
+          },
+          "showPageNumber": {
+            "type": "boolean",
+            "description": "是否显示页码；不给 = 不改"
+          },
+          "repeat": {
+            "type": "string",
+            "description": "重复方式；留空 = 不改",
+            "enum": [
+              "NONE",
+              "EVERY_PAGE",
+              "FIRST_PAGE",
+              "LAST_PAGE"
+            ],
+            "default": ""
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "repeat 取值域：NONE、EVERY_PAGE、FIRST_PAGE、LAST_PAGE",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_PAGE_FOOTER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_PAGE_FOOTER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/page_output.py::_set_page_footer"
+      }
+    },
+    {
+      "id": "SET_TOC",
+      "group": "清单能力 / 设置布局",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**目录区块（TOC）**：收录哪些章节（显式列区域 id，或按区域角色收）、排除哪些章节、是否显示页码。用户说「目录收录…」「目录不要列指标卡」时用这一项。**页码由分页结果算出，不需要（也不该）手写页码。** （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_TOC\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_TOC 的参数对象。",
+        "properties": {
+          "includedRegionIds": {
+            "type": "array",
+            "description": "显式登记为章节的区域 id；留空 = 不改",
+            "items": {
+              "type": "string"
+            }
+          },
+          "includedRoles": {
+            "type": "array",
+            "description": "按区域角色收录（DESCRIPTION / DETAIL …）；留空 = 不改",
+            "items": {
+              "type": "string"
+            }
+          },
+          "excludedRegionIds": {
+            "type": "array",
+            "description": "排除的区域 id；留空 = 不改",
+            "items": {
+              "type": "string"
+            }
+          },
+          "showPageNumbers": {
+            "type": "boolean",
+            "description": "是否显示页码；不给 = 不改"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_TOC\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_TOC\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/page_output.py::_set_toc"
+      }
+    },
+    {
+      "id": "SET_TABLE_EXPORT",
+      "group": "清单能力 / 设置布局",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**表格区块（TABLE）**的导出行为：导出时续页是否重复表头。用户说「长表跨页要重复表头」「导出不要重复表头」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_TABLE_EXPORT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_TABLE_EXPORT 的参数对象。",
+        "properties": {
+          "repeatHeadersOnExport": {
+            "type": "boolean",
+            "description": "导出时续页是否重复表头；不给 = 不改"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_TABLE_EXPORT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_TABLE_EXPORT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/page_output.py::_set_table_export"
+      }
+    },
+    {
+      "id": "SET_SHEET_PLACEMENT",
+      "group": "清单能力 / 设置布局",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**某个区块在 Excel 里的位置**：工作表名、起始行、起始列、预留行数与列数。**行列都是 1 基** —— 「B3」是 row=3、column=2。用户说「把明细放到『设备明细』的 B3」「概览表预留 12 行 8 列」时用这一项。定位**不改变网页顺序与打印版式**。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_SHEET_PLACEMENT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_SHEET_PLACEMENT 的参数对象。",
+        "properties": {
+          "sheetName": {
+            "type": "string",
+            "description": "工作表名；留空 = 不改",
+            "default": ""
+          },
+          "row": {
+            "type": "integer",
+            "description": "起始行（**1 基**：B3 是 3）；不给 = 不改"
+          },
+          "column": {
+            "type": "integer",
+            "description": "起始列（**1 基**：B3 是 2）；不给 = 不改"
+          },
+          "rowSpan": {
+            "type": "integer",
+            "description": "预留行数；不给 = 不改"
+          },
+          "columnSpan": {
+            "type": "integer",
+            "description": "预留列数；不给 = 不改"
+          },
+          "clear": {
+            "type": "boolean",
+            "description": "是否清除该区域的 Excel 定位",
+            "default": false
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_SHEET_PLACEMENT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_SHEET_PLACEMENT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/page_output.py::_set_sheet_placement"
+      }
+    },
+    {
+      "id": "SET_OUTPUT_PROFILE",
+      "group": "清单能力 / 设置布局",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**某个格式的输出配置**（HTML / PDF / XLSX / DOCX）：该输出自己的纸张与方向覆盖、页边距覆盖、是否打页码、遇到不支持的组件时是报错还是用登记过的静态降级、是否显式包含隐藏区域、文件名模板。用户说「PDF 改成横向」「这个输出不要隐藏区域」「文件名用某某」时用这一项。**输出覆盖不污染默认打印版式** —— 两套版式各算各的页码。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_OUTPUT_PROFILE\", \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_OUTPUT_PROFILE 的参数对象。",
+        "properties": {
+          "format": {
+            "type": "string",
+            "description": "输出格式：HTML / PDF / XLSX / DOCX；留空 = 不改",
+            "enum": [
+              "HTML",
+              "PDF",
+              "XLSX",
+              "DOCX"
+            ],
+            "default": ""
+          },
+          "pageOverridePaperSize": {
+            "type": "string",
+            "description": "该输出的纸张覆盖；留空 = 不改",
+            "enum": [
+              "A4",
+              "A3",
+              "LETTER",
+              "CUSTOM"
+            ],
+            "default": ""
+          },
+          "pageOverrideOrientation": {
+            "type": "string",
+            "description": "该输出的方向覆盖；留空 = 不改",
+            "enum": [
+              "PORTRAIT",
+              "LANDSCAPE"
+            ],
+            "default": ""
+          },
+          "pageOverrideMargin": {
+            "type": "number",
+            "description": "该输出的四边页边距覆盖（毫米）；不给 = 不改"
+          },
+          "pageOverridePageNumbering": {
+            "type": "boolean",
+            "description": "该输出是否打页码；不给 = 不改"
+          },
+          "unsupportedComponent": {
+            "type": "string",
+            "description": "遇到不支持的组件时：ERROR（报错）/ REGISTERED_STATIC_FALLBACK（登记过的静态降级）",
+            "enum": [
+              "ERROR",
+              "REGISTERED_STATIC_FALLBACK"
+            ],
+            "default": ""
+          },
+          "includeHiddenRegions": {
+            "type": "boolean",
+            "description": "是否显式包含隐藏区域；不给 = 不改"
+          },
+          "fileNameTemplate": {
+            "type": "string",
+            "description": "文件名模板；留空 = 不改",
+            "default": ""
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "不需要目标（自己新建区块 / 整批作用于草稿）",
+        "format 取值域：HTML、PDF、XLSX、DOCX",
+        "pageOverridePaperSize 取值域：A4、A3、LETTER、CUSTOM",
+        "pageOverrideOrientation 取值域：PORTRAIT、LANDSCAPE",
+        "unsupportedComponent 取值域：ERROR、REGISTERED_STATIC_FALLBACK",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_OUTPUT_PROFILE\", \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_OUTPUT_PROFILE\", \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/page_output.py::_set_output_profile"
+      }
+    },
+    {
+      "id": "SET_REPEATER_PAGE_BREAK",
+      "group": "清单能力 / 设置布局",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**重复区（REPEATER）**是否组间分页：每组从新的一页开始。用户说「每组单独一页」「组间不要分页」时用这一项。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_REPEATER_PAGE_BREAK\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_REPEATER_PAGE_BREAK 的参数对象。",
+        "properties": {
+          "pageBreakBetweenGroups": {
+            "type": "boolean",
+            "description": "每组之间是否分页",
+            "default": false
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_REPEATER_PAGE_BREAK\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_REPEATER_PAGE_BREAK\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/page_output.py::_set_repeater_page_break"
+      }
+    },
+    {
+      "id": "SET_PARAMETER",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "在报表里登记或修改**一个参数**：name（参数名）/ type（STRING / INTEGER / NUMBER / BOOLEAN / DATE / DATETIME / ENUM / MULTI_ENUM / OBJECT_SET）/ label（标签）/ required（必填）/ defaultValue（默认值）/ constraints（minimum / maximum / allowedValues / pattern / maxItems）/ optionSourceRef（已登记的动态选项来源）/ editable（是否允许在面板上改值，只读就不给改）。**改的是模板默认值**：运行值走面板的应用入口，不暗改这里。被引用的参数不能直接改型（会先拒绝）。**完整示例**：{'name': '耗电提醒阈值', 'type': 'NUMBER', 'label': '耗电提醒阈值', 'required': True, 'defaultValue': 3000, 'constraints': {'minimum': 0, 'maximum': 10000}}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_PARAMETER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"name\": \"<name>\"}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_PARAMETER 的参数对象。",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "参数名（报表内唯一引用它的键）"
+          },
+          "type": {
+            "type": "string",
+            "description": "参数类型：STRING / INTEGER / NUMBER / BOOLEAN / DATE / DATETIME / ENUM / MULTI_ENUM / OBJECT_SET",
+            "default": "NUMBER"
+          },
+          "label": {
+            "type": "string",
+            "description": "参数标签（给人看的名字）",
+            "default": ""
+          },
+          "required": {
+            "type": "boolean",
+            "description": "是否必填",
+            "default": false
+          },
+          "defaultValue": {
+            "type": "string",
+            "description": "模板默认值（字符串形式，服务端按 type 解析：数字写 '3000'、布尔写 'true'、多选写 'A,B'）"
+          },
+          "constraints": {
+            "type": "object",
+            "description": "参数约束：minimum / maximum / allowedValues / pattern / maxItems",
+            "additionalProperties": true
+          },
+          "optionSourceRef": {
+            "type": "string",
+            "description": "动态选项来源（必须是已登记的选项能力）",
+            "default": ""
+          },
+          "editable": {
+            "type": "boolean",
+            "description": "是否允许在面板上改值（只读就不给改）",
+            "default": true
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "required": [
+        "name"
+      ],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_PARAMETER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"name\": \"<name>\"}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_PARAMETER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"name\": \"<name>\"}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_parameter"
+      }
+    },
+    {
+      "id": "DELETE_PARAMETER",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "删除一个已登记的参数（给出 name）。**被引用的参数不能删** —— 会明确拒绝并列出引用位置，不会删掉一半留一半。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"DELETE_PARAMETER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"name\": \"<name>\"}}。",
+      "params": {
+        "type": "object",
+        "description": "DELETE_PARAMETER 的参数对象。",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "要删除的参数名"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "required": [
+        "name"
+      ],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"DELETE_PARAMETER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"name\": \"<name>\"}}",
+        "最小结构示例（只给格式）：{\"op\": \"DELETE_PARAMETER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"name\": \"<name>\"}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_delete_parameter"
+      }
+    },
+    {
+      "id": "SET_PARAMETER_PANEL",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "配置**参数面板**区域：parameterRefs（面板上展示哪些参数，为空表示全部已登记参数）/ targetRegionIds（参数作用的目标区域，为空表示整份报表）/ applyMode（ON_SUBMIT 点「应用」才生效 / ON_CHANGE 变化后自动应用）。**参数面板必须先登记参数**：引用没登记的参数会被拒绝。**完整示例**：{'parameterRefs': ['耗电提醒阈值'], 'targetRegionIds': ['region_device_ranking'], 'applyMode': 'ON_SUBMIT'}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_PARAMETER_PANEL\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_PARAMETER_PANEL 的参数对象。",
+        "properties": {
+          "parameterRefs": {
+            "type": "array",
+            "description": "面板上展示哪些参数（为空表示全部已登记参数）",
+            "items": {
+              "type": "string"
+            }
+          },
+          "targetRegionIds": {
+            "type": "array",
+            "description": "参数作用的目标区域（为空表示整份报表）",
+            "items": {
+              "type": "string"
+            }
+          },
+          "applyMode": {
+            "type": "string",
+            "description": "应用方式：ON_SUBMIT（点应用才生效）/ ON_CHANGE（变化后自动应用）",
+            "default": "ON_SUBMIT"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_PARAMETER_PANEL\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_PARAMETER_PANEL\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_parameter_panel"
+      }
+    },
+    {
+      "id": "SET_SCOPE",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**对象范围**：scope='REPORT' 改报表默认范围，scope='REGION' 改某个区域的覆盖。mode='NARROW' 收窄（selectors：不同字段之间 AND，同一字段值集合内 OR），mode='INHERIT' 恢复继承报表默认。**区域只能收窄默认范围，不能扩大** —— 扩大会明确拒绝。**完整示例**：{'scope': 'REGION', 'mode': 'NARROW', 'subjectRef': 'machine_room', 'selectors': {'deviceId': ['dev_001']}}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_SCOPE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_SCOPE 的参数对象。",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）",
+            "default": "REPORT"
+          },
+          "mode": {
+            "type": "string",
+            "description": "范围覆盖方式：INHERIT（继承报表默认）/ NARROW（收窄）",
+            "default": "NARROW"
+          },
+          "subjectRef": {
+            "type": "string",
+            "description": "业务对象类型（收窄时通常沿用默认）",
+            "default": ""
+          },
+          "selectors": {
+            "type": "object",
+            "description": "对象属性选择集（不同字段 AND，同字段内 OR）",
+            "additionalProperties": true
+          },
+          "includeDescendants": {
+            "type": "boolean",
+            "description": "是否包含层级子对象",
+            "default": false
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_SCOPE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_SCOPE\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_scope"
+      }
+    },
+    {
+      "id": "SET_TIME_WINDOW",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**统计窗口**：scope='REPORT' 改报表默认，scope='REGION' 改某个区域。mode='REPLACE' 换窗口，mode='INHERIT' 恢复继承。type='CALENDAR' 自然周期（unit DAY/WEEK/MONTH、offset 相对锚点、count 连续周期数：offset=-1 count=1 是昨天，offset=-7 count=7 是前七个完整自然日）；type='ROLLING' 固定时长滚动（rollingUnit SECOND/MINUTE/HOUR/DAY、amount 数量，DAY 是 24 小时，区别于自然日）；type='ABSOLUTE' 绝对窗口（start / end ISO 时间，**左闭右开**）。timezone 用 IANA 时区名（如 Asia/Shanghai）。**改报表默认时，跟着默认走的区域会自动跟着变**：声明值还等于旧默认的那些区域会改成继承 —— **不要**再逐个区域重复设一遍窗口。**完整示例**：{'scope': 'REGION', 'mode': 'REPLACE', 'type': 'CALENDAR', 'unit': 'DAY', 'offset': -7, 'count': 7, 'timezone': 'Asia/Shanghai'}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_TIME_WINDOW\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_TIME_WINDOW 的参数对象。",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）",
+            "default": "REPORT"
+          },
+          "mode": {
+            "type": "string",
+            "description": "窗口覆盖方式：INHERIT（继承）/ REPLACE（替换）",
+            "default": "REPLACE"
+          },
+          "type": {
+            "type": "string",
+            "description": "窗口类型：CALENDAR（自然周期）/ ROLLING（滚动）/ ABSOLUTE 或 FIXED_INTERVAL（绝对时间段，起止 ISO 时间）",
+            "default": "CALENDAR"
+          },
+          "timezone": {
+            "type": "string",
+            "description": "业务时区（IANA 名，如 Asia/Shanghai）",
+            "default": ""
+          },
+          "unit": {
+            "type": "string",
+            "description": "自然周期单位：DAY / WEEK / MONTH",
+            "default": "DAY"
+          },
+          "offset": {
+            "type": "integer",
+            "description": "自然周期偏移（-1 = 昨天）",
+            "default": -1
+          },
+          "count": {
+            "type": "integer",
+            "description": "连续自然周期数量",
+            "default": 1
+          },
+          "amount": {
+            "type": "integer",
+            "description": "滚动窗口的时长数量",
+            "default": 1
+          },
+          "rollingUnit": {
+            "type": "string",
+            "description": "滚动窗口单位：SECOND / MINUTE / HOUR / DAY",
+            "default": "DAY"
+          },
+          "start": {
+            "type": "string",
+            "description": "绝对窗口起点（ISO 时间）",
+            "default": ""
+          },
+          "end": {
+            "type": "string",
+            "description": "绝对窗口终点（ISO 时间，左闭右开）",
+            "default": ""
+          },
+          "anchorType": {
+            "type": "string",
+            "description": "事件锚点表达式类型：LITERAL / CONTEXT / PARAMETER / FIELD（EVENT_RELATIVE 时必填）",
+            "default": ""
+          },
+          "anchorValue": {
+            "type": "string",
+            "description": "事件锚点取值（LITERAL 是 ISO 时间；PARAMETER/FIELD 是键名）",
+            "default": ""
+          },
+          "beforeSeconds": {
+            "type": "integer",
+            "description": "事件相对窗口：锚点之前多少秒",
+            "minimum": 0,
+            "default": 0
+          },
+          "afterSeconds": {
+            "type": "integer",
+            "description": "事件相对窗口：锚点之后多少秒",
+            "minimum": 0,
+            "default": 0
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "beforeSeconds ≥ 0",
+        "afterSeconds ≥ 0",
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "beforeSeconds 取值范围：0 到 ∞",
+        "afterSeconds 取值范围：0 到 ∞",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_TIME_WINDOW\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_TIME_WINDOW\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_time_window"
+      }
+    },
+    {
+      "id": "SET_GRAIN",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**统计粒度**（区间内怎么分桶）：scope='REPORT' 改报表默认，scope='REGION' 改某个区域；mode='REPLACE' 换粒度，mode='INHERIT' 恢复继承。unit 取已接通的粒度：MINUTE / HOUR / DAY。**粒度会真的改变时间桶**，不只是改标题；不支持的粒度明确拒绝。**改报表默认时，跟着默认走的区域会自动跟着变**（声明值还等于旧默认的那些区域会改成继承）—— **不要**再逐个区域重复设一遍粒度。**完整示例**：{'scope': 'REGION', 'mode': 'REPLACE', 'unit': 'DAY'}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_GRAIN\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_GRAIN 的参数对象。",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）",
+            "default": "REPORT"
+          },
+          "mode": {
+            "type": "string",
+            "description": "粒度覆盖方式：INHERIT（继承）/ REPLACE（替换）",
+            "default": "REPLACE"
+          },
+          "unit": {
+            "type": "string",
+            "description": "统计粒度：RAW / SECOND / MINUTE / HOUR / DAY / WEEK / MONTH / QUARTER / YEAR（九种已接通的粒度）",
+            "default": "DAY"
+          },
+          "step": {
+            "type": "integer",
+            "description": "粒度步长（>=1）：例如 MINUTE + step=15 = 按 15 分钟一桶。不填表示步长 1。"
+          },
+          "alignment": {
+            "type": "string",
+            "description": "桶对齐方式：CALENDAR（历法边界）/ WINDOW_START（从窗口起点对齐）。不填保持现有对齐（缺省 CALENDAR）。"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_GRAIN\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_GRAIN\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_grain"
+      }
+    },
+    {
+      "id": "SET_COMPARISON",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "给区域设置**比较周期**：kind 取 PREVIOUS_CALENDAR_PERIOD（前一个自然周期）/ PREVIOUS_WINDOW（前一个等长窗口）/ SAME_PERIOD_LAST_YEAR（去年同期，按自然日历边界对齐）/ CUSTOM（自定义 window）。alignment 取 CALENDAR_BOUNDARY（自然日历边界）/ SAME_ELAPSED_TIME（等时长）；cohort 取 SAME_OBJECT_SET（两期同一对象集合）/ PER_PERIOD_OBJECT_SET（各期各自的对象集合）。**完整示例**：{'kind': 'PREVIOUS_WINDOW', 'unit': 'DAY', 'alignment': 'CALENDAR_BOUNDARY', 'cohort': 'SAME_OBJECT_SET'}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_COMPARISON\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_COMPARISON 的参数对象。",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "比较窗口标识（同一区域内唯一）",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "description": "比较方式：PREVIOUS_CALENDAR_PERIOD（前一自然周期）/ PREVIOUS_WINDOW（前一个等长窗口）/ SAME_PERIOD_LAST_YEAR（去年同期）/ CUSTOM（自定义）",
+            "default": "PREVIOUS_WINDOW"
+          },
+          "unit": {
+            "type": "string",
+            "description": "自然周期比较单位：DAY / WEEK / MONTH",
+            "default": "DAY"
+          },
+          "offset": {
+            "type": "integer",
+            "description": "相对当前窗口起点的周期偏移",
+            "default": -1
+          },
+          "alignment": {
+            "type": "string",
+            "description": "边界对齐：CALENDAR_BOUNDARY（自然日历边界）/ SAME_ELAPSED_TIME（等时长）",
+            "default": "CALENDAR_BOUNDARY"
+          },
+          "cohort": {
+            "type": "string",
+            "description": "两期对象口径：SAME_OBJECT_SET（同一对象集合）/ PER_PERIOD_OBJECT_SET（各期各自）",
+            "default": "SAME_OBJECT_SET"
+          },
+          "window": {
+            "type": "object",
+            "description": "自定义比较窗口（kind=CUSTOM 时必填）",
+            "additionalProperties": true
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_COMPARISON\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_COMPARISON\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_comparison"
+      }
+    },
+    {
+      "id": "CLEAR_COMPARISON",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "清除区域的比较周期（给出 id 清一条，不给 id 清全部）。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"CLEAR_COMPARISON\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "CLEAR_COMPARISON 的参数对象。",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "要清除的比较窗口标识（为空表示全部）",
+            "default": ""
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"CLEAR_COMPARISON\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"CLEAR_COMPARISON\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_clear_comparison"
+      }
+    },
+    {
+      "id": "SET_FILTER",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置**过滤条件**，layer 决定它在哪个阶段生效：PRE（原始数据过滤：取数前，参与统计的原始数据就被过滤，影响全量合计与其它继承区域）/ RESULT（计算结果过滤：计算之后按输出名过滤，形成该区域的最终输出）/ DISPLAY（展示过滤：只裁剪可见行，**不改变全量计算口径**）。scope='REPORT' 改报表默认（只支持 PRE），scope='REGION' 改某个区域。conditions 传空数组 = 清除这一层的过滤。**完整示例**：{'scope': 'REGION', 'layer': 'DISPLAY', 'conditions': [{'fieldRef': 'energyKwh', 'op': 'GT', 'values': [3000]}]}。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_FILTER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_FILTER 的参数对象。",
+        "properties": {
+          "layer": {
+            "type": "string",
+            "description": "过滤层：PRE（原始数据过滤，取数前）/ RESULT（计算结果过滤，计算后）/ DISPLAY（展示过滤，只裁剪可见行）",
+            "default": "DISPLAY"
+          },
+          "scope": {
+            "type": "string",
+            "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）",
+            "default": "REPORT"
+          },
+          "conditions": {
+            "type": "array",
+            "description": "过滤条件列表（传空数组 = 清除这一层的过滤）。条件形状：fieldRef（字段）/ op（运算符）/ values（取值列表）；也接受协议形状 left/operator/operands，服务端会归一。**PRE 层的字段写取数前的源字段名**（本数据源是 deviceId / deviceName / deviceType / energyKwh / timestamp），不是表格列名 —— 写错字段名会被服务端拒绝（不会静默过滤掉全部数据）。",
+            "items": {
+              "type": "object"
+            }
+          },
+          "outputRef": {
+            "type": "string",
+            "description": "计算结果过滤作用的输出名（RESULT 层用）",
+            "default": "main"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_FILTER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_FILTER\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_filter"
+      }
+    },
+    {
+      "id": "SET_METRIC_SELECTION",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "把区域的一列（或主指标）**换成已有目录里的指标**：metricRef 取已登记的指标引用（可先用 list_metrics 看清单），columnId 指定列（为空表示区域主指标），label 给新列名（为空沿用目录名）。换完执行绑定与单位标签一起跟着换 —— 不虚构没登记的数据来源。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_METRIC_SELECTION\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_METRIC_SELECTION 的参数对象。",
+        "properties": {
+          "columnId": {
+            "type": "string",
+            "description": "要换的列（为空表示区域主指标）",
+            "default": ""
+          },
+          "metricRef": {
+            "type": "string",
+            "description": "已有目录里的指标引用",
+            "default": ""
+          },
+          "label": {
+            "type": "string",
+            "description": "新的列名（为空表示沿用目录里的名字）",
+            "default": ""
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_METRIC_SELECTION\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_METRIC_SELECTION\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_metric_selection"
+      }
+    },
+    {
+      "id": "SET_UNIT_CONVERT",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "给区域设置**已有单位转换能力**：fromUnit（原单位）/ toUnit（目标单位）/ precision（保留小数位）/ columnId（作用到哪一列，为空表示区域主指标）。**数值会真的换算**（1000 kWh = 1 MWh），不是只改单位标签；没登记的换算明确拒绝。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_UNIT_CONVERT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_UNIT_CONVERT 的参数对象。",
+        "properties": {
+          "fromUnit": {
+            "type": "string",
+            "description": "原单位（必须是已登记的换算）",
+            "default": ""
+          },
+          "toUnit": {
+            "type": "string",
+            "description": "目标单位（必须是已登记的换算）",
+            "default": ""
+          },
+          "precision": {
+            "type": "integer",
+            "description": "换算后保留的小数位"
+          },
+          "columnId": {
+            "type": "string",
+            "description": "作用到哪一列（为空表示区域主指标）",
+            "default": ""
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_UNIT_CONVERT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_UNIT_CONVERT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_unit_convert"
+      }
+    },
+    {
+      "id": "CLEAR_UNIT_CONVERT",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "清除区域已设置的单位转换，恢复原单位与原数值。本区域本来就没有转换时明确拒绝。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"CLEAR_UNIT_CONVERT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "CLEAR_UNIT_CONVERT 的参数对象。",
+        "properties": {}
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"CLEAR_UNIT_CONVERT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"CLEAR_UNIT_CONVERT\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_clear_unit_convert"
+      }
+    },
+    {
+      "id": "SET_FORMULA",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "给区域设置**受控公式**：expression（受限表达式：字段 / 数字 / 已登记函数 / 四则运算）/ outputField（结果落到哪一列）。**不 eval 用户代码**：函数走白名单（abs / round / min / max / floor / ceil / safe_divide），字段必须在当前区域已声明。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_FORMULA\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"expression\": \"<expression>\", \"outputField\": \"<outputField>\"}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_FORMULA 的参数对象。",
+        "properties": {
+          "expression": {
+            "type": "string",
+            "description": "受限表达式（字段 / 数字 / 已登记函数 / 四则运算）"
+          },
+          "outputField": {
+            "type": "string",
+            "description": "公式结果落到哪一列"
+          },
+          "columnId": {
+            "type": "string",
+            "description": "结果列绑到哪一列（为空表示新建列）",
+            "default": ""
+          }
+        },
+        "required": [
+          "expression",
+          "outputField"
+        ]
+      },
+      "required": [
+        "expression",
+        "outputField"
+      ],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_FORMULA\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"expression\": \"<expression>\", \"outputField\": \"<outputField>\"}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_FORMULA\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"expression\": \"<expression>\", \"outputField\": \"<outputField>\"}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_formula"
+      }
+    },
+    {
+      "id": "SET_QUALITY_POLICY",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置区域的**质量策略**：missing（缺失值：KEEP_NULL / DROP_ROW / FILL_ZERO / FILL_LAST）/ duplicates（重复：KEEP_FIRST / KEEP_LAST / DROP_DUPLICATE）/ invalid（非法值：KEEP / DROP_ROW / SET_NULL）/ failurePolicy（质量失败：CONTINUE / FAIL_REGION）/ coverageThreshold（覆盖率阈值 0~1）/ maxFillGap（最大填补间隔）。**策略在执行端落实** —— 不是只保存一个字段。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_QUALITY_POLICY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_QUALITY_POLICY 的参数对象。",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "作用对象：REGION（某个区域）/ REPORT（报表默认）",
+            "default": "REGION"
+          },
+          "missing": {
+            "type": "string",
+            "description": "缺失值处理：KEEP_NULL / DROP_ROW / FILL_ZERO / FILL_LAST",
+            "default": "KEEP_NULL"
+          },
+          "duplicates": {
+            "type": "string",
+            "description": "重复处理：KEEP_FIRST / KEEP_LAST / DROP_DUPLICATE",
+            "default": "KEEP_FIRST"
+          },
+          "invalid": {
+            "type": "string",
+            "description": "非法值处理：KEEP / DROP_ROW / SET_NULL",
+            "default": "KEEP"
+          },
+          "failurePolicy": {
+            "type": "string",
+            "description": "质量失败策略：CONTINUE / FAIL_REGION",
+            "default": "CONTINUE"
+          },
+          "coverageThreshold": {
+            "type": "number",
+            "description": "覆盖率阈值（0 到 1）"
+          },
+          "maxFillGap": {
+            "type": "integer",
+            "description": "最大填补间隔"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_QUALITY_POLICY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_QUALITY_POLICY\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_quality_policy"
+      }
+    },
+    {
+      "id": "SET_COMPUTATION_DEFAULTS",
+      "group": "清单能力 / 设置统计与展示",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "设置区域的**计算策略**：divisionByZero（除零：RETURN_NULL / RETURN_ZERO / ERROR）/ missingMerge（缺失合并：KEEP_NULL / SUM_AS_ZERO / AVERAGE_IGNORED）/ rounding（舍入：HALF_UP / HALF_EVEN / TRUNCATE / CEILING / FLOOR）。**除零返回 null 时不会伪造 0**。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_COMPUTATION_DEFAULTS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_COMPUTATION_DEFAULTS 的参数对象。",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "作用对象：REGION（某个区域）/ REPORT（报表默认）",
+            "default": "REGION"
+          },
+          "divisionByZero": {
+            "type": "string",
+            "description": "除零处理：RETURN_NULL / RETURN_ZERO / ERROR",
+            "default": "RETURN_NULL"
+          },
+          "missingMerge": {
+            "type": "string",
+            "description": "缺失合并：KEEP_NULL / SUM_AS_ZERO / AVERAGE_IGNORED",
+            "default": "KEEP_NULL"
+          },
+          "rounding": {
+            "type": "string",
+            "description": "舍入方式：HALF_UP / HALF_EVEN / TRUNCATE / CEILING / FLOOR",
+            "default": "HALF_UP"
+          }
+        }
+      },
+      "required": [],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（带 step / op / target / constraint / reason）",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_COMPUTATION_DEFAULTS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_COMPUTATION_DEFAULTS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/parameter_config.py::_set_computation_defaults"
+      }
+    },
+    {
+      "id": "SET_REGION_NAME",
+      "group": "清单能力 / 新增与删除区块",
+      "entryType": "operation",
+      "status": "available",
+      "purpose": "改一张卡片的显示名称：region.name、component.title，以及与旧标题一致的专用标题字段（如地图 mapTitle）一起同步。**整份报表的名称**不在本能力：走 SET_PRESENTATION → SET_METADATA。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_REGION_NAME\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"newName\": \"<newName>\"}}。",
+      "params": {
+        "type": "object",
+        "description": "SET_REGION_NAME 的参数对象。",
+        "properties": {
+          "newName": {
+            "type": "string",
+            "description": "新的卡片名称（必填，非空）"
+          }
+        },
+        "required": [
+          "newName"
+        ]
+      },
+      "required": [
+        "newName"
+      ],
+      "targetSpec": "每一步各自带 target：target.regionId 指向草稿里已有区块，target.ref 指向本次新增区块（ADD_SECTION 的 params.ref 起名）。",
+      "resultSpec": "CapabilityOutcome：ok / message / detail（含 regionId、title、chartKind）；试做失败时返回具体错误（哪一步、哪个目标、哪条约束、为什么，外加字段路径、收到的类型、要求的类型、该填在哪、最小示例）",
+      "states": [
+        "WAITING_USER_CONFIRM",
+        "USER_EDITING_TEMPLATE"
+      ],
+      "readOnly": false,
+      "sideEffects": "只改**服务端草稿的隔离副本**；试做通过并由用户接受后，才在正式事务里写入草稿（版本 +1）。",
+      "errors": [
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_target",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=missing_new_name",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_region",
+        "参数不合法 → reason=invalid_params，不执行",
+        "目标引用不认识 → reason=unknown_ref / missing_target / unknown_region"
+      ],
+      "limits": [
+        "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）",
+        "提交位置：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}",
+        "包装要求：{\"op\": \"SET_REGION_NAME\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"newName\": \"<newName>\"}}",
+        "最小结构示例（只给格式）：{\"op\": \"SET_REGION_NAME\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {\"newName\": \"<newName>\"}}"
+      ],
+      "code": {
+        "registration": "app/services/edit_capabilities/base.py::register",
+        "dispatch": "app/tools/submit_edit_plan_tool.py::run",
+        "validation": "app/services/edit_capabilities/base.py::validate_params",
+        "execution": "app/services/edit_capabilities/region_meta.py::_set_region_name"
+      }
+    },
+    {
       "id": "SET_TABLE_COLUMNS",
       "group": "清单能力 / 设置统计与展示",
       "entryType": "operation",
       "status": "available",
-      "purpose": "设置表格的**列清单**（完整清单：给了就是全部，顺序即显示顺序）。每一项形如 {\"id\": \"col_1\", \"label\": \"机房名称\", \"fieldRef\": \"roomName\", \"format\": {\"kind\": \"TEXT\"}, \"width\": {\"value\": 120, \"unit\": \"PX\"}, \"style\": {\"textAlign\": \"LEFT\"}, \"headerPath\": [\"能耗\", \"总量\"]}；给了 id 就是改这一列（id 必须已存在），不给 id 就是新增一列。标题（label）与取值字段（fieldRef）**互相独立**；清单里没有的列**不再显示**，但源字段、输出与指标一个都不删。**只改其中几列时，清单里其余列的相对顺序要照抄当前表格的顺序**（先按 get_current_region 给的顺序列出，再改你要改的那几项）—— **不要按 id 重排**：清单顺序就是显示顺序，按 id 排会把用户刚放好的列挪走。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_TABLE_COLUMNS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
+      "purpose": "设置表格的**列清单**（完整清单：给了就是全部，顺序即显示顺序）。每一项形如 {\"id\": \"col_1\", \"label\": \"机房名称\", \"fieldRef\": \"roomName\", \"format\": {\"kind\": \"TEXT\"}, \"width\": {\"value\": 120, \"unit\": \"PX\"}, \"style\": {\"textAlign\": \"LEFT\"}, \"headerPath\": [\"能耗\", \"总量\"]}；给了 id 就是改这一列（id 必须已存在），不给 id 就是新增一列。标题（label）与取值字段（fieldRef）**互相独立**；清单里没有的列**不再显示**，但源字段、输出与指标一个都不删。**只改其中几列时，清单里其余列的相对顺序要照抄当前表格的顺序**（先按 get_current_region 给的顺序列出，再改你要改的那几项）—— **不要按 id 重排**：清单顺序就是显示顺序，按 id 排会把用户刚放好的列挪走。**本能力改的是列的固定属性**（标题、取值字段、格式、宽度、对齐），**不看数据**；用户说「当耗电量大于500时把这一格标红」「按规则/优先级变色」这类**按数据值决定样式**的要求，用 SET_CONDITIONAL_STYLE（target=CELL），不要用本能力。 （**操作清单里的能力，不是独立 Tool**：模型在 submit_edit_plan 的 operations 里给出 op + target + params，由后端在草稿副本上执行。）**提交位置**：submit_edit_plan 的 operations 里直接给一项 {\"op\": \"<能力名>\", \"target\": {...}, \"params\": {...}}。**包装要求**：{\"op\": \"SET_TABLE_COLUMNS\", \"target\": {\"regionId\": \"<regionId>\"}, \"params\": {}}。",
       "params": {
         "type": "object",
         "description": "SET_TABLE_COLUMNS 的参数对象。",
@@ -9024,17 +15068,17 @@
                 "format": {
                   "type": "object",
                   "description": "这一列的显示格式（可选；不给则沿用原格式）",
-                  "additionalProperties": false
+                  "additionalProperties": true
                 },
                 "width": {
                   "type": "object",
                   "description": "列宽 {\"value\": 120, \"unit\": \"PX\"}（可选）",
-                  "additionalProperties": false
+                  "additionalProperties": true
                 },
                 "style": {
                   "type": "object",
                   "description": "这一列的样式（可选；只认受控的外观键）",
-                  "additionalProperties": false
+                  "additionalProperties": true
                 },
                 "headerPath": {
                   "type": "array",
@@ -9270,7 +15314,7 @@
           "bindings": {
             "type": "object",
             "description": "占位符 → 表达式：键是占位符名，值形如 {\"type\": \"FIELD\", \"fieldRef\": \"<字段名>\"}；给的项按名字合并进去，没给的保持原样。",
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "clearBindings": {
             "type": "boolean",
@@ -9340,7 +15384,7 @@
           "format": {
             "type": "object",
             "description": "指标的显示格式（空 = 不改）：kind / precision / unitLabel / thousandSeparator / dateTimePattern / nullText / roundingMode",
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "clearFormat": {
             "type": "boolean",
@@ -9416,7 +15460,7 @@
           "arrangement": {
             "type": "object",
             "description": "组内排版：{'mode': 'GRID'|'FLOW'|'ABSOLUTE', 'columns': 1..12, 'direction': 'VERTICAL'|'HORIZONTAL', 'gap': {'value': 0..96, 'unit': 'PX'|'PERCENT'}}",
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "create": {
             "type": "boolean",
@@ -9437,6 +15481,8 @@
       "errors": [
         "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=incompatible_component_type",
         "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=invalid_metric_item",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=metric_item_not_preservable",
+        "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=no_preservable_metrics",
         "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=unknown_metric_id",
         "能力失败抛 CapabilityError（step / op / target / constraint / reason），reason=incompatible_unit",
         "参数不合法 → reason=invalid_params，不执行",
@@ -18265,10 +24311,10 @@
       "group": "展示操作 / 受约束白名单",
       "entryType": "operation",
       "status": "available",
-      "purpose": "受约束的展示操作 COPY_REGION（**不是独立 Tool，也不是顶层能力**）：**复制**一张卡片：给 regionId 与 newRegionId（不能与现有 id 重复）。 必须放在 SET_PRESENTATION 的 params.operations 里（形如 {\"op\": \"COPY_REGION\", \"params\": {...}}），不能直接作为 submit_edit_plan.operations 的顶层项。",
+      "purpose": "受约束的展示操作 COPY_REGION（**不是独立 Tool，也不是顶层能力**）：**复制**一张卡片：给 regionId 与 newRegionId（不能与现有 id 重复）。\n\n``newName``：**用户要求给复制件起新名字时必填**（用户说「复制 X，\n新区域命名为 Y」时写 ``newName=\"Y\"``）—— 不写就沿用原名，\n用户要的那个新名字不会生效。 必须放在 SET_PRESENTATION 的 params.operations 里（形如 {\"op\": \"COPY_REGION\", \"params\": {...}}），不能直接作为 submit_edit_plan.operations 的顶层项。",
       "params": {
         "type": "object",
-        "description": "展示操作 COPY_REGION 的参数对象。必填：regionId、newRegionId。多出来的键会被拒绝。",
+        "description": "展示操作 COPY_REGION 的参数对象。必填：regionId、newRegionId。可选：newName。多出来的键会被拒绝。",
         "properties": {
           "regionId": {
             "type": "string",
@@ -18279,6 +24325,10 @@
             "type": "string",
             "description": "newRegionId（取值见展示服务的校验）",
             "x-reference": "新卡片使用的 id（不能与现有区块 id 重复）"
+          },
+          "newName": {
+            "type": "string",
+            "description": "newName（取值见展示服务的校验）"
           }
         },
         "additionalProperties": false,
@@ -19438,7 +25488,7 @@
   ],
   "counts": {
     "agent_tool": 20,
-    "operation": 37,
+    "operation": 86,
     "legacy_intent": 17
   },
   "contract": {
@@ -19465,6 +25515,7 @@
           "dimension",
           "categories",
           "unit",
+          "componentSpec",
           "replaceRegionId",
           "afterRegionId",
           "beforeRegionId",
@@ -19481,16 +25532,33 @@
             "name": "componentType",
             "type": "string",
             "required": false,
-            "description": "组件类型（TEXT / METRIC_CARD / TABLE / CHART）",
+            "description": "组件类型。可用：ANALYSIS / CHART / CONTAINER / DATA_QUALITY / DIAGRAM / DIVIDER / GANTT / IMAGE / LEGEND / MAP / MATRIX / METRIC_CARD / METRIC_GROUP / PAGE_BREAK / PAGE_FOOTER / PAGE_HEADER / PARAMETER_PANEL / PIVOT_TABLE / PLUGIN / REPEATER / SPACER / TABLE / TEXT / TIMELINE / TOC。其中 PAGE_HEADER / PAGE_FOOTER / TOC / PAGE_BREAK 是打印专属组件（页眉 / 页脚 / 目录 / 分页），不消费数据。",
             "enum": [
               "ANALYSIS",
               "CHART",
               "CONTAINER",
               "DATA_QUALITY",
+              "DIAGRAM",
+              "DIVIDER",
+              "GANTT",
+              "IMAGE",
+              "LEGEND",
+              "MAP",
+              "MATRIX",
               "METRIC_CARD",
               "METRIC_GROUP",
+              "PAGE_BREAK",
+              "PAGE_FOOTER",
+              "PAGE_HEADER",
+              "PARAMETER_PANEL",
+              "PIVOT_TABLE",
+              "PLUGIN",
+              "REPEATER",
+              "SPACER",
               "TABLE",
-              "TEXT"
+              "TEXT",
+              "TIMELINE",
+              "TOC"
             ]
           },
           {
@@ -19501,10 +25569,20 @@
             "enum": [
               "AREA",
               "BAR",
+              "BOXPLOT",
+              "BUBBLE",
+              "COMBO",
               "DONUT",
+              "GAUGE",
+              "HEATMAP",
+              "HISTOGRAM",
               "LINE",
               "PIE",
-              "STACKED_BAR"
+              "RADAR",
+              "SCATTER",
+              "STACKED_AREA",
+              "STACKED_BAR",
+              "WATERFALL"
             ]
           },
           {
@@ -19547,6 +25625,13 @@
             "required": false
           },
           {
+            "name": "componentSpec",
+            "type": "object",
+            "required": false,
+            "description": "新组件的定稿参数。只有 componentType 是 IMAGE / LEGEND / DIVIDER / SPACER / REPEATER / TIMELINE / MATRIX / PIVOT_TABLE / PAGE_HEADER / PAGE_FOOTER / TOC / PAGE_BREAK / MAP / GANTT / DIAGRAM / PLUGIN 时才用；键与取值域见能力目录里的字段说明。打印专属组件的键：PAGE_HEADER → {title, logoAssetRef}；PAGE_FOOTER → {content, showPageNumber}；TOC → {includedRegionIds, includedRoles, showPageNumbers}；PAGE_BREAK → {}。地图（MAP）的键：mapMode（POINT 点位图 / CHOROPLETH 分区着色，用户要分区着色时必填 CHOROPLETH）、mapAssetRef（底图，必须在登记表里，默认 china_provinces）、mapValueField（CHOROPLETH 必填：着色依据的数值字段，如 energyKwh）、mapTitle（显示标题）。甘特（GANTT）：ganttTimezone / ganttTaskField / ganttProgressField；关系图（DIAGRAM）：diagramForm（TOPOLOGY / FLOW / PROCESS）与 diagramLayout；插件（PLUGIN）：pluginRef / pluginVersion / pluginConfig。",
+            "freeForm": true
+          },
+          {
             "name": "replaceRegionId",
             "type": "string",
             "required": false
@@ -19570,8 +25655,8 @@
         "references": [],
         "limits": [
           "title 至少 1 个字符",
-          "componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、METRIC_CARD、METRIC_GROUP、TABLE、TEXT",
-          "chartKind 取值域：AREA、BAR、DONUT、LINE、PIE、STACKED_BAR",
+          "componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、DIAGRAM、DIVIDER、GANTT、IMAGE、LEGEND、MAP、MATRIX、METRIC_CARD、METRIC_GROUP、PAGE_BREAK、PAGE_FOOTER、PAGE_HEADER、PARAMETER_PANEL、PIVOT_TABLE、PLUGIN、REPEATER、SPACER、TABLE、TEXT、TIMELINE、TOC",
+          "chartKind 取值域：AREA、BAR、BOXPLOT、BUBBLE、COMBO、DONUT、GAUGE、HEATMAP、HISTOGRAM、LINE、PIE、RADAR、SCATTER、STACKED_AREA、STACKED_BAR、WATERFALL",
           "dimension 取值域：alertLevel、alertRegion、alertType",
           "不需要目标（自己新建区块 / 整批作用于草稿）",
           "新增的区块可用 params.ref 起稳定引用名，后续步骤用 target.ref 指它"
@@ -19631,10 +25716,27 @@
               "CHART",
               "CONTAINER",
               "DATA_QUALITY",
+              "DIAGRAM",
+              "DIVIDER",
+              "GANTT",
+              "IMAGE",
+              "LEGEND",
+              "MAP",
+              "MATRIX",
               "METRIC_CARD",
               "METRIC_GROUP",
+              "PAGE_BREAK",
+              "PAGE_FOOTER",
+              "PAGE_HEADER",
+              "PARAMETER_PANEL",
+              "PIVOT_TABLE",
+              "PLUGIN",
+              "REPEATER",
+              "SPACER",
               "TABLE",
-              "TEXT"
+              "TEXT",
+              "TIMELINE",
+              "TOC"
             ]
           },
           {
@@ -19645,17 +25747,27 @@
             "enum": [
               "AREA",
               "BAR",
+              "BOXPLOT",
+              "BUBBLE",
+              "COMBO",
               "DONUT",
+              "GAUGE",
+              "HEATMAP",
+              "HISTOGRAM",
               "LINE",
               "PIE",
-              "STACKED_BAR"
+              "RADAR",
+              "SCATTER",
+              "STACKED_AREA",
+              "STACKED_BAR",
+              "WATERFALL"
             ]
           }
         ],
         "references": [],
         "limits": [
-          "componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、METRIC_CARD、METRIC_GROUP、TABLE、TEXT",
-          "chartKind 取值域：AREA、BAR、DONUT、LINE、PIE、STACKED_BAR",
+          "componentType 取值域：ANALYSIS、CHART、CONTAINER、DATA_QUALITY、DIAGRAM、DIVIDER、GANTT、IMAGE、LEGEND、MAP、MATRIX、METRIC_CARD、METRIC_GROUP、PAGE_BREAK、PAGE_FOOTER、PAGE_HEADER、PARAMETER_PANEL、PIVOT_TABLE、PLUGIN、REPEATER、SPACER、TABLE、TEXT、TIMELINE、TOC",
+          "chartKind 取值域：AREA、BAR、BOXPLOT、BUBBLE、COMBO、DONUT、GAUGE、HEATMAP、HISTOGRAM、LINE、PIE、RADAR、SCATTER、STACKED_AREA、STACKED_BAR、WATERFALL",
           "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
         ],
         "available": true,
@@ -20002,17 +26114,27 @@
             "enum": [
               "AREA",
               "BAR",
+              "BOXPLOT",
+              "BUBBLE",
+              "COMBO",
               "DONUT",
+              "GAUGE",
+              "HEATMAP",
+              "HISTOGRAM",
               "LINE",
               "PIE",
-              "STACKED_BAR"
+              "RADAR",
+              "SCATTER",
+              "STACKED_AREA",
+              "STACKED_BAR",
+              "WATERFALL"
             ],
             "minLength": 1
           }
         ],
         "references": [],
         "limits": [
-          "chartKind 取值域：AREA、BAR、DONUT、LINE、PIE、STACKED_BAR",
+          "chartKind 取值域：AREA、BAR、BOXPLOT、BUBBLE、COMBO、DONUT、GAUGE、HEATMAP、HISTOGRAM、LINE、PIE、RADAR、SCATTER、STACKED_AREA、STACKED_BAR、WATERFALL",
           "chartKind 至少 1 个字符",
           "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
         ],
@@ -20237,6 +26359,2705 @@
             "type": "boolean",
             "required": false,
             "description": "是否先清空已有参考线（true = 清空后再应用 referenceLines）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_CONDITIONAL_STYLE",
+        "title": "设置条件样式",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_CONDITIONAL_STYLE",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "rule",
+          "position"
+        ],
+        "fields": [
+          {
+            "name": "rule",
+            "type": "object",
+            "required": false,
+            "description": "一条条件样式规则：{'id': '可选（改已有规则时给，给了但已存在=就地改）', 'name': '规则名（如「高耗电」）', 'target': 'REGION|ROW|CELL|POINT|SERIES', 'fieldRef': 'CELL/POINT/SERIES 必填（字段名或系列名）', 'condition': 条件表达式, 'priority': 0..1000, 'style': {'textColor': '#RRGGBB', 'backgroundColor': '#RRGGBB', ...}}。表格里的字段写**列的显示名或产品口径名**（如「设备耗电」或 'energyKwh'），服务端会解析成这一列的取值键。condition 形如 {'type': 'CONDITION', 'left': {'type': 'FIELD', 'fieldRef': 'energyKwh'}, 'operator': 'GT', 'operands': [{'type': 'LITERAL', 'value': 500}]}；多条件用 {'type': 'GROUP', 'logic': 'AND', 'conditions': [ ... ]}。比较的是**原始类型值**（不是显示串）：百分比字段的原始值是 0~1 的比率，「低于90%」要写 0.9。阈值先用 get_current_region 的 currentValues（raw）核对。",
+            "freeForm": true
+          },
+          {
+            "name": "position",
+            "type": "string",
+            "required": false,
+            "description": "规则位置（可选）：''（默认追加到最后）、'BEFORE:<规则 id 或规则名>'（放到某条规则之前）、'AFTER:<规则 id 或规则名>'（放到某条规则之后）。同优先级时**后声明的赢**，所以位置会决定同属性冲突的结果。"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "REMOVE_CONDITIONAL_STYLE",
+        "title": "删除条件样式规则",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "REMOVE_CONDITIONAL_STYLE",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "ruleId",
+          "ruleName"
+        ],
+        "fields": [
+          {
+            "name": "ruleId",
+            "type": "string",
+            "required": false,
+            "description": "要删除的规则 id（与 ruleName 二选一）"
+          },
+          {
+            "name": "ruleName",
+            "type": "string",
+            "required": false,
+            "description": "要删除的规则名（与 ruleId 二选一）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "CLEAR_CONDITIONAL_STYLES",
+        "title": "清空条件样式",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "CLEAR_CONDITIONAL_STYLES",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [],
+        "fields": [],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_VISIBILITY",
+        "title": "设置条件显示",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_VISIBILITY",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "mode",
+          "stage",
+          "condition"
+        ],
+        "fields": [
+          {
+            "name": "mode",
+            "type": "string",
+            "required": false,
+            "description": "显示方式：ALWAYS（始终显示）/ CONDITIONAL（按条件显示）"
+          },
+          {
+            "name": "stage",
+            "type": "string",
+            "required": false,
+            "description": "条件求值阶段：BEFORE_DATA（取数前，只能用参数）/ AFTER_DATA（取数后，可以用结果字段）"
+          },
+          {
+            "name": "condition",
+            "type": "object",
+            "required": false,
+            "description": "条件（mode=CONDITIONAL 时必填）：{'type': 'CONDITION', 'left': <表达式>, 'operator': <运算符>, 'operands': [...]}或 {'type': 'GROUP', 'logic': 'AND', 'conditions': [...]}。表达式类型：LITERAL / FIELD / PARAMETER。",
+            "freeForm": true
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_RENDER_POLICY",
+        "title": "设置展示策略",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_RENDER_POLICY",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "onEmpty",
+          "onFailure",
+          "emptyText",
+          "showWindowLabel",
+          "showQualityBadge"
+        ],
+        "fields": [
+          {
+            "name": "onEmpty",
+            "type": "string",
+            "required": false,
+            "description": "无数据行为：SHOW_PLACEHOLDER（显示自定义说明）/ SHOW_EMPTY（保留空表）/ HIDE（隐藏）。**值为 0 不是无数据**，只有没有记录才算。"
+          },
+          {
+            "name": "onFailure",
+            "type": "string",
+            "required": false,
+            "description": "失败行为：SHOW_ERROR_PLACEHOLDER（该区域显示错误占位，其余区域照常）/ FAIL_REPORT（整份报表失败）"
+          },
+          {
+            "name": "emptyText",
+            "type": "string",
+            "required": false,
+            "description": "无数据说明（onEmpty=SHOW_PLACEHOLDER 时显示的文案）"
+          },
+          {
+            "name": "showWindowLabel",
+            "type": "boolean",
+            "required": false,
+            "description": "是否显示实际统计窗口标签（取不到就显示未知，不编一个窗口）"
+          },
+          {
+            "name": "showQualityBadge",
+            "type": "boolean",
+            "required": false,
+            "description": "是否显示质量标识"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_DATA_QUALITY_FIELDS",
+        "title": "设置数据质量展示项",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_DATA_QUALITY_FIELDS",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "fields",
+          "showDetails"
+        ],
+        "fields": [
+          {
+            "name": "fields",
+            "type": "array",
+            "required": false,
+            "description": "要展示的质量项清单：COVERAGE（覆盖率）/ MISSING（缺失）/ DUPLICATES（重复）/ INVALID（非法值）/ FRESHNESS（新鲜度）/ SOURCE_STATUS（来源状态）。**不传 = 不改**；传空数组 = 清空展示项。"
+          },
+          {
+            "name": "showDetails",
+            "type": "boolean",
+            "required": false,
+            "description": "是否显示质量详情（不传 = 不改）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_MAP_STYLE",
+        "title": "设置地图样式",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_MAP_STYLE",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "valueColors"
+        ],
+        "fields": [
+          {
+            "name": "valueColors",
+            "type": "array",
+            "required": false,
+            "description": "分区着色的数值色阶，从低到高（浅到深）。至少两个颜色，只接受十六进制写法（如 #eff6ff）。"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_GANTT_TASK_DISPLAY",
+        "title": "设置甘特任务显示名",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_GANTT_TASK_DISPLAY",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {
+            "taskNameTemplate": "<taskNameTemplate>"
+          }
+        },
+        "required": [
+          "taskNameTemplate"
+        ],
+        "optional": [],
+        "fields": [
+          {
+            "name": "taskNameTemplate",
+            "type": "string",
+            "required": true,
+            "description": "任务显示名称的模板，必须包含 {name} 占位符（例如「计划：{name}」）。只改显示名，任务 ID、起止、进度与依赖不动。"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_DIAGRAM_FORM",
+        "title": "设置关系图形式",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_DIAGRAM_FORM",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {
+            "form": "<form>"
+          }
+        },
+        "required": [
+          "form"
+        ],
+        "optional": [
+          "layout"
+        ],
+        "fields": [
+          {
+            "name": "form",
+            "type": "string",
+            "required": true,
+            "description": "关系图形式：TOPOLOGY / FLOW / PROCESS。"
+          },
+          {
+            "name": "layout",
+            "type": "string",
+            "required": false,
+            "description": "已登记的布局标识（如 topology_layered / flow_directed / process_grouped）。不填就沿用当前布局。"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_PLUGIN_CONFIG",
+        "title": "设置插件配置",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_PLUGIN_CONFIG",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {
+            "config": {}
+          }
+        },
+        "required": [
+          "config"
+        ],
+        "optional": [],
+        "fields": [
+          {
+            "name": "config",
+            "type": "object",
+            "required": true,
+            "description": "插件的配置对象（按该插件登记的参数 Schema 整体校验）。",
+            "freeForm": true
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_INTERACTION",
+        "title": "设置点击交互",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_INTERACTION",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "enabled",
+          "actionType",
+          "targetRef",
+          "bindings"
+        ],
+        "fields": [
+          {
+            "name": "enabled",
+            "type": "boolean",
+            "required": false,
+            "description": "交互开关。false = 关闭点击交互（配置保留，可再打开）。"
+          },
+          {
+            "name": "actionType",
+            "type": "string",
+            "required": false,
+            "description": "点击动作类型（FILTER_PARAMETER / DRILL_DOWN / REGISTERED_LINK）。不填表示不改动作类型。",
+            "enum": [
+              "DRILL_DOWN",
+              "FILTER_PARAMETER",
+              "REGISTERED_LINK"
+            ]
+          },
+          {
+            "name": "targetRef",
+            "type": "string",
+            "required": false,
+            "description": "动作目标：FILTER_PARAMETER 填**参数名**；DRILL_DOWN / REGISTERED_LINK 填**已登记的只读目标标识**。"
+          },
+          {
+            "name": "bindings",
+            "type": "object",
+            "required": false,
+            "description": "动作的受控参数绑定（协议 bindings）。",
+            "freeForm": true
+          }
+        ],
+        "references": [],
+        "limits": [
+          "actionType 取值域：DRILL_DOWN、FILTER_PARAMETER、REGISTERED_LINK",
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_IMAGE",
+        "title": "设置图片",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_IMAGE",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "assetRef",
+          "alt",
+          "fit",
+          "caption",
+          "clearCaption",
+          "width",
+          "height"
+        ],
+        "fields": [
+          {
+            "name": "assetRef",
+            "type": "string",
+            "required": false,
+            "description": "已登记的图片资产标识；留空 = 不改"
+          },
+          {
+            "name": "alt",
+            "type": "string",
+            "required": false,
+            "description": "替代文本（图片加载失败时显示它）；留空 = 不改"
+          },
+          {
+            "name": "fit",
+            "type": "string",
+            "required": false,
+            "description": "图片适配：CONTAIN（完整显示，可留边）或 COVER（填满，边缘裁切）；留空 = 不改",
+            "enum": [
+              "CONTAIN",
+              "COVER"
+            ]
+          },
+          {
+            "name": "caption",
+            "type": "string",
+            "required": false,
+            "description": "图注文本；留空 = 不改"
+          },
+          {
+            "name": "clearCaption",
+            "type": "boolean",
+            "required": false,
+            "description": "是否清空图注（true = 清掉 caption 后再应用 caption）"
+          },
+          {
+            "name": "width",
+            "type": "integer",
+            "required": false,
+            "description": "显示框宽度（像素）；不填 = 不改。范围 0–400"
+          },
+          {
+            "name": "height",
+            "type": "integer",
+            "required": false,
+            "description": "显示框高度（像素）；不填 = 不改。范围 0–400"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "fit 取值域：CONTAIN、COVER",
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_LEGEND",
+        "title": "设置独立图例",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_LEGEND",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "items",
+          "rename",
+          "recolor",
+          "reorder"
+        ],
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "required": false,
+            "description": "整组图例项（按给出的顺序落位）；留空 = 不改",
+            "items": [
+              {
+                "name": "label",
+                "type": "string",
+                "required": true,
+                "description": "图例名称",
+                "minLength": 1
+              },
+              {
+                "name": "color",
+                "type": "string",
+                "required": true,
+                "description": "色值（例如 #16a34a）",
+                "minLength": 1
+              },
+              {
+                "name": "symbolRef",
+                "type": "string",
+                "required": false,
+                "description": "已登记的符号标识；留空 = 不带符号"
+              }
+            ]
+          },
+          {
+            "name": "rename",
+            "type": "object",
+            "required": false,
+            "description": "单项改名：{\"原名称\": \"新名称\"}",
+            "freeForm": true
+          },
+          {
+            "name": "recolor",
+            "type": "object",
+            "required": false,
+            "description": "单项换色：{\"图例名称\": \"色值\"}",
+            "freeForm": true
+          },
+          {
+            "name": "reorder",
+            "type": "array",
+            "required": false,
+            "description": "新的顺序（按图例名称列出全部项）；留空 = 不改",
+            "itemsType": "string"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_DIVIDER",
+        "title": "设置分隔线",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_DIVIDER",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "orientation"
+        ],
+        "fields": [
+          {
+            "name": "orientation",
+            "type": "string",
+            "required": false,
+            "description": "方向：HORIZONTAL（水平）或 VERTICAL（垂直）；留空 = 不改",
+            "enum": [
+              "HORIZONTAL",
+              "VERTICAL"
+            ]
+          }
+        ],
+        "references": [],
+        "limits": [
+          "orientation 取值域：HORIZONTAL、VERTICAL",
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_SPACER",
+        "title": "设置留白",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_SPACER",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "size",
+          "unit"
+        ],
+        "fields": [
+          {
+            "name": "size",
+            "type": "integer",
+            "required": false,
+            "description": "留白尺寸（像素）；不填 = 不改。范围 0–400"
+          },
+          {
+            "name": "unit",
+            "type": "string",
+            "required": false,
+            "description": "尺寸单位",
+            "enum": [
+              "PX",
+              "PERCENT"
+            ]
+          }
+        ],
+        "references": [],
+        "limits": [
+          "unit 取值域：PX、PERCENT",
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_REPEATER",
+        "title": "设置重复区",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_REPEATER",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "groupFields",
+          "arrangement",
+          "children"
+        ],
+        "fields": [
+          {
+            "name": "groupFields",
+            "type": "array",
+            "required": false,
+            "description": "分组字段（例如 [\"deviceName\"]）；留空 = 不改",
+            "itemsType": "string"
+          },
+          {
+            "name": "arrangement",
+            "type": "object",
+            "required": false,
+            "description": "组内排列。横向（左右并排，名称在左、指标在右）= {\"mode\": \"FLOW\", \"direction\": \"HORIZONTAL\"}（或 {\"mode\": \"GRID\", \"columns\": 2}）；竖向（上下叠放）= {\"mode\": \"FLOW\", \"direction\": \"VERTICAL\"}；columns 1-12（GRID 时的列数）、gap 0-96 像素。留空 = 不改",
+            "freeForm": true
+          },
+          {
+            "name": "children",
+            "type": "array",
+            "required": false,
+            "description": "子模板的改法（可多项）；留空 = 不改",
+            "items": [
+              {
+                "name": "index",
+                "type": "integer",
+                "required": false,
+                "description": "子模板序号（0 起）；不填 = 改所有同类型的子模板"
+              },
+              {
+                "name": "type",
+                "type": "string",
+                "required": false,
+                "description": "子模板类型：text（文字）或 metric_card（指标卡）",
+                "enum": [
+                  "text",
+                  "metric_card"
+                ]
+              },
+              {
+                "name": "title",
+                "type": "string",
+                "required": false,
+                "description": "子模板标题（区域名）；留空 = 不改"
+              },
+              {
+                "name": "text",
+                "type": "string",
+                "required": false,
+                "description": "文字子模板的完整正文；留空 = 不改"
+              },
+              {
+                "name": "prefix",
+                "type": "string",
+                "required": false,
+                "description": "文字子模板正文的前缀（加在现有正文前面）"
+              },
+              {
+                "name": "label",
+                "type": "string",
+                "required": false,
+                "description": "指标卡的指标名称；留空 = 不改"
+              },
+              {
+                "name": "fieldRef",
+                "type": "string",
+                "required": false,
+                "description": "指标卡绑定的字段；留空 = 不改"
+              },
+              {
+                "name": "unit",
+                "type": "string",
+                "required": false,
+                "description": "指标卡的单位；留空 = 不改"
+              },
+              {
+                "name": "precision",
+                "type": "integer",
+                "required": false,
+                "description": "指标卡的小数位；不填 = 不改"
+              }
+            ]
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_TIMELINE",
+        "title": "设置时间线字段",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_TIMELINE",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "timeFieldRef",
+          "labelFieldRef",
+          "categoryFieldRef",
+          "clearCategory"
+        ],
+        "fields": [
+          {
+            "name": "timeFieldRef",
+            "type": "string",
+            "required": false,
+            "description": "事件时间字段；留空 = 不改"
+          },
+          {
+            "name": "labelFieldRef",
+            "type": "string",
+            "required": false,
+            "description": "事件标签字段；留空 = 不改"
+          },
+          {
+            "name": "categoryFieldRef",
+            "type": "string",
+            "required": false,
+            "description": "事件分类字段；留空 = 不改"
+          },
+          {
+            "name": "clearCategory",
+            "type": "boolean",
+            "required": false,
+            "description": "是否清空事件分类字段"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_MATRIX",
+        "title": "设置矩阵",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_MATRIX",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "rowFieldRef",
+          "columnFieldRef",
+          "valueFieldRef",
+          "format",
+          "swapAxes"
+        ],
+        "fields": [
+          {
+            "name": "rowFieldRef",
+            "type": "string",
+            "required": false,
+            "description": "行维度字段；留空 = 不改"
+          },
+          {
+            "name": "columnFieldRef",
+            "type": "string",
+            "required": false,
+            "description": "列维度字段；留空 = 不改"
+          },
+          {
+            "name": "valueFieldRef",
+            "type": "string",
+            "required": false,
+            "description": "值字段；留空 = 不改"
+          },
+          {
+            "name": "format",
+            "type": "object",
+            "required": false,
+            "description": "值格式：{\"kind\": \"NUMBER\", \"precision\": 1, \"unitLabel\": \"kWh\"}",
+            "freeForm": true
+          },
+          {
+            "name": "swapAxes",
+            "type": "boolean",
+            "required": false,
+            "description": "是否把行列对调（行与列互换，数值跟着位置走）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_PIVOT_TABLE",
+        "title": "设置透视表",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_PIVOT_TABLE",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "rowDimensions",
+          "columnDimensions",
+          "valueFields",
+          "formats",
+          "showRowTotals",
+          "showColumnTotals"
+        ],
+        "fields": [
+          {
+            "name": "rowDimensions",
+            "type": "array",
+            "required": false,
+            "description": "行维度字段；留空 = 不改",
+            "itemsType": "string"
+          },
+          {
+            "name": "columnDimensions",
+            "type": "array",
+            "required": false,
+            "description": "列维度字段；留空 = 不改",
+            "itemsType": "string"
+          },
+          {
+            "name": "valueFields",
+            "type": "array",
+            "required": false,
+            "description": "值字段；留空 = 不改",
+            "itemsType": "string"
+          },
+          {
+            "name": "formats",
+            "type": "object",
+            "required": false,
+            "description": "每个值字段一份格式：{\"字段名\": {\"kind\", \"precision\", \"unitLabel\"}}",
+            "freeForm": true
+          },
+          {
+            "name": "showRowTotals",
+            "type": "boolean",
+            "required": false,
+            "description": "是否显示行总计；不填 = 不改"
+          },
+          {
+            "name": "showColumnTotals",
+            "type": "boolean",
+            "required": false,
+            "description": "是否显示列总计；不填 = 不改"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "ADD_METRICS",
+        "title": "追加指标",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "ADD_METRICS",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "addMetrics"
+        ],
+        "fields": [
+          {
+            "name": "addMetrics",
+            "type": "array",
+            "required": false,
+            "description": "要追加的指标清单，每项：{label(必填), unit(可空=口径待确认), displayMode(simulated 默认 / placeholder_only 只占位), metricRef(目录内指标给), metricCandidate(目录外由服务端解析)}。",
+            "itemsType": "object"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "DELETE_METRICS",
+        "title": "删除指标",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "DELETE_METRICS",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "deleteMetrics"
+        ],
+        "fields": [
+          {
+            "name": "deleteMetrics",
+            "type": "array",
+            "required": false,
+            "description": "要删除的指标实例清单，每项至少给 {label, metricKey}；目录外模拟指标同时给 simulatedId。卡片本身保留。",
+            "itemsType": "object"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "CHANGE_METRIC",
+        "title": "替换指标",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "CHANGE_METRIC",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "metricRef",
+          "metricIntent",
+          "metricCandidate"
+        ],
+        "fields": [
+          {
+            "name": "metricRef",
+            "type": "string",
+            "required": false,
+            "description": "目录内指标的引用"
+          },
+          {
+            "name": "metricIntent",
+            "type": "string",
+            "required": false,
+            "description": "目录外指标的用户原话（服务端解析候选）"
+          },
+          {
+            "name": "metricCandidate",
+            "type": "object",
+            "required": false,
+            "description": "目录外指标的服务端解析结果",
+            "freeForm": true
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_DATA_SOURCE",
+        "title": "换数据源",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_DATA_SOURCE",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {
+            "sourceRef": "<sourceRef>"
+          }
+        },
+        "required": [
+          "sourceRef"
+        ],
+        "optional": [],
+        "fields": [
+          {
+            "name": "sourceRef",
+            "type": "string",
+            "required": true,
+            "description": "目标数据源引用"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "ADD_SECTION_WITH_METRIC",
+        "title": "新增卡片并挂指标",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "ADD_SECTION_WITH_METRIC",
+          "params": {
+            "sectionTitle": "<sectionTitle>"
+          }
+        },
+        "required": [
+          "sectionTitle"
+        ],
+        "optional": [
+          "componentType",
+          "chartKind",
+          "sourceRef",
+          "metricRef",
+          "metricIntent",
+          "metricCandidate",
+          "insertAfterRegionId"
+        ],
+        "fields": [
+          {
+            "name": "sectionTitle",
+            "type": "string",
+            "required": true,
+            "description": "新卡片标题（必填）"
+          },
+          {
+            "name": "componentType",
+            "type": "string",
+            "required": false,
+            "description": "组件类型（缺省按规则选型）"
+          },
+          {
+            "name": "chartKind",
+            "type": "string",
+            "required": false,
+            "description": "图表类型（CHART 时给）"
+          },
+          {
+            "name": "sourceRef",
+            "type": "string",
+            "required": false,
+            "description": "数据源引用"
+          },
+          {
+            "name": "metricRef",
+            "type": "string",
+            "required": false,
+            "description": "目录内指标引用"
+          },
+          {
+            "name": "metricIntent",
+            "type": "string",
+            "required": false,
+            "description": "目录外指标的用户原话"
+          },
+          {
+            "name": "metricCandidate",
+            "type": "object",
+            "required": false,
+            "description": "目录外指标的服务端解析结果",
+            "freeForm": true
+          },
+          {
+            "name": "insertAfterRegionId",
+            "type": "string",
+            "required": false,
+            "description": "插到这张卡片之后"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "不需要目标（自己新建区块 / 整批作用于草稿）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_PAGE_LAYOUT",
+        "title": "设置打印版式",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_PAGE_LAYOUT",
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "paperSize",
+          "orientation",
+          "marginTop",
+          "marginRight",
+          "marginBottom",
+          "marginLeft",
+          "paperWidth",
+          "paperHeight",
+          "pageNumbering"
+        ],
+        "fields": [
+          {
+            "name": "paperSize",
+            "type": "string",
+            "required": false,
+            "description": "纸张：A4 / A3 / LETTER / CUSTOM；留空 = 不改",
+            "enum": [
+              "A4",
+              "A3",
+              "LETTER",
+              "CUSTOM"
+            ]
+          },
+          {
+            "name": "orientation",
+            "type": "string",
+            "required": false,
+            "description": "方向：PORTRAIT（纵向）/ LANDSCAPE（横向）；留空 = 不改",
+            "enum": [
+              "PORTRAIT",
+              "LANDSCAPE"
+            ]
+          },
+          {
+            "name": "marginTop",
+            "type": "number",
+            "required": false,
+            "description": "上页边距（毫米）；不给 = 不改"
+          },
+          {
+            "name": "marginRight",
+            "type": "number",
+            "required": false,
+            "description": "右页边距（毫米）；不给 = 不改"
+          },
+          {
+            "name": "marginBottom",
+            "type": "number",
+            "required": false,
+            "description": "下页边距（毫米）；不给 = 不改"
+          },
+          {
+            "name": "marginLeft",
+            "type": "number",
+            "required": false,
+            "description": "左页边距（毫米）；不给 = 不改"
+          },
+          {
+            "name": "paperWidth",
+            "type": "number",
+            "required": false,
+            "description": "自定义纸张宽（毫米）；CUSTOM 时必填"
+          },
+          {
+            "name": "paperHeight",
+            "type": "number",
+            "required": false,
+            "description": "自定义纸张高（毫米）；CUSTOM 时必填"
+          },
+          {
+            "name": "pageNumbering",
+            "type": "boolean",
+            "required": false,
+            "description": "是否输出页码；不给 = 不改"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "paperSize 取值域：A4、A3、LETTER、CUSTOM",
+          "orientation 取值域：PORTRAIT、LANDSCAPE",
+          "不需要目标（自己新建区块 / 整批作用于草稿）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_PRINT_PLACEMENT",
+        "title": "设置打印排版",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_PRINT_PLACEMENT",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "slot",
+          "repeat",
+          "breakBefore",
+          "breakAfter",
+          "keepTogether",
+          "allowSplit"
+        ],
+        "fields": [
+          {
+            "name": "slot",
+            "type": "string",
+            "required": false,
+            "description": "打印槽位：HEADER / BODY / FOOTER；留空 = 不改",
+            "enum": [
+              "HEADER",
+              "BODY",
+              "FOOTER"
+            ]
+          },
+          {
+            "name": "repeat",
+            "type": "string",
+            "required": false,
+            "description": "重复方式：NONE / EVERY_PAGE / FIRST_PAGE / LAST_PAGE；留空 = 不改",
+            "enum": [
+              "NONE",
+              "EVERY_PAGE",
+              "FIRST_PAGE",
+              "LAST_PAGE"
+            ]
+          },
+          {
+            "name": "breakBefore",
+            "type": "boolean",
+            "required": false,
+            "description": "区域前分页；不给 = 不改"
+          },
+          {
+            "name": "breakAfter",
+            "type": "boolean",
+            "required": false,
+            "description": "区域后分页；不给 = 不改"
+          },
+          {
+            "name": "keepTogether",
+            "type": "boolean",
+            "required": false,
+            "description": "尽量整块留在同一页；不给 = 不改"
+          },
+          {
+            "name": "allowSplit",
+            "type": "boolean",
+            "required": false,
+            "description": "允许跨页拆分；不给 = 不改"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "slot 取值域：HEADER、BODY、FOOTER",
+          "repeat 取值域：NONE、EVERY_PAGE、FIRST_PAGE、LAST_PAGE",
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_PAGE_HEADER",
+        "title": "设置页眉",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_PAGE_HEADER",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "title",
+          "logoAssetRef",
+          "repeat"
+        ],
+        "fields": [
+          {
+            "name": "title",
+            "type": "string",
+            "required": false,
+            "description": "页眉标题；留空 = 不改"
+          },
+          {
+            "name": "logoAssetRef",
+            "type": "string",
+            "required": false,
+            "description": "已登记的企业标识资产；留空 = 不改"
+          },
+          {
+            "name": "repeat",
+            "type": "string",
+            "required": false,
+            "description": "重复方式；留空 = 不改",
+            "enum": [
+              "NONE",
+              "EVERY_PAGE",
+              "FIRST_PAGE",
+              "LAST_PAGE"
+            ]
+          }
+        ],
+        "references": [],
+        "limits": [
+          "repeat 取值域：NONE、EVERY_PAGE、FIRST_PAGE、LAST_PAGE",
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_PAGE_FOOTER",
+        "title": "设置页脚",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_PAGE_FOOTER",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "content",
+          "showPageNumber",
+          "repeat"
+        ],
+        "fields": [
+          {
+            "name": "content",
+            "type": "string",
+            "required": false,
+            "description": "页脚内容；留空 = 不改"
+          },
+          {
+            "name": "showPageNumber",
+            "type": "boolean",
+            "required": false,
+            "description": "是否显示页码；不给 = 不改"
+          },
+          {
+            "name": "repeat",
+            "type": "string",
+            "required": false,
+            "description": "重复方式；留空 = 不改",
+            "enum": [
+              "NONE",
+              "EVERY_PAGE",
+              "FIRST_PAGE",
+              "LAST_PAGE"
+            ]
+          }
+        ],
+        "references": [],
+        "limits": [
+          "repeat 取值域：NONE、EVERY_PAGE、FIRST_PAGE、LAST_PAGE",
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_TOC",
+        "title": "设置目录",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_TOC",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "includedRegionIds",
+          "includedRoles",
+          "excludedRegionIds",
+          "showPageNumbers"
+        ],
+        "fields": [
+          {
+            "name": "includedRegionIds",
+            "type": "array",
+            "required": false,
+            "description": "显式登记为章节的区域 id；留空 = 不改",
+            "itemsType": "string"
+          },
+          {
+            "name": "includedRoles",
+            "type": "array",
+            "required": false,
+            "description": "按区域角色收录（DESCRIPTION / DETAIL …）；留空 = 不改",
+            "itemsType": "string"
+          },
+          {
+            "name": "excludedRegionIds",
+            "type": "array",
+            "required": false,
+            "description": "排除的区域 id；留空 = 不改",
+            "itemsType": "string"
+          },
+          {
+            "name": "showPageNumbers",
+            "type": "boolean",
+            "required": false,
+            "description": "是否显示页码；不给 = 不改"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_TABLE_EXPORT",
+        "title": "设置表格导出行为",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_TABLE_EXPORT",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "repeatHeadersOnExport"
+        ],
+        "fields": [
+          {
+            "name": "repeatHeadersOnExport",
+            "type": "boolean",
+            "required": false,
+            "description": "导出时续页是否重复表头；不给 = 不改"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_SHEET_PLACEMENT",
+        "title": "设置 Excel 单元格定位",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_SHEET_PLACEMENT",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "sheetName",
+          "row",
+          "column",
+          "rowSpan",
+          "columnSpan",
+          "clear"
+        ],
+        "fields": [
+          {
+            "name": "sheetName",
+            "type": "string",
+            "required": false,
+            "description": "工作表名；留空 = 不改"
+          },
+          {
+            "name": "row",
+            "type": "integer",
+            "required": false,
+            "description": "起始行（**1 基**：B3 是 3）；不给 = 不改"
+          },
+          {
+            "name": "column",
+            "type": "integer",
+            "required": false,
+            "description": "起始列（**1 基**：B3 是 2）；不给 = 不改"
+          },
+          {
+            "name": "rowSpan",
+            "type": "integer",
+            "required": false,
+            "description": "预留行数；不给 = 不改"
+          },
+          {
+            "name": "columnSpan",
+            "type": "integer",
+            "required": false,
+            "description": "预留列数；不给 = 不改"
+          },
+          {
+            "name": "clear",
+            "type": "boolean",
+            "required": false,
+            "description": "是否清除该区域的 Excel 定位"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_OUTPUT_PROFILE",
+        "title": "设置输出配置",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_OUTPUT_PROFILE",
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "format",
+          "pageOverridePaperSize",
+          "pageOverrideOrientation",
+          "pageOverrideMargin",
+          "pageOverridePageNumbering",
+          "unsupportedComponent",
+          "includeHiddenRegions",
+          "fileNameTemplate"
+        ],
+        "fields": [
+          {
+            "name": "format",
+            "type": "string",
+            "required": false,
+            "description": "输出格式：HTML / PDF / XLSX / DOCX；留空 = 不改",
+            "enum": [
+              "HTML",
+              "PDF",
+              "XLSX",
+              "DOCX"
+            ]
+          },
+          {
+            "name": "pageOverridePaperSize",
+            "type": "string",
+            "required": false,
+            "description": "该输出的纸张覆盖；留空 = 不改",
+            "enum": [
+              "A4",
+              "A3",
+              "LETTER",
+              "CUSTOM"
+            ]
+          },
+          {
+            "name": "pageOverrideOrientation",
+            "type": "string",
+            "required": false,
+            "description": "该输出的方向覆盖；留空 = 不改",
+            "enum": [
+              "PORTRAIT",
+              "LANDSCAPE"
+            ]
+          },
+          {
+            "name": "pageOverrideMargin",
+            "type": "number",
+            "required": false,
+            "description": "该输出的四边页边距覆盖（毫米）；不给 = 不改"
+          },
+          {
+            "name": "pageOverridePageNumbering",
+            "type": "boolean",
+            "required": false,
+            "description": "该输出是否打页码；不给 = 不改"
+          },
+          {
+            "name": "unsupportedComponent",
+            "type": "string",
+            "required": false,
+            "description": "遇到不支持的组件时：ERROR（报错）/ REGISTERED_STATIC_FALLBACK（登记过的静态降级）",
+            "enum": [
+              "ERROR",
+              "REGISTERED_STATIC_FALLBACK"
+            ]
+          },
+          {
+            "name": "includeHiddenRegions",
+            "type": "boolean",
+            "required": false,
+            "description": "是否显式包含隐藏区域；不给 = 不改"
+          },
+          {
+            "name": "fileNameTemplate",
+            "type": "string",
+            "required": false,
+            "description": "文件名模板；留空 = 不改"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "format 取值域：HTML、PDF、XLSX、DOCX",
+          "pageOverridePaperSize 取值域：A4、A3、LETTER、CUSTOM",
+          "pageOverrideOrientation 取值域：PORTRAIT、LANDSCAPE",
+          "unsupportedComponent 取值域：ERROR、REGISTERED_STATIC_FALLBACK",
+          "不需要目标（自己新建区块 / 整批作用于草稿）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_REPEATER_PAGE_BREAK",
+        "title": "设置重复区组间分页",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_REPEATER_PAGE_BREAK",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "pageBreakBetweenGroups"
+        ],
+        "fields": [
+          {
+            "name": "pageBreakBetweenGroups",
+            "type": "boolean",
+            "required": false,
+            "description": "每组之间是否分页"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_PARAMETER",
+        "title": "登记参数",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_PARAMETER",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {
+            "name": "<name>"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "optional": [
+          "type",
+          "label",
+          "required",
+          "defaultValue",
+          "constraints",
+          "optionSourceRef",
+          "editable"
+        ],
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "required": true,
+            "description": "参数名（报表内唯一引用它的键）"
+          },
+          {
+            "name": "type",
+            "type": "string",
+            "required": false,
+            "description": "参数类型：STRING / INTEGER / NUMBER / BOOLEAN / DATE / DATETIME / ENUM / MULTI_ENUM / OBJECT_SET"
+          },
+          {
+            "name": "label",
+            "type": "string",
+            "required": false,
+            "description": "参数标签（给人看的名字）"
+          },
+          {
+            "name": "required",
+            "type": "boolean",
+            "required": false,
+            "description": "是否必填"
+          },
+          {
+            "name": "defaultValue",
+            "type": "string",
+            "required": false,
+            "description": "模板默认值（字符串形式，服务端按 type 解析：数字写 '3000'、布尔写 'true'、多选写 'A,B'）"
+          },
+          {
+            "name": "constraints",
+            "type": "object",
+            "required": false,
+            "description": "参数约束：minimum / maximum / allowedValues / pattern / maxItems",
+            "freeForm": true
+          },
+          {
+            "name": "optionSourceRef",
+            "type": "string",
+            "required": false,
+            "description": "动态选项来源（必须是已登记的选项能力）"
+          },
+          {
+            "name": "editable",
+            "type": "boolean",
+            "required": false,
+            "description": "是否允许在面板上改值（只读就不给改）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "DELETE_PARAMETER",
+        "title": "删除参数",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "DELETE_PARAMETER",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {
+            "name": "<name>"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "optional": [],
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "required": true,
+            "description": "要删除的参数名"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_PARAMETER_PANEL",
+        "title": "配置参数面板",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_PARAMETER_PANEL",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "parameterRefs",
+          "targetRegionIds",
+          "applyMode"
+        ],
+        "fields": [
+          {
+            "name": "parameterRefs",
+            "type": "array",
+            "required": false,
+            "description": "面板上展示哪些参数（为空表示全部已登记参数）",
+            "itemsType": "string"
+          },
+          {
+            "name": "targetRegionIds",
+            "type": "array",
+            "required": false,
+            "description": "参数作用的目标区域（为空表示整份报表）",
+            "itemsType": "string"
+          },
+          {
+            "name": "applyMode",
+            "type": "string",
+            "required": false,
+            "description": "应用方式：ON_SUBMIT（点应用才生效）/ ON_CHANGE（变化后自动应用）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_SCOPE",
+        "title": "设置对象范围",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_SCOPE",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "scope",
+          "mode",
+          "subjectRef",
+          "selectors",
+          "includeDescendants"
+        ],
+        "fields": [
+          {
+            "name": "scope",
+            "type": "string",
+            "required": false,
+            "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）"
+          },
+          {
+            "name": "mode",
+            "type": "string",
+            "required": false,
+            "description": "范围覆盖方式：INHERIT（继承报表默认）/ NARROW（收窄）"
+          },
+          {
+            "name": "subjectRef",
+            "type": "string",
+            "required": false,
+            "description": "业务对象类型（收窄时通常沿用默认）"
+          },
+          {
+            "name": "selectors",
+            "type": "object",
+            "required": false,
+            "description": "对象属性选择集（不同字段 AND，同字段内 OR）",
+            "freeForm": true
+          },
+          {
+            "name": "includeDescendants",
+            "type": "boolean",
+            "required": false,
+            "description": "是否包含层级子对象"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_TIME_WINDOW",
+        "title": "设置统计窗口",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_TIME_WINDOW",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "scope",
+          "mode",
+          "type",
+          "timezone",
+          "unit",
+          "offset",
+          "count",
+          "amount",
+          "rollingUnit",
+          "start",
+          "end",
+          "anchorType",
+          "anchorValue",
+          "beforeSeconds",
+          "afterSeconds"
+        ],
+        "fields": [
+          {
+            "name": "scope",
+            "type": "string",
+            "required": false,
+            "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）"
+          },
+          {
+            "name": "mode",
+            "type": "string",
+            "required": false,
+            "description": "窗口覆盖方式：INHERIT（继承）/ REPLACE（替换）"
+          },
+          {
+            "name": "type",
+            "type": "string",
+            "required": false,
+            "description": "窗口类型：CALENDAR（自然周期）/ ROLLING（滚动）/ ABSOLUTE 或 FIXED_INTERVAL（绝对时间段，起止 ISO 时间）"
+          },
+          {
+            "name": "timezone",
+            "type": "string",
+            "required": false,
+            "description": "业务时区（IANA 名，如 Asia/Shanghai）"
+          },
+          {
+            "name": "unit",
+            "type": "string",
+            "required": false,
+            "description": "自然周期单位：DAY / WEEK / MONTH"
+          },
+          {
+            "name": "offset",
+            "type": "integer",
+            "required": false,
+            "description": "自然周期偏移（-1 = 昨天）"
+          },
+          {
+            "name": "count",
+            "type": "integer",
+            "required": false,
+            "description": "连续自然周期数量"
+          },
+          {
+            "name": "amount",
+            "type": "integer",
+            "required": false,
+            "description": "滚动窗口的时长数量"
+          },
+          {
+            "name": "rollingUnit",
+            "type": "string",
+            "required": false,
+            "description": "滚动窗口单位：SECOND / MINUTE / HOUR / DAY"
+          },
+          {
+            "name": "start",
+            "type": "string",
+            "required": false,
+            "description": "绝对窗口起点（ISO 时间）"
+          },
+          {
+            "name": "end",
+            "type": "string",
+            "required": false,
+            "description": "绝对窗口终点（ISO 时间，左闭右开）"
+          },
+          {
+            "name": "anchorType",
+            "type": "string",
+            "required": false,
+            "description": "事件锚点表达式类型：LITERAL / CONTEXT / PARAMETER / FIELD（EVENT_RELATIVE 时必填）"
+          },
+          {
+            "name": "anchorValue",
+            "type": "string",
+            "required": false,
+            "description": "事件锚点取值（LITERAL 是 ISO 时间；PARAMETER/FIELD 是键名）"
+          },
+          {
+            "name": "beforeSeconds",
+            "type": "integer",
+            "required": false,
+            "description": "事件相对窗口：锚点之前多少秒",
+            "minimum": 0
+          },
+          {
+            "name": "afterSeconds",
+            "type": "integer",
+            "required": false,
+            "description": "事件相对窗口：锚点之后多少秒",
+            "minimum": 0
+          }
+        ],
+        "references": [],
+        "limits": [
+          "beforeSeconds 取值范围：0 到 ∞",
+          "afterSeconds 取值范围：0 到 ∞",
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_GRAIN",
+        "title": "设置统计粒度",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_GRAIN",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "scope",
+          "mode",
+          "unit",
+          "step",
+          "alignment"
+        ],
+        "fields": [
+          {
+            "name": "scope",
+            "type": "string",
+            "required": false,
+            "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）"
+          },
+          {
+            "name": "mode",
+            "type": "string",
+            "required": false,
+            "description": "粒度覆盖方式：INHERIT（继承）/ REPLACE（替换）"
+          },
+          {
+            "name": "unit",
+            "type": "string",
+            "required": false,
+            "description": "统计粒度：RAW / SECOND / MINUTE / HOUR / DAY / WEEK / MONTH / QUARTER / YEAR（九种已接通的粒度）"
+          },
+          {
+            "name": "step",
+            "type": "integer",
+            "required": false,
+            "description": "粒度步长（>=1）：例如 MINUTE + step=15 = 按 15 分钟一桶。不填表示步长 1。"
+          },
+          {
+            "name": "alignment",
+            "type": "string",
+            "required": false,
+            "description": "桶对齐方式：CALENDAR（历法边界）/ WINDOW_START（从窗口起点对齐）。不填保持现有对齐（缺省 CALENDAR）。"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_COMPARISON",
+        "title": "设置比较周期",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_COMPARISON",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "id",
+          "kind",
+          "unit",
+          "offset",
+          "alignment",
+          "cohort",
+          "window"
+        ],
+        "fields": [
+          {
+            "name": "id",
+            "type": "string",
+            "required": false,
+            "description": "比较窗口标识（同一区域内唯一）"
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "required": false,
+            "description": "比较方式：PREVIOUS_CALENDAR_PERIOD（前一自然周期）/ PREVIOUS_WINDOW（前一个等长窗口）/ SAME_PERIOD_LAST_YEAR（去年同期）/ CUSTOM（自定义）"
+          },
+          {
+            "name": "unit",
+            "type": "string",
+            "required": false,
+            "description": "自然周期比较单位：DAY / WEEK / MONTH"
+          },
+          {
+            "name": "offset",
+            "type": "integer",
+            "required": false,
+            "description": "相对当前窗口起点的周期偏移"
+          },
+          {
+            "name": "alignment",
+            "type": "string",
+            "required": false,
+            "description": "边界对齐：CALENDAR_BOUNDARY（自然日历边界）/ SAME_ELAPSED_TIME（等时长）"
+          },
+          {
+            "name": "cohort",
+            "type": "string",
+            "required": false,
+            "description": "两期对象口径：SAME_OBJECT_SET（同一对象集合）/ PER_PERIOD_OBJECT_SET（各期各自）"
+          },
+          {
+            "name": "window",
+            "type": "object",
+            "required": false,
+            "description": "自定义比较窗口（kind=CUSTOM 时必填）",
+            "freeForm": true
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "CLEAR_COMPARISON",
+        "title": "清除比较周期",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "CLEAR_COMPARISON",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "id"
+        ],
+        "fields": [
+          {
+            "name": "id",
+            "type": "string",
+            "required": false,
+            "description": "要清除的比较窗口标识（为空表示全部）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_FILTER",
+        "title": "设置过滤条件",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_FILTER",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "layer",
+          "scope",
+          "conditions",
+          "outputRef"
+        ],
+        "fields": [
+          {
+            "name": "layer",
+            "type": "string",
+            "required": false,
+            "description": "过滤层：PRE（原始数据过滤，取数前）/ RESULT（计算结果过滤，计算后）/ DISPLAY（展示过滤，只裁剪可见行）"
+          },
+          {
+            "name": "scope",
+            "type": "string",
+            "required": false,
+            "description": "作用对象：REPORT（报表默认）/ REGION（某个区域）"
+          },
+          {
+            "name": "conditions",
+            "type": "array",
+            "required": false,
+            "description": "过滤条件列表（传空数组 = 清除这一层的过滤）。条件形状：fieldRef（字段）/ op（运算符）/ values（取值列表）；也接受协议形状 left/operator/operands，服务端会归一。**PRE 层的字段写取数前的源字段名**（本数据源是 deviceId / deviceName / deviceType / energyKwh / timestamp），不是表格列名 —— 写错字段名会被服务端拒绝（不会静默过滤掉全部数据）。",
+            "itemsType": "object"
+          },
+          {
+            "name": "outputRef",
+            "type": "string",
+            "required": false,
+            "description": "计算结果过滤作用的输出名（RESULT 层用）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_METRIC_SELECTION",
+        "title": "选择已有指标",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_METRIC_SELECTION",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "columnId",
+          "metricRef",
+          "label"
+        ],
+        "fields": [
+          {
+            "name": "columnId",
+            "type": "string",
+            "required": false,
+            "description": "要换的列（为空表示区域主指标）"
+          },
+          {
+            "name": "metricRef",
+            "type": "string",
+            "required": false,
+            "description": "已有目录里的指标引用"
+          },
+          {
+            "name": "label",
+            "type": "string",
+            "required": false,
+            "description": "新的列名（为空表示沿用目录里的名字）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_UNIT_CONVERT",
+        "title": "设置单位转换",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_UNIT_CONVERT",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "fromUnit",
+          "toUnit",
+          "precision",
+          "columnId"
+        ],
+        "fields": [
+          {
+            "name": "fromUnit",
+            "type": "string",
+            "required": false,
+            "description": "原单位（必须是已登记的换算）"
+          },
+          {
+            "name": "toUnit",
+            "type": "string",
+            "required": false,
+            "description": "目标单位（必须是已登记的换算）"
+          },
+          {
+            "name": "precision",
+            "type": "integer",
+            "required": false,
+            "description": "换算后保留的小数位"
+          },
+          {
+            "name": "columnId",
+            "type": "string",
+            "required": false,
+            "description": "作用到哪一列（为空表示区域主指标）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "CLEAR_UNIT_CONVERT",
+        "title": "清除单位转换",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "CLEAR_UNIT_CONVERT",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [],
+        "fields": [],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_FORMULA",
+        "title": "设置受控公式",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_FORMULA",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {
+            "expression": "<expression>",
+            "outputField": "<outputField>"
+          }
+        },
+        "required": [
+          "expression",
+          "outputField"
+        ],
+        "optional": [
+          "columnId"
+        ],
+        "fields": [
+          {
+            "name": "expression",
+            "type": "string",
+            "required": true,
+            "description": "受限表达式（字段 / 数字 / 已登记函数 / 四则运算）"
+          },
+          {
+            "name": "outputField",
+            "type": "string",
+            "required": true,
+            "description": "公式结果落到哪一列"
+          },
+          {
+            "name": "columnId",
+            "type": "string",
+            "required": false,
+            "description": "结果列绑到哪一列（为空表示新建列）"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_QUALITY_POLICY",
+        "title": "设置质量策略",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_QUALITY_POLICY",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "scope",
+          "missing",
+          "duplicates",
+          "invalid",
+          "failurePolicy",
+          "coverageThreshold",
+          "maxFillGap"
+        ],
+        "fields": [
+          {
+            "name": "scope",
+            "type": "string",
+            "required": false,
+            "description": "作用对象：REGION（某个区域）/ REPORT（报表默认）"
+          },
+          {
+            "name": "missing",
+            "type": "string",
+            "required": false,
+            "description": "缺失值处理：KEEP_NULL / DROP_ROW / FILL_ZERO / FILL_LAST"
+          },
+          {
+            "name": "duplicates",
+            "type": "string",
+            "required": false,
+            "description": "重复处理：KEEP_FIRST / KEEP_LAST / DROP_DUPLICATE"
+          },
+          {
+            "name": "invalid",
+            "type": "string",
+            "required": false,
+            "description": "非法值处理：KEEP / DROP_ROW / SET_NULL"
+          },
+          {
+            "name": "failurePolicy",
+            "type": "string",
+            "required": false,
+            "description": "质量失败策略：CONTINUE / FAIL_REGION"
+          },
+          {
+            "name": "coverageThreshold",
+            "type": "number",
+            "required": false,
+            "description": "覆盖率阈值（0 到 1）"
+          },
+          {
+            "name": "maxFillGap",
+            "type": "integer",
+            "required": false,
+            "description": "最大填补间隔"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_COMPUTATION_DEFAULTS",
+        "title": "设置计算策略",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_COMPUTATION_DEFAULTS",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {}
+        },
+        "required": [],
+        "optional": [
+          "scope",
+          "divisionByZero",
+          "missingMerge",
+          "rounding"
+        ],
+        "fields": [
+          {
+            "name": "scope",
+            "type": "string",
+            "required": false,
+            "description": "作用对象：REGION（某个区域）/ REPORT（报表默认）"
+          },
+          {
+            "name": "divisionByZero",
+            "type": "string",
+            "required": false,
+            "description": "除零处理：RETURN_NULL / RETURN_ZERO / ERROR"
+          },
+          {
+            "name": "missingMerge",
+            "type": "string",
+            "required": false,
+            "description": "缺失合并：KEEP_NULL / SUM_AS_ZERO / AVERAGE_IGNORED"
+          },
+          {
+            "name": "rounding",
+            "type": "string",
+            "required": false,
+            "description": "舍入方式：HALF_UP / HALF_EVEN / TRUNCATE / CEILING / FLOOR"
+          }
+        ],
+        "references": [],
+        "limits": [
+          "每一步都要有明确目标：target.regionId（草稿里已有区块）或 target.ref（本次新增区块的引用名）"
+        ],
+        "available": true,
+        "source": "app/services/edit_capabilities/base.py::register"
+      },
+      {
+        "op": "SET_REGION_NAME",
+        "title": "卡片改名",
+        "submission": "top_level",
+        "packageOp": "",
+        "packageField": "",
+        "envelope": {
+          "op": "SET_REGION_NAME",
+          "target": {
+            "regionId": "<regionId>"
+          },
+          "params": {
+            "newName": "<newName>"
+          }
+        },
+        "required": [
+          "newName"
+        ],
+        "optional": [],
+        "fields": [
+          {
+            "name": "newName",
+            "type": "string",
+            "required": true,
+            "description": "新的卡片名称（必填，非空）"
           }
         ],
         "references": [],
@@ -21126,7 +29947,9 @@
           "regionId",
           "newRegionId"
         ],
-        "optional": [],
+        "optional": [
+          "newName"
+        ],
         "fields": [
           {
             "name": "regionId",
@@ -21141,6 +29964,12 @@
             "required": true,
             "description": "newRegionId（取值见展示服务的校验）",
             "reference": "新卡片使用的 id（不能与现有区块 id 重复）"
+          },
+          {
+            "name": "newName",
+            "type": "string",
+            "required": false,
+            "description": "newName（取值见展示服务的校验）"
           }
         ],
         "references": [

@@ -80,6 +80,32 @@
   /** 本模块创建的 ECharts 实例（协调者按它 resize / dispose）。 */
   const instances = [];
 
+  /** 区域 id → ECharts 实例（第七批交互模块按区域取实例）。 */
+  const chartByRegion = new Map();
+
+  /**
+   * 把实例登记给交互模块。
+   *
+   * 交互模块没加载时**什么都不做** —— 那不是功能降级，是这一批
+   * 的交互还没接线。
+   */
+  function registerChartForInteraction(region, chart) {
+    const regionId = String((region && region.regionId) || "");
+    if (!regionId || !chart) return;
+    chartByRegion.set(regionId, chart);
+    try {
+      if (
+        typeof window !== "undefined" &&
+        window.WorkbenchInteractions &&
+        typeof window.WorkbenchInteractions.registerChart === "function"
+      ) {
+        window.WorkbenchInteractions.registerChart(regionId, chart);
+      }
+    } catch (err) {
+      /* 交互模块的问题不能拖垮图表渲染 */
+    }
+  }
+
   // ---------------------------------------------------------------- 小工具
 
   /** 转义文本（所有写进 innerHTML 的文字都过这里）。 */
@@ -167,6 +193,68 @@
       if (color) return color;
     }
     return PALETTE[index % PALETTE.length];
+  }
+
+  // ---------------------------------------------------------------- 条件样式
+  //
+  // 服务端会按条件规则给系列 / 数据点下发样式（载荷里的
+  // ``payload.presentation.series`` 与 ``payload.presentation.points``）。
+  //
+  // 规矩与表格那一侧一样：**没声明的属性前端不补默认值**。
+  // 颜色上，``backgroundColor``（填充色）优先，``textColor`` 兜底 ——
+  // 折线图看得见的是线的颜色，柱状图看得见的是柱子的填充色。
+
+  /** 条件样式里取得到颜色吗（取得到就写，取不到就不写）。 */
+  function conditionalColor(style) {
+    if (!isObject(style)) return "";
+    const background = style.backgroundColor;
+    if (background != null && String(background).trim() !== "") {
+      return String(background).trim();
+    }
+    const text = style.textColor;
+    if (text != null && String(text).trim() !== "") return String(text).trim();
+    return "";
+  }
+
+  /** 这个样式对象里**真**有东西吗（一个属性都没声明就当没有）。 */
+  function hasConditionalStyle(style) {
+    if (!isObject(style)) return false;
+    for (const key of Object.keys(style)) {
+      const value = style[key];
+      if (value == null) continue;
+      if (typeof value === "string" && value.trim() === "") continue;
+      return true;
+    }
+    return false;
+  }
+
+  /** 载荷里的条件样式表（没有就是空表）。 */
+  function presentationMaps(payload) {
+    const presentation = isObject(payload?.presentation) ? payload.presentation : {};
+    return {
+      series: isObject(presentation.series) ? presentation.series : {},
+      points: isObject(presentation.points) ? presentation.points : {},
+    };
+  }
+
+  /**
+   * 按系列键取样式条目（先 metricKey，再退回 label）。
+   *
+   * 服务端可能用其中任一个当系列键 —— 两个都试一遍，取到哪个算哪个。
+   * 取回的是**原值**：系列那一份是 ``{style:{...}}``，点那一份是样式数组，
+   * 两种形状由调用方分别处理。
+   */
+  function lookupStyleEntry(map, keys) {
+    if (!isObject(map)) return null;
+    for (const key of keys) {
+      const name = String(key == null ? "" : key);
+      if (!name) continue;
+      if (Object.prototype.hasOwnProperty.call(map, name)) {
+        const entry = map[name];
+        if (entry != null) return entry;
+      }
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------- 数值范围
@@ -564,6 +652,7 @@
     const colors = isObject(payload?.seriesColors) ? payload.seriesColors : {};
     const type = kind === "BAR" || kind === "STACKED_BAR" ? "bar" : "line";
     const markLine = buildMarkLine(payload, opts.themeColor);
+    const maps = presentationMaps(payload);
     const series = Array.isArray(payload?.series) && payload.series.length
       ? payload.series
       : null;
@@ -583,6 +672,8 @@
         if (kind === "AREA") entry.areaStyle = { opacity: 0.3 };
         if (kind === "STACKED_BAR") entry.stack = "total";
         if (markLine && index === 0) entry.markLine = markLine;
+        // 条件样式：系列颜色 + 逐点颜色。
+        applySeriesConditionalStyle(entry, maps, [item?.metricKey, item?.label]);
         list.push(entry);
       });
       return list;
@@ -601,7 +692,48 @@
     if (kind === "AREA") entry.areaStyle = { opacity: 0.3 };
     if (kind === "STACKED_BAR") entry.stack = "total";
     if (markLine) entry.markLine = markLine;
+    applySeriesConditionalStyle(entry, maps, [metrics[0]?.metricKey, metrics[0]?.label]);
     return [entry];
+  }
+
+  /**
+   * 把条件样式落到一条系列上：系列颜色 + 逐点颜色。
+   *
+   * 系列样式：``backgroundColor`` 优先、``textColor`` 兜底（折线看得见的是线的
+   * 颜色，柱状图看得见的是柱子的填充色）—— 两个都没有就**不动**原配色。
+   *
+   * 逐点样式：ECharts 要逐点颜色，数据项就得写成 ``{value, itemStyle:{color}}``。
+   * 所以**只有**真的有点样式时才把裸数值换成对象 —— 没点样式时数据项保持
+   * 原来的裸数值（别为了「统一」把既有行为改了）。
+   */
+  function applySeriesConditionalStyle(entry, maps, keys) {
+    if (!entry) return;
+    const seriesEntry = lookupStyleEntry(maps.series, keys);
+    const style =
+      isObject(seriesEntry) && isObject(seriesEntry.style) ? seriesEntry.style : null;
+    const override = conditionalColor(style);
+    if (override) {
+      if (!isObject(entry.itemStyle)) entry.itemStyle = {};
+      entry.itemStyle.color = override;
+      if (!isObject(entry.lineStyle)) entry.lineStyle = {};
+      entry.lineStyle.color = override;
+    }
+
+    const pointEntry = lookupStyleEntry(maps.points, keys);
+    const pointStyles = Array.isArray(pointEntry)
+      ? pointEntry
+      : isObject(pointEntry) && Array.isArray(pointEntry.styles)
+        ? pointEntry.styles
+        : null;
+    if (!pointStyles || !pointStyles.length) return;
+    const values = Array.isArray(entry.data) ? entry.data : [];
+    if (!values.length) return;
+    if (!pointStyles.some((item) => hasConditionalStyle(item))) return;
+    entry.data = values.map((value, index) => {
+      const pointColor = conditionalColor(pointStyles[index]);
+      if (!pointColor) return { value };
+      return { value, itemStyle: { color: pointColor } };
+    });
   }
 
   /** 饼图 / 环形图的扇区（配色用同一张调色板，不走 ECharts 默认色）。 */
@@ -610,12 +742,35 @@
     const colors = isObject(payload?.seriesColors) ? payload.seriesColors : {};
     const labels = Array.isArray(payload?.xLabels) ? payload.xLabels : [];
     const values = Array.isArray(payload?.yValues) ? payload.yValues : [];
-    const data = labels.map((label, index) => ({
-      name: String(label),
-      value: Number(values[index] ?? 0),
-      itemStyle: { color: colorOf(colors, label, index) },
-    }));
     const metrics = Array.isArray(payload?.metrics) ? payload.metrics : [];
+    const maps = presentationMaps(payload);
+    // 饼图只有一条系列：系列键用**指标键**（退回指标名 / 分类名）。
+    const seriesKeys = [metrics[0]?.metricKey, metrics[0]?.label, payload?.categoryLabel, opts.title];
+    const seriesEntry = lookupStyleEntry(maps.series, seriesKeys);
+    const seriesStyle =
+      isObject(seriesEntry) && isObject(seriesEntry.style) ? seriesEntry.style : null;
+    const seriesColor = conditionalColor(seriesStyle);
+    const pointEntry = lookupStyleEntry(maps.points, seriesKeys);
+    const pointStyles = Array.isArray(pointEntry)
+      ? pointEntry
+      : isObject(pointEntry) && Array.isArray(pointEntry.styles)
+        ? pointEntry.styles
+        : null;
+    const data = labels.map((label, index) => {
+      const item = {
+        name: String(label),
+        value: Number(values[index] ?? 0),
+        itemStyle: { color: colorOf(colors, label, index) },
+      };
+      // 逐点样式优先于系列样式（点比系列更具体）。
+      const pointColor = conditionalColor(pointStyles ? pointStyles[index] : null);
+      if (pointColor) {
+        item.itemStyle.color = pointColor;
+      } else if (seriesColor) {
+        item.itemStyle.color = seriesColor;
+      }
+      return item;
+    });
     return [
       {
         name: String(
@@ -737,6 +892,9 @@
       try {
         const chart = window.echarts.init(holder);
         instances.push(chart);
+        // 第七批：把实例登记给交互模块 —— 点选要拿到**这个区域**的实例，
+        // 才能把「点了哪个点」换算成「点了哪个对象」。
+        registerChartForInteraction(r, chart);
         const axes = isObject(payload.axes) ? payload.axes : {};
         const legendOption =
           payload.legend === false ? { show: false } : { show: true };
@@ -857,12 +1015,23 @@
         /* 忽略：实例可能已经被移除 */
       }
     }
+    chartByRegion.clear();
+  }
+
+  /** 取某个区域的图表实例（第七批交互模块用）。 */
+  function getChart(regionId) {
+    return chartByRegion.get(String(regionId || "")) || null;
   }
 
   return {
     renderChart,
     destroy,
     instances,
+    getChart,
     escapeHtml,
+    // 条件样式相关（给测试与复用的小工具，不属于对外契约）
+    cartesianSeries,
+    pieSeries,
+    conditionalColor,
   };
 });

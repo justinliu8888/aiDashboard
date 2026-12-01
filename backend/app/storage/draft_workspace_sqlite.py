@@ -103,6 +103,7 @@ class DraftWorkspaceSqlite:
         saved_revision: int | None = None,
         undo_cursor: int | None = None,
         theme_id: str | None = None,
+        runtime_parameters: str | None = None,
         created_at: str | None = None,
         updated_at: str | None = None,
     ) -> dict[str, Any]:
@@ -151,6 +152,8 @@ class DraftWorkspaceSqlite:
                 fields["undo_cursor"] = undo_cursor
             if theme_id is not None:
                 fields["theme_id"] = theme_id
+            if runtime_parameters is not None:
+                fields["runtime_parameters"] = runtime_parameters
             fields["updated_at"] = now
             assignments = ", ".join(f"{column} = ?" for column in fields)
             conn.execute(
@@ -732,6 +735,24 @@ class DraftWorkspaceSqlite:
                 "SELECT owner FROM draft_locks WHERE draft_id = ?", (draft_id,)
             ).fetchone()
         return str(row["owner"]) if row is not None else None
+
+    def lock_info(self, draft_id: str) -> dict[str, Any]:
+        """锁的**完整现场**：持有者 + 拿到锁的时间。
+
+        回收陈旧锁时要知道「这把锁是什么时候拿到的」—— 只有时间能判断
+        「持有者那一轮是不是早就该结束了」。
+        """
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT owner, acquired_at FROM draft_locks WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+        if row is None:
+            return {"owner": "", "acquiredAt": ""}
+        return {
+            "owner": str(row["owner"] or ""),
+            "acquiredAt": str(row["acquired_at"] or ""),
+        }
 
     # ---------- 行转换 ----------
 

@@ -216,11 +216,28 @@ def test_unsupported_grain_fails_explicitly_instead_of_downgrading(
     assert context["grainUnit"] == grain
 
 
-def test_simulated_generator_supported_grains_are_not_expanded():
-    """造数器支持集本轮**不扩张**（按周 / 按月仍然是造不出来的）。"""
+def test_simulated_generator_supported_grains_follow_the_contract():
+    """造数器支持集 = **契约里的九种粒度**。
+
+    这条断言原先写的是「造数器支持集本轮**不扩张**（按周 / 按月造不出来）」——
+    第七批 G07 把九种粒度全部接通后，那条限制作废；这里改成钉住
+    **契约出处**（取值域只有 ``extended_contract.STATISTICS_GRAINS`` 一份）。
+    """
+    from app.services.extended_contract import STATISTICS_GRAINS
     from app.services.simulated_data_service import SUPPORTED_GRAINS
 
-    assert SUPPORTED_GRAINS == ("MINUTE", "HOUR", "DAY")
+    assert SUPPORTED_GRAINS == tuple(STATISTICS_GRAINS.keys())
+    assert set(SUPPORTED_GRAINS) == {
+        "RAW",
+        "SECOND",
+        "MINUTE",
+        "HOUR",
+        "DAY",
+        "WEEK",
+        "MONTH",
+        "QUARTER",
+        "YEAR",
+    }
 
 
 # --------------------------------------------------------------------------

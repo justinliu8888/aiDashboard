@@ -521,7 +521,7 @@ function renderCard(api, region, defRegion) {
 function loadCardApi() {
   return loadApi(
     [
-      "renderRegionCard",
+      "renderRegionScopeLine", "renderRegionCard",
       "renderRegionPayloadBody",
       "readCapabilityNotes",
       "readPrimaryMetric",
@@ -1399,4 +1399,48 @@ test("恢复会话那条路真的读了 snapshot.error，并把原因摆到面�
 test("聊天响应带 error 那条路仍然把原因显示出来（接线钉住）", () => {
   const branch = extractBlock("if (data.error) {");
   assert.ok(branch.includes("appendAgentError(data.error)"), "聊天响应的失败原因要显示出来");
+});
+
+// --------------------------------------------------------------------------
+// 区域状态要落在 DOM 上（第三批主链第 16 步b 的现场缺陷）
+// --------------------------------------------------------------------------
+//
+// 「有结果但值为空」（null）与「无结果」（EMPTY）是**两件事**：
+// 前者照常出数、只是值为空；后者才画空态占位。
+//
+// 现场缺陷（第三批主链第 16 步b）：失败 / 空态两种**占位块**带
+// ``data-region-status``，正常卡片**什么都不带** —— 页面上分不出
+// 「null」和「EMPTY」，验收第 16 步b 核对的正是这条区别。
+//
+// 现在每张卡都写自己的状态（照抄服务端给的 ``p.status``）。
+
+test("区域状态写在卡片上：正常出数是 OK，空数据是 EMPTY", () => {
+  const api = loadCardApi();
+  const okRegion = {
+    ...REAL_METRIC_CARD_REGION,
+    payload: { ...REAL_METRIC_CARD_PAYLOAD, status: "OK" },
+  };
+  const { card } = renderCard(api, okRegion, REAL_METRIC_CARD_DEF_REGION);
+  assert.equal(card.dataset.regionStatus, "OK", "正常出数的卡片要写明自己是 OK");
+
+  const emptyRegion = {
+    ...REAL_METRIC_CARD_REGION,
+    payload: { ...REAL_METRIC_CARD_PAYLOAD, status: "EMPTY" },
+  };
+  const { card: emptyCard } = renderCard(api, emptyRegion, REAL_METRIC_CARD_DEF_REGION);
+  assert.equal(emptyCard.dataset.regionStatus, "EMPTY", "空数据的卡片要写明自己是 EMPTY");
+});
+
+test("「保留空表」是呈现方式，不是「有数据」：状态照抄服务端", () => {
+  const api = loadCardApi();
+  const region = {
+    ...REAL_METRIC_CARD_REGION,
+    payload: {
+      ...REAL_METRIC_CARD_PAYLOAD,
+      status: "EMPTY",
+      renderPolicy: { onEmpty: "SHOW_EMPTY" },
+    },
+  };
+  const { card } = renderCard(api, region, REAL_METRIC_CARD_DEF_REGION);
+  assert.equal(card.dataset.regionStatus, "EMPTY", "保留空表时区域状态仍是 EMPTY");
 });

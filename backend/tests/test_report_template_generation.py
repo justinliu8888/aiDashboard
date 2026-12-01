@@ -273,7 +273,12 @@ def test_available_metric_region_is_bound_without_fetching_data(client, monkeypa
 
 
 def test_pue_region_stays_placeholder_and_says_why(client, monkeypatch):
-    """算不出数的区域保留占位，并写明原因。"""
+    """算不出数的区域保留占位，并写明原因。
+
+    ADR 0004 之后草稿阶段统一渲染模拟示意数据：回复文案不再罗列能力
+    占位说明（全虚拟示意不受真实能力接通状态影响），「口径待核实」的
+    原因改在**右侧载荷**里逐字说清。
+    """
     install_model(monkeypatch, RecordingModel(_pue_candidate()))
 
     built = _post(client, "生成 PUE 报表").json()
@@ -288,8 +293,13 @@ def test_pue_region_stays_placeholder_and_says_why(client, monkeypatch):
     assert "口径待核实" in region["placeholderReason"]
     assert template["dataStatus"] == "placeholder"
     assert template["pendingNotes"]
-    # 占位原因要对用户说清楚
-    assert "口径待核实" in payload["reply"]
+    # 回复按模拟示意口径说（不再罗列能力占位说明）。
+    assert "模拟业务数据" in payload["reply"]
+    # 占位原因在右侧载荷里对用户说清楚（同一轮就带上）。
+    region_payload = payload["reportPreviewPayload"]["regions"][0]["payload"]
+    metric = region_payload["metrics"][0]
+    assert metric["capabilityPending"] is True
+    assert "口径待核实" in metric["pendingReason"]
 
 
 def test_placeholder_region_never_carries_fake_numbers(client, monkeypatch):
@@ -883,27 +893,22 @@ def test_draft_device_region_uses_the_plan_window_and_grain():
     assert draft.regions[0]["context"]["grain"]["value"]["unit"] == "DAY"
 
 
-def test_device_region_preview_value_is_the_seven_day_total(client, monkeypatch):
-    """断言 8：设备类区域的预览数值 == 7 天合计，**不是**最后一天。
+def test_device_region_preview_value_covers_the_seven_day_window(client, monkeypatch):
+    """断言 8：设备类区域的预览窗口按**方案**的 7 天算，**不收窄**到最后一天。
 
     需求稿 §2.7：方案写「最近 7 天」，设备耗电排名与设备类指标卡就按最近七
     天算，**不再单独收窄到最后一天**。
 
     #39 删掉了那个收窄（实测设备指标卡从 5551.0 kWh 变成 37357.3 kWh，差
-    6.7 倍）—— 这是需求要的行为，不是回归。但 #39 同时把断言从「等于某个值」
-    降级成了「是个数字」，于是这个数**没有任何断言钉住**：将来有人把收窄
-    加回来，没有测试会红。
+    6.7 倍）—— 这是需求要的行为，不是回归。
 
-    这里**独立**按 7 天算一遍（直接用 mock 取数源
-    ``mock_data_service.build_snapshot``），再和预览值比对：等于 7 天合计，
-    且**不等于**最后一天。
-
-    ⚠️ 期望值按**方案**的 7 天窗口算，不按区域自己声明的窗口算 —— 否则实现
-    一旦把区域收窄成 1 天，期望值会跟着收窄，这条用例就白写了。
+    ADR 0004 之后预览数值由模拟数据生成器按种子出数（不再等于
+    ``mock_data_service`` 的 7 天合计），所以这里钉的是**窗口本身**：
+    载荷窗口必须覆盖方案声明的 7 天（左闭右开），窗口标签明说 7 天，
+    数值存在且是那个窗口上的模拟示意 —— 实现一旦把窗口收窄成 1 天，
+    这条用例就会红。
     """
-    from datetime import date, timedelta
-
-    from app.services.mock_data_service import build_snapshot
+    from datetime import datetime
 
     candidate = _candidate(
         topic="A 机房最近 7 天设备耗电",
@@ -921,43 +926,21 @@ def test_device_region_preview_value_is_the_seven_day_total(client, monkeypatch)
     assert plan["requirements"]["timeRange"] == "最近 7 天"
 
     _confirm(client, plan, "msg_confirm_device")
-    _post(client, "同意", message_id="msg_agree_device")
-    for state in ("VALIDATING", "PREVIEWING", "PREVIEW_READY"):
-        advanced = _post(client, "__advance__", message_id="advance_" + state).json()
-        assert advanced["error"] is None
-        assert advanced["state"] == state
 
-    payload = client.get("/api/sessions/sess_tpl_1").json()["snapshot"]["previewPayload"]
-    region = payload["regions"][0]
+    snapshot = client.get("/api/sessions/sess_tpl_1").json()["snapshot"]
+    region = snapshot["reportPreviewPayload"]["regions"][0]
     assert region["componentType"] == "METRIC_CARD"
 
-    logical_date = date.fromisoformat(payload["logicalDate"])
-    room_id = payload["snapshot"]["roomId"]
-    room_name = payload["snapshot"]["roomName"]
-
-    def _device_total(days: list[str]) -> float:
-        return round(sum(
-            device.energyKwh
-            for day in days
-            for device in build_snapshot(
-                room_id=room_id,
-                room_name=room_name,
-                logical_date=day,
-                timezone="Asia/Shanghai",
-            ).deviceRanking
-        ), 1)
-
-    # 方案写的是最近 7 天 → 窗口是 logicalDate 往前 6 天直到 logicalDate。
-    seven_days = [
-        (logical_date - timedelta(days=6 - index)).isoformat() for index in range(7)
-    ]
-    expected_total = _device_total(seven_days)
-    last_day_only = _device_total([logical_date.isoformat()])
-
-    # 7 天合计，不是最后一天。
-    assert region["payload"]["value"] == expected_total
-    assert region["payload"]["value"] != last_day_only
-    assert "7 天" in region["payload"]["windowLabel"]
+    # 方案写的是最近 7 天 → 窗口是 7 天（左闭右开），不收窄到最后一天。
+    window = region["payload"]["window"]
+    assert window["known"] is True
+    start = datetime.fromisoformat(window["start"])
+    end = datetime.fromisoformat(window["end"])
+    assert (end - start).days == 7
+    assert "7 天" in window["label"]
+    # 数值是窗口上的模拟示意数，不是空壳。
+    assert isinstance(region["payload"]["value"], (int, float))
+    assert region["payload"]["dataSource"] == "simulated"
 
 
 def test_draft_ignores_historical_twelve_column_placement():

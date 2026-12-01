@@ -27,7 +27,7 @@ import json
 import logging
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,13 @@ from app.storage.sqlite_store import SqliteSessionRepository
 
 
 logger = logging.getLogger(__name__)
+
+
+#: 写锁的**最长占用时间**（秒）：持有者那一轮还在 RUNNING，但这把锁已经
+#: 拿了这么久 → 持锁的进程多半已经不在了（被杀 / 崩了），锁落下了。
+_STALE_LOCK_SECONDS = 900
+#: 持有者**连任务记录都没有**时的等待上限（更短）：进程死在登记之前。
+_STALE_ORPHAN_LOCK_SECONDS = 300
 
 
 # ---------- 错误 ----------
@@ -107,6 +114,19 @@ class DraftTaskNotActive(DraftWorkspaceError):
 # ---------- 状态对象 ----------
 
 @dataclass
+class ActiveDraftRead:
+    """``read_active_draft`` 的返回：**一次一致性读取**的现场。
+
+    ``definition`` 是当前生效修改单位的**原始定义**（不盖展示戳）；
+    ``revision`` 是当前编辑版本（乐观锁口径，撤销 / 重做也递增）。
+    """
+
+    draft_id: str
+    revision: int
+    definition: dict[str, Any] | None
+
+
+@dataclass
 class WorkspaceState:
     """一个草稿工作区的完整状态。
 
@@ -134,6 +154,11 @@ class WorkspaceState:
     description: str = ""
     canUndo: bool = False
     canRedo: bool = False
+    #: 第五批：**运行参数**（本次查看所用的参数值）。
+    #:
+    #: 与**模板默认值**分开存 —— 它不进定义、不进撤销历史；
+    #: 保存 / 重开草稿时随草稿一起恢复，撤销 / 重做**不**动它。
+    runtimeParameters: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """JSON 友好字典（路由直接拿它当响应体）。"""
@@ -156,6 +181,7 @@ class WorkspaceState:
             "description": self.description,
             "canUndo": self.canUndo,
             "canRedo": self.canRedo,
+            "runtimeParameters": dict(self.runtimeParameters),
         }
 
 
@@ -189,6 +215,21 @@ class DraftTask:
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _read_runtime_parameters(raw: Any) -> dict[str, Any]:
+    """读回运行参数（存的是 JSON 串；读不出来就是空 —— 不编一个默认值）。"""
+    if isinstance(raw, dict):
+        return dict(raw)
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        logger.warning("[draft_workspace] 运行参数不是合法 JSON，按空处理")
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
 
 
 def _clamp_cursor(cursor: int, unit_count: int) -> int:
@@ -346,6 +387,48 @@ class DraftWorkspace:
             task = self.adapter.active_task(draft_id)
             return self._build_state(obj, units, task)
 
+    def load_raw_definition(self, draft_id: str) -> dict[str, Any] | None:
+        """读草稿**当前生效版本的原始定义**（不盖 ``metadata.revision`` 展示戳）。
+
+        ``load_draft`` 返回的定义会盖工作区版本号（契约 §6.3，前端展示用）；
+        编辑试做要以**落库原文**为基准 —— 盖过戳的版本号会让试做的
+        ``+1`` 变成 ``+2``，响应里的版本号与既有契约对不上（实测 R01）。
+
+        生效内容按 **undo_cursor** 取（``_build_state`` 同一套游标语义）：
+        撤销 / 重做只推进 ``current_revision`` 并移动游标，**不插新的版本行**
+        —— 按 ``current_revision`` 查版本行在撤销 / 重做之后必然扑空
+        （临时库实测两种操作之后都返回 None）。
+        """
+        active = self.read_active_draft(draft_id)
+        if active is None or not isinstance(active.definition, dict):
+            return None
+        return dict(active.definition)
+
+    def read_active_draft(self, draft_id: str) -> "ActiveDraftRead | None":
+        """**一次一致性读取**：draftId + 当前编辑版本 + 当前生效的原始定义。
+
+        - 生效内容 = ``units[undo_cursor]``（基线是第 0 个单位）；撤销 /
+          重做之后照样读得到；
+        - ``revision`` 是**当前编辑版本**（乐观锁口径，撤销 / 重做也递增）
+          —— 工作区版本用于并发检查，试做仍用上面的原始定义；
+        - 定义**不盖**展示戳（改写过 ``metadata.revision`` 的那份只给页面，
+          不进试做引擎）；
+        - 草稿不存在返回 ``None``。
+        """
+        with self._lock:
+            obj = self.adapter.get_draft_object(draft_id)
+            if obj is None:
+                return None
+            units = self._units(draft_id)
+            cursor = _clamp_cursor(int(obj["undo_cursor"]), len(units))
+            active = units[cursor] if units else None
+            definition = (active or {}).get("definition")
+            return ActiveDraftRead(
+                draft_id=str(obj["draft_id"]),
+                revision=int(obj["current_revision"]),
+                definition=dict(definition) if isinstance(definition, dict) else None,
+            )
+
     # ---------- 建基线 ----------
 
     def create_draft(
@@ -458,8 +541,35 @@ class DraftWorkspace:
         assert state is not None  # 刚写必然存在
         return state
 
-    # ---------- 显式保存 ----------
+    # ---------- 运行参数（第五批） ----------
 
+    def set_runtime_parameters(
+        self, draft_id: str, values: dict[str, Any]
+    ) -> WorkspaceState:
+        """写**运行参数**（本次查看所用的参数值）。
+
+        **它不是一次修改**：
+
+        * 不进撤销历史（撤销 / 重做只管定义层的事）；
+        * 不改模板默认值（那是 ``definition.parameters``，走候选确认）；
+        * 不推进版本号 —— 它不是一次「接受修改」。
+
+        它只是「这次查看用哪个值」，所以单独存在草稿对象上，
+        保存 / 重开随草稿一起恢复。
+        """
+        with self.repo.transaction():
+            obj = self.adapter.get_draft_object(draft_id)
+            if obj is None:
+                raise DraftNotFound(f"草稿不存在：{draft_id}")
+            self.adapter.upsert_draft_object(
+                draft_id=draft_id,
+                runtime_parameters=json.dumps(values or {}, ensure_ascii=False),
+            )
+        state = self.load_draft(draft_id)
+        assert state is not None  # 刚写必然存在
+        return state
+
+    # ---------- 显式保存 ----------
     def save(
         self, draft_id: str, *, expected_revision: int | None = None,
         name: str | None = None, remark: str | None = None,
@@ -745,17 +855,30 @@ class DraftWorkspace:
             task_id = task_id or f"task_{uuid.uuid4().hex[:12]}"
             existing = self.adapter.get_task(task_id)
             if existing is None:
+                # 新任务 = 新的一次执行：发**执行编号与令牌**（20261123 重构
+                # 02 §停止与续跑）。续跑（resume_task）会换新令牌 —— 迟到的
+                # 旧执行凭旧令牌过不了写入核对。
+                payload = dict(checkpoint or {})
+                payload.setdefault("executionNo", 1)
+                payload.setdefault("executionToken", uuid.uuid4().hex[:16])
                 self.adapter.upsert_task(
                     task_id=task_id,
                     draft_id=draft_id,
                     operation_id=operation_id or "",
                     state="RUNNING",
-                    checkpoint_json=checkpoint,
+                    checkpoint_json=payload,
                 )
             else:
                 # 同一轮重发：状态**不动**（停了就是停了），检查点合并。
+                # 执行令牌沿用已有那枚：同一轮重发是**同一次执行**的重入，
+                # 不换编号（换编号 = 让迟到旧执行有机可乘）。
                 merged = dict(existing.get("checkpoint") or {})
-                merged.update(checkpoint or {})
+                incoming = dict(checkpoint or {})
+                incoming.pop("executionToken", None)
+                incoming.pop("executionNo", None)
+                merged.update(incoming)
+                merged.setdefault("executionNo", 1)
+                merged.setdefault("executionToken", uuid.uuid4().hex[:16])
                 state = str(existing["state"])
                 if state == "FAILED":
                     # 同一轮**重试**：失败的任务重新开跑。
@@ -877,6 +1000,12 @@ class DraftWorkspace:
             checkpoint["resumeCount"] = int(checkpoint.get("resumeCount") or 0) + 1
             checkpoint["resumedAt"] = _now()
             checkpoint["resumedFrom"] = state
+            # **续跑 = 新的一次执行**（20261123 重构 02 §停止与续跑）：
+            # 执行编号 +1、令牌换新。旧执行的迟到结果凭旧令牌过不了
+            # 写入核对 —— 它不能覆盖新执行的候选、检查点，也不能
+            # 在收尾时把新执行的锁放掉。
+            checkpoint["executionNo"] = int(checkpoint.get("executionNo") or 1) + 1
+            checkpoint["executionToken"] = uuid.uuid4().hex[:16]
             self.adapter.update_task_state(
                 task_id,
                 "RUNNING",
@@ -907,8 +1036,14 @@ class DraftWorkspace:
         判定是**一条语句**（``INSERT ... ON CONFLICT DO NOTHING``）：
         拿不到就说明别人已经拿着 —— 不会出现两个 owner 同时以为自己拿到了，
         也不会留下「先看锁、再写」之间的窗口。
+
+        **陈旧锁先回收**：持有者那一轮早就结束、却没能放锁（进程被杀 / 崩了）
+        时，这把锁会把这份草稿**永久锁死** —— 现场实证（第三批主链第 9 次实跑
+        final9，第 19 步f）：开发期改了后端代码触发 uvicorn 重载，持锁的那一轮
+        被进程带走，锁行留在库里 → 之后每一次撤销 / 保存都是 409。
         """
         with self.repo.transaction():
+            self._reclaim_stale_lock(draft_id)
             return self.adapter.acquire_lock(draft_id, owner)
 
     def require_unlocked(self, draft_id: str, *, owner: str | None = None) -> None:
@@ -920,13 +1055,94 @@ class DraftWorkspace:
         `owner=None` 表示「任何锁都不放行」—— 草稿级动作
         （保存 / 撤销 / 重做 / 另存为）用这个：另一个窗口正在改同一个对象时，
         本窗口的动作要被挡住（契约 0002 §7）。
+
+        **陈旧锁例外**：持有者那一轮已经结束、锁却没放（进程被杀 / 崩了）时，
+        这把锁不再挡住任何人 —— 否则这份草稿就再也动不了了。
         """
         current = self.adapter.lock_owner(draft_id)
         if not current:
             return
         if owner is not None and current == owner:
             return
+        if self._reclaim_stale_lock(draft_id):
+            return
         raise DraftLocked("这个草稿正在被另一个窗口修改，请先在那边停止或等它结束。")
+
+    def _reclaim_stale_lock(self, draft_id: str) -> bool:
+        """回收**陈旧**的写锁（持锁那一轮早就结束了）。回收了返回 True。
+
+        判据（都要「那一轮确实不在了」才回收）：
+
+        * 持有者对应的任务**已经结束**（FAILED / ROLLED_BACK）—— 那一轮收尾时
+          没能放锁；
+        * 任务还在 RUNNING / STOPPING，但这把锁已经**超时**（默认 15 分钟）——
+          进程被杀时任务行会永远停在 RUNNING；
+        * 任务记录**根本不存在**（进程死在登记之前）—— 按更短的时限（5 分钟）。
+
+        **STOPPED 不回收**：契约 0002 §7.1 明确「被停掉的那一轮不放锁」，
+        用户要先选「继续 / 撤销」—— 那是有意为之，不是陈旧。
+        """
+        try:
+            info = self.adapter.lock_info(draft_id)
+        except Exception as exc:  # noqa: BLE001 — 读不到锁就不回收
+            logger.warning(
+                "[draft_workspace] 读锁现场失败 draftId=%s errorType=%s",
+                draft_id,
+                type(exc).__name__,
+            )
+            return False
+        owner = str(info.get("owner") or "")
+        if not owner:
+            return False
+        task_id = self._lock_task_id(owner)
+        task = self.load_task(task_id) if task_id else None
+        state = str(getattr(task, "state", "") or "")
+        age = self._lock_age_seconds(str(info.get("acquiredAt") or ""))
+        stale = False
+        if state in ("FAILED", "ROLLED_BACK"):
+            stale = True
+        elif state in ("RUNNING", "STOPPING"):
+            stale = age >= _STALE_LOCK_SECONDS
+        elif not state:
+            # 任务没有记录（或状态不认识）：按「没有这一轮」的时限判定。
+            stale = age >= _STALE_ORPHAN_LOCK_SECONDS
+        if not stale:
+            return False
+        released = self.adapter.release_lock(draft_id, owner)
+        logger.info(
+            "[draft_workspace] 回收陈旧写锁 draftId=%s owner=%s taskState=%s ageSeconds=%.0f released=%s",
+            draft_id,
+            owner,
+            state or "(none)",
+            age,
+            released,
+        )
+        return True
+
+    @staticmethod
+    def _lock_task_id(owner: str) -> str:
+        """从锁持有者标识推出任务 id。
+
+        持有者标识是 ``chat:<会话 id>:<消息 id>``，任务 id 由消息 id 推导
+        （``task_<消息 id>``）—— 与 ``app/routers/agent.py`` 的规则一致。
+        """
+        text = str(owner or "")
+        if not text.startswith("chat:"):
+            return ""
+        message_id = text.rsplit(":", 1)[-1].strip()
+        return f"task_{message_id}" if message_id else ""
+
+    @staticmethod
+    def _lock_age_seconds(acquired_at: str) -> float:
+        """这把锁拿了多久（秒）。读不出来按 0 —— 读不出来**不等于**陈旧。"""
+        text = str(acquired_at or "").strip()
+        if not text:
+            return 0.0
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return 0.0
+        return max(0.0, (datetime.now() - moment).total_seconds())
 
     def release(self, draft_id: str, owner: str) -> bool:
         """放草稿写锁。不是持有者放不放掉（返回 False）。"""
@@ -1089,6 +1305,7 @@ class DraftWorkspace:
             sessionId=obj["session_id"],
             name=obj["name"] or "",
             description=str(obj.get("description") or ""),
+            runtimeParameters=_read_runtime_parameters(obj.get("runtime_parameters")),
             canUndo=cursor > 0,
             canRedo=redo_pointer > 0,
         )

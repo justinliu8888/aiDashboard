@@ -740,17 +740,21 @@ def _compare(left: Any, operator: str, operands: list[Any]) -> bool:
         return True
     if op == "GT":
         return left_number > right_number
-    if op == "GE":
+    if op in ("GE", "GTE"):
         return left_number >= right_number
     if op == "LT":
         return left_number < right_number
-    if op == "LE":
+    if op in ("LE", "LTE"):
         return left_number <= right_number
     return True
 
 
 def _matches_expression(row: dict[str, Any], expr: Any) -> bool:
-    """一个条件表达式是否命中一行（协议 Condition / ConditionGroup 形状）。"""
+    """一个条件表达式是否命中一行（协议 Condition / ConditionGroup 形状）。
+
+    也认应用内的规范形状 ``{fieldRef, op, values}`` —— 同一件事两种口径
+    会让「过滤已设置，但表格还是十行」这种假成功溜过去。
+    """
     if not isinstance(expr, dict):
         return True
     kind = str(expr.get("type") or "").upper()
@@ -764,6 +768,17 @@ def _matches_expression(row: dict[str, Any], expr: Any) -> bool:
         if logic == "NOT":
             return not any(_matches_expression(row, item) for item in conditions)
         return all(_matches_expression(row, item) for item in conditions)
+    if "left" not in expr and expr.get("fieldRef"):
+        # 应用内规范形状 → 协议形状（只在这里转一次，定义里存的仍是规范形状）。
+        expr = dict(expr)
+        expr["left"] = {"type": "FIELD", "fieldRef": expr.pop("fieldRef")}
+        if "operator" not in expr and expr.get("op"):
+            expr["operator"] = expr.pop("op")
+        if "operands" not in expr and expr.get("values") is not None:
+            values = expr.pop("values")
+            if not isinstance(values, list):
+                values = [values]
+            expr["operands"] = [{"type": "LITERAL", "value": value} for value in values]
     field_ref = _field_ref_of(expr.get("left"))
     operator = str(expr.get("operator") or "EQ")
     operands = [

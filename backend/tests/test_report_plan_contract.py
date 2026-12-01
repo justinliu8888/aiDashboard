@@ -42,6 +42,26 @@ FROZEN_PLAN_SAMPLE = {
             "explicitComponentType": None,
             "selectionReason": "按展示目的「看总量」选指标卡。",
             "columns": [],
+            # 第四批扩了方案契约：第四批的新组件（图片 / 图例 / 分隔线 /
+            # 留白 / 重复区 / 时间线 / 矩阵 / 透视表）在板块里带
+            # ``fieldBindings``。这份样例里的板块是指标卡 —— 没有绑定，
+            # 就是 ``None``。
+            "fieldBindings": None,
+            # 纯说明板块（``text``）的**正文**。指标卡板块用不上它，
+            # 就是 ``None``（不是空串 —— 空串会被当成「写了正文」）。
+            "description": None,
+            # 第五批扩了方案契约：参数面板板块带 ``parameters``（参数定义），
+            # 条件样式带 ``conditionalStyles``，比较板块带 ``comparisons``。
+            # 指标卡板块这三个都用不上，就是 ``None``。
+            "parameters": None,
+            "conditionalStyles": None,
+            "comparisons": None,
+            # 第六批扩了方案契约：板块可以声明**生成后默认隐藏**
+            # （定义保留、不进正文）。用户没提隐藏时就是 ``None``。
+            "hidden": None,
+            # 第七批扩了方案契约：交互板块带 ``interaction``（交互声明）。
+            # 指标卡板块用不上它，就是 ``None``。
+            "interaction": None,
         }
     ],
     "assumptions": ["PUE 统计口径待核实，数据待连接"],
@@ -64,6 +84,17 @@ def test_report_plan_serializes_exactly_the_frozen_field_set():
 
 
 def test_component_type_is_one_of_the_six_frozen_values():
+    """组件类型的**冻结取值域**。
+
+    首波六种（指标卡 / 折线图 / 柱状图 / 饼图 / 表格 / 文字）+
+    第四批新增八种（图片 / 图例 / 分隔线 / 留白 / 重复区 / 时间线 /
+    矩阵 / 透视表）+ 第五批新增一种（参数面板）+ 第六批新增四种
+    （页眉 / 页脚 / 目录 / 分页）+ 第七批新增十种扩展图表
+    （堆叠面积 / 散点 / 气泡 / 直方 / 箱线 / 热力 / 雷达 / 仪表盘 /
+    瀑布 / 组合图）+ 四种版式组件（地图 / 甘特 / 示意图 / 插件）——
+    取值域仍由 ``ComponentType`` 枚举**一处**定义，提示词里的清单由它
+    自动生成。
+    """
     assert [item.value for item in ComponentType] == [
         "metric_card",
         "line_chart",
@@ -71,6 +102,35 @@ def test_component_type_is_one_of_the_six_frozen_values():
         "pie_chart",
         "table",
         "text",
+        "image",
+        "legend",
+        "divider",
+        "spacer",
+        "repeater",
+        "timeline",
+        "matrix",
+        "pivot_table",
+        "parameter_panel",
+        "page_header",
+        "page_footer",
+        "toc",
+        "page_break",
+        # 第七批：扩展图表。
+        "stacked_area_chart",
+        "scatter_chart",
+        "bubble_chart",
+        "histogram_chart",
+        "boxplot_chart",
+        "heatmap_chart",
+        "radar_chart",
+        "gauge_chart",
+        "waterfall_chart",
+        "combo_chart",
+        # 版式组件。
+        "map",
+        "gantt",
+        "diagram",
+        "plugin",
     ]
 
 
@@ -149,8 +209,9 @@ def test_empty_topic_is_rejected():
 
 def test_unknown_component_type_is_rejected():
     payload = _candidate()
+    # 「radar_chart」在第七批进了合法取值域；这里换一个真正不存在的类型。
     payload["sections"] = [
-        {"title": "PUE 总览", "metricIntents": ["PUE"], "componentType": "radar_chart"}
+        {"title": "PUE 总览", "metricIntents": ["PUE"], "componentType": "hologram_chart"}
     ]
 
     with pytest.raises(PlanValidationError):

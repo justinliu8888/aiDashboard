@@ -60,13 +60,20 @@ function load() {
       });
       const card = {
         markup, selects, boxes,
+        listeners: new Map(),
+        addEventListener(name, callback) { this.listeners.set(name, callback); },
+        fire(name, event = {}) { return this.listeners.get(name)?.({ target: this, ...event }); },
         querySelectorAll(selector) {
           if (selector === ".question-select") return selects;
           if (selector === ".question-other") return boxes;
+          if (selector === "button[data-card-action]") return this._buttons || [];
           return [];
         },
         querySelector(selector) {
           if (selector === "[data-plan-body]") return { appendChild() {} };
+          if (selector === "[data-unified-confirm-card]") return this;
+          if (selector === "[data-ask-editor]" || selector === "[data-ask-answer]") return this._askParts?.[selector];
+          if (selector === "[data-ask-input]") return this._askParts?.[selector];
           return this.querySelectorAll(selector)[0];
         },
       };
@@ -74,6 +81,7 @@ function load() {
       return card;
     },
     document: {
+      querySelector() { return null; },
       createElement() {
         let content;
         return {
@@ -109,7 +117,7 @@ function load() {
   vm.createContext(sandbox);
   const names = ["lockScopeOf", "isBusy", "isInputLocked", "isAuthoritativeChoice", "menuLocksInput", "inputControlState", "syncInputControls", "setChoiceLock", "clearChoiceLock",
     "otherAnswerLabel", "otherAnswerPlaceholder", "inlineAnswerAction", "renderQuestionOptions", "bindQuestionSelects",
-    "renderOtherAnswerHtml", "showOtherAnswerHint", "bindOtherAnswers", "appendConfirmActions", "appendReadyActions", "renderedStepCard", "appendAiQuestions", "pendingEditMenuQuestion", "appendPendingEditPlan", "isTemplateEditFailure", "resolveEditStepQuestion", "restoreEditFailureMenu"];
+    "renderOtherAnswerHtml", "showOtherAnswerHint", "bindOtherAnswers", "appendConfirmActions", "appendReadyActions", "renderedStepCard", "appendAiQuestions", "pendingEditMenuQuestion", "appendPendingEditPlan", "removePendingPlanCard", "setCardBusy", "appendUnifiedConfirmCard", "isTemplateEditFailure", "resolveEditStepQuestion", "restoreEditFailureMenu"];
   vm.runInContext(names.map(snippet).join("\n"), sandbox);
   return { sandbox, cards, controls, calls, warnings };
 }
@@ -222,30 +230,39 @@ test("待确认编辑继续修改内联，READY 继续修改也不提前发动�
   assert.equal(calls.length, 1);
 });
 
-test("实际待确认计划保留占位选项，显示新动作文案并沿用后端动作值", () => {
-  const { sandbox, cards, calls } = load();
-  const menu = sandbox.appendPendingEditPlan({ planId: "plan", operations: [], draftRevision: 1 }, { question: {
-    id: "pending_edit_plan_confirm", allowsOther: true,
-    options: [
-      { value: "先占位，只显示名称", label: "先占位，只显示名称" },
-      { value: "接受修改", label: "接受修改" },
-      { value: "继续调整", label: "继续调整" },
-      { value: "取消", label: "取消" },
-    ],
-  } });
+test("实际待确认计划渲染统一确认卡：两行 + 单一操作入口（不再有下拉）", () => {
+  const { sandbox, cards } = load();
+  const menu = sandbox.appendPendingEditPlan(
+    {
+      planId: "plan", operations: [], draftRevision: 1,
+      targetLabel: "「设备耗电排名」卡片",
+      changeSummary: "将把「设备耗电排名」从饼图改成柱状图。",
+    },
+    {
+      question: {
+        id: "pending_edit_plan_confirm", allowsOther: true,
+        options: [
+          { value: "接受修改", label: "接受修改" },
+          { value: "继续调整", label: "继续调整" },
+          { value: "取消", label: "取消" },
+        ],
+      },
+    }
+  );
   const card = cards.at(-1);
-  assert.match(card.markup, /<option value="继续调整">继续修改<\/option>/);
-  assert.match(card.markup, /<option value="取消">撤回上一步<\/option>/);
-  assert.match(card.markup, /<option value="接受修改">接受修改<\/option>/);
-  assert.match(card.markup, /先占位，只显示名称/);
-  assert.equal(menu.options.length, 4);
-  card.selects[0].value = "继续调整";
-  card.selects[0].fire("change");
-  assert.equal(calls.length, 0);
-  assert.equal(card.boxes[0].classList.contains("hidden"), false);
-  card.selects[0].value = "接受修改";
-  card.selects[0].fire("change");
-  assert.equal(calls[0].text, "接受修改");
+  // 统一确认卡：改哪儿 / 怎么改 两行，变化逐条写实际差异。
+  assert.match(card.markup, /data-unified-confirm-card/);
+  assert.match(card.markup, /改哪儿/);
+  assert.match(card.markup, /怎么改/);
+  assert.match(card.markup, /「设备耗电排名」卡片/);
+  assert.match(card.markup, /将把「设备耗电排名」从饼图改成柱状图/);
+  // 02：工具回执与内部字段不再上卡；同一候选只有一个操作入口。
+  assert.doesNotMatch(card.markup, /具体改什么/);
+  assert.doesNotMatch(card.markup, /已应用一批展示操作/);
+  assert.equal(card.selects.length, 0);
+  // 当前候选身份写给输入锁与单入口判定。
+  assert.equal(sandbox.session.currentPendingPlanId, "plan");
+  assert.equal(menu, card);
 });
 
 test("请求忙时禁用原卡输入，点击和 Enter 均不提交", async () => {

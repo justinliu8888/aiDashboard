@@ -31,6 +31,17 @@ from app.services.effective_combination import (
     normalize_combination,
     validate_combination,
 )
+from app.services.report_component_registry import (
+    MATRIX_FIELDS,
+    PIVOT_FIELDS,
+    TIMELINE_FIELDS,
+    field_of,
+    field_refs,
+    image_asset,
+    image_asset_refs,
+    legend_symbol,
+    legend_symbol_refs,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -48,9 +59,35 @@ SUPPORTED_COMPONENT_TYPES = {
     "ANALYSIS",
     # 容器（分组）：只管排列与阅读顺序，**没有数据**（契约 0002 §1）。
     "CONTAINER",
+    # ---- 第四批：图片 / 图例 / 分隔线 / 留白 / 重复区 / 时间线 / 矩阵 / 透视表 ----
+    "IMAGE",
+    "LEGEND",
+    "DIVIDER",
+    "SPACER",
+    "REPEATER",
+    "TIMELINE",
+    "MATRIX",
+    "PIVOT_TABLE",
+    # ---- 第五批：参数面板（用户可设置参数、选择口径的网页区域）----
+    "PARAMETER_PANEL",
+    # ---- 第六批：打印专属组件（页眉 / 页脚 / 目录 / 分页）----
+    "PAGE_HEADER",
+    "PAGE_FOOTER",
+    "TOC",
+    "PAGE_BREAK",
+    # ---- 第七批：地图 / 甘特 / 关系图 / 注册插件 ----
+    "MAP",
+    "GANTT",
+    "DIAGRAM",
+    "PLUGIN",
 }
 #: 本批支持的图型（第二批）。STACKED_BAR / DONUT 是**独立图型**，
 #: 不能映射到 BAR / PIE —— 协议与渲染都按真实图型区分。
+#:
+#: 第七批新增十种（STACKED_AREA / SCATTER / BUBBLE / HISTOGRAM / BOXPLOT /
+#: HEATMAP / RADAR / GAUGE / WATERFALL / COMBO）—— 每一都要求
+#: **自己的字段通道**（散点要 x/y、气泡要第三个数值通道……），
+#: 不能拿折线图占位。
 SUPPORTED_CHART_KINDS = {
     "LINE",
     "AREA",
@@ -58,7 +95,37 @@ SUPPORTED_CHART_KINDS = {
     "STACKED_BAR",
     "PIE",
     "DONUT",
+    "STACKED_AREA",
+    "SCATTER",
+    "BUBBLE",
+    "HISTOGRAM",
+    "BOXPLOT",
+    "HEATMAP",
+    "RADAR",
+    "GAUGE",
+    "WATERFALL",
+    "COMBO",
 }
+
+#: 第四批新增的组件类型（协议 §4 区域类型目录）。
+BATCH4_COMPONENT_TYPES = (
+    "IMAGE",
+    "LEGEND",
+    "DIVIDER",
+    "SPACER",
+    "REPEATER",
+    "TIMELINE",
+    "MATRIX",
+    "PIVOT_TABLE",
+)
+
+#: **静态装饰类**组件：不带数据、不消费结果，也没有「无数据」这一说。
+#:
+#: 分隔线与留白是**布局元素** —— 画成空数据卡是错的（第四批 X01）。
+STATIC_COMPONENT_TYPES = {"DIVIDER", "SPACER"}
+
+#: **带数据消费**的组件：需要绑定已有结构化结果。
+BOUND_RESULT_COMPONENT_TYPES = {"REPEATER", "TIMELINE", "MATRIX", "PIVOT_TABLE"}
 
 # 派生列类型（与 report_draft_service 的常量保持一致）
 SUPPORTED_DERIVED_KINDS = {
@@ -126,6 +193,92 @@ def _catalog(source_ref: str) -> dict[str, Any] | None:
     from app.services.catalog_mock_service import get_catalog
 
     return get_catalog(source_ref)
+
+
+# --------------------------------------------------------------------------
+# 第七批：图型专属的字段通道校验
+# --------------------------------------------------------------------------
+#
+# 散点必须有 x/y 两个数值通道，气泡必须再多一个数值通道，热力必须有
+# x/y/色阶 —— 缺了就**明确拒绝**。
+#
+# **不能让它悄悄退化成折线**：那正是本批要消灭的行为。
+#
+# 通道取值域只定义一次（``extended_contract``），这里读它。
+
+def _declared_channels(component: dict[str, Any]) -> dict[str, str]:
+    """区域组件声明的通道 → 字段引用。"""
+    channels: dict[str, str] = {}
+    encodings = component.get("encodings")
+    if not isinstance(encodings, list):
+        return channels
+    for item in encodings:
+        if not isinstance(item, dict):
+            continue
+        channel = str(item.get("channel") or "").strip().upper()
+        if not channel:
+            continue
+        channels[channel] = str(item.get("fieldRef") or "").strip()
+    return channels
+
+
+def _chart_channel_issues(
+    rid: str, idx: int, component: dict[str, Any], chart_kind: str
+) -> list[ValidationIssue]:
+    """图型专属的通道校验（只管第七批新图型）。"""
+    from app.services.extended_contract import (
+        EXTENDED_CHART_KINDS,
+        EXTENDED_CHANNELS,
+    )
+
+    entry = EXTENDED_CHART_KINDS.get(str(chart_kind or "").strip().upper())
+    if not entry:
+        return []
+
+    issues: list[ValidationIssue] = []
+    channels = _declared_channels(component)
+
+    # 未知通道：明确拒绝，不静默忽略。
+    for channel in channels:
+        if channel not in EXTENDED_CHANNELS:
+            issues.append(
+                _issue(
+                    "CAPABILITY",
+                    "CHART_CHANNEL_UNKNOWN",
+                    f"区域 {rid} 的图表用了不支持的通道：{channel}",
+                    path=f"/regions{idx}/component/encodings",
+                    suggestion=(
+                        "可用通道：" + " / ".join(EXTENDED_CHANNELS) + "。"
+                    ),
+                )
+            )
+
+    # 必填通道：缺一个就是非法形状。
+    for channel in entry["requiredChannels"]:
+        if channel not in channels:
+            issues.append(
+                _issue(
+                    "STRUCTURE",
+                    "CHART_CHANNEL_MISSING",
+                    f"区域 {rid} 的 {chart_kind} 图缺少必填通道：{channel}",
+                    path=f"/regions{idx}/component/encodings",
+                    suggestion=(
+                        f"{entry['label']}需要声明 {channel} 通道"
+                        f"（{'、'.join(entry['requiredChannels'])}）。"
+                    ),
+                )
+            )
+        elif not channels.get(channel):
+            issues.append(
+                _issue(
+                    "STRUCTURE",
+                    "CHART_CHANNEL_FIELD_EMPTY",
+                    f"区域 {rid} 的 {chart_kind} 图的 {channel} 通道没有字段。",
+                    path=f"/regions{idx}/component/encodings",
+                    suggestion=f"给 {channel} 通道填一个字段引用。",
+                )
+            )
+    return issues
 
 
 def _metric(metric_ref: str) -> dict[str, Any] | None:
@@ -688,6 +841,316 @@ def validate_definition(definition_draft: dict[str, Any] | None) -> ValidationRe
                     suggestion="改成 LINE / AREA / BAR / PIE 之一。",
                     )
                 )
+            else:
+                # 第七批：图型**专属的字段通道校验**。
+                #
+                # 散点必须有 x/y 两个数值通道，气泡必须再多一个数值通道，
+                # 热力必须有 x/y/色阶三个 —— 缺了就**明确拒绝**，
+                # 不能让它悄悄退化成折线（那正是本批要消灭的行为）。
+                issues.extend(_chart_channel_issues(rid, idx, component, chart_kind))
+
+        # ---- 第七批：区域级**点击交互**校验 --------------------------------
+        #
+        # 动作类型、目标是否已登记 —— 写错就**明确拒绝**。
+        # 一条配错的交互留着比没有更糟：用户点了没反应，还以为系统坏了。
+        if region.get("interaction") is not None:
+            from app.services.interaction_service import validate_interaction
+
+            for entry in validate_interaction(region, region_id=rid):
+                issues.append(
+                    _issue(
+                        str(entry.get("layer") or "STRUCTURE"),
+                        str(entry.get("code") or "INTERACTION_INVALID"),
+                        str(entry.get("message") or "交互声明不合法。"),
+                        path=f"/regions{idx}/interaction",
+                    )
+                )
+
+        # ---- 第四批：新增组件类型的**专属**校验 -------------------------
+        #
+        # 这一段的判据都来自协议（report-definition-v1.md §4 区域类型目录）
+        # 与登记处（``report_component_registry``）：取值域只定义一次。
+        if ctype == "IMAGE":
+            asset_ref = str(component.get("assetRef") or "")
+            if not asset_ref:
+                issues.append(
+                    _issue(
+                        "STRUCTURE",
+                        "IMAGE_ASSET_REF_MISSING",
+                        f"区域 {rid} 的图片没有声明 assetRef。",
+                        path=f"/regions{idx}/component/assetRef",
+                        suggestion="改成已登记的本地示意图片。",
+                    )
+                )
+            elif image_asset(asset_ref) is None:
+                issues.append(
+                    _issue(
+                        "CAPABILITY",
+                        "IMAGE_ASSET_UNKNOWN",
+                        f"区域 {rid} 引用的图片资产 {asset_ref!r} 没有登记。",
+                        path=f"/regions{idx}/component/assetRef",
+                        suggestion=(
+                            "改成已登记的资产之一："
+                            + "、".join(image_asset_refs())
+                            + "。"
+                        ),
+                    )
+                )
+            if not str(component.get("alt") or "").strip():
+                issues.append(
+                    _issue(
+                        "STRUCTURE",
+                        "IMAGE_ALT_MISSING",
+                        f"区域 {rid} 的图片没有替代文本（alt）。",
+                        path=f"/regions{idx}/component/alt",
+                        suggestion="补一句替代文本：图片加载失败时显示它。",
+                    )
+                )
+            fit = str(component.get("fit") or "CONTAIN").upper()
+            if fit not in ("CONTAIN", "COVER"):
+                issues.append(
+                    _issue(
+                        "STRUCTURE",
+                        "IMAGE_FIT_INVALID",
+                        f"区域 {rid} 的图片适配方式非法：{fit!r}",
+                        path=f"/regions{idx}/component/fit",
+                        suggestion="改成 CONTAIN（完整显示）或 COVER（填满裁切）。",
+                    )
+                )
+        elif ctype == "LEGEND":
+            items = component.get("items")
+            if not isinstance(items, list) or not items:
+                issues.append(
+                    _issue(
+                        "STRUCTURE",
+                        "LEGEND_ITEMS_EMPTY",
+                        f"区域 {rid} 的独立图例没有任何图例项。",
+                        path=f"/regions{idx}/component/items",
+                        suggestion="至少给一项：名称 + 颜色。",
+                    )
+                )
+            else:
+                for item_index, item in enumerate(items):
+                    if not isinstance(item, dict):
+                        issues.append(
+                            _issue(
+                                "STRUCTURE",
+                                "LEGEND_ITEM_INVALID",
+                                f"区域 {rid} 的第 {item_index + 1} 个图例项不是对象。",
+                                path=f"/regions{idx}/component/items/{item_index}",
+                            )
+                        )
+                        continue
+                    if not str(item.get("label") or "").strip():
+                        issues.append(
+                            _issue(
+                                "STRUCTURE",
+                                "LEGEND_ITEM_LABEL_MISSING",
+                                f"区域 {rid} 的第 {item_index + 1} 个图例项没有名称。",
+                                path=f"/regions{idx}/component/items/{item_index}/label",
+                            )
+                        )
+                    if not str(item.get("color") or "").strip():
+                        issues.append(
+                            _issue(
+                                "STRUCTURE",
+                                "LEGEND_ITEM_COLOR_MISSING",
+                                f"区域 {rid} 的第 {item_index + 1} 个图例项没有颜色。",
+                                path=f"/regions{idx}/component/items/{item_index}/color",
+                            )
+                        )
+                    symbol_ref = item.get("symbolRef")
+                    if symbol_ref and legend_symbol(symbol_ref) is None:
+                        issues.append(
+                            _issue(
+                                "CAPABILITY",
+                                "LEGEND_SYMBOL_UNKNOWN",
+                                f"区域 {rid} 的第 {item_index + 1} 个图例项用了"
+                                f"没登记的符号 {symbol_ref!r}。",
+                                path=f"/regions{idx}/component/items/{item_index}/symbolRef",
+                                suggestion=(
+                                    "改成已登记的符号之一："
+                                    + "、".join(legend_symbol_refs())
+                                    + "，或留空。"
+                                ),
+                            )
+                        )
+        elif ctype == "DIVIDER":
+            orientation = str(component.get("orientation") or "HORIZONTAL").upper()
+            if orientation not in ("HORIZONTAL", "VERTICAL"):
+                issues.append(
+                    _issue(
+                        "STRUCTURE",
+                        "DIVIDER_ORIENTATION_INVALID",
+                        f"区域 {rid} 的分隔线方向非法：{orientation!r}",
+                        path=f"/regions{idx}/component/orientation",
+                        suggestion="改成 HORIZONTAL（水平）或 VERTICAL（垂直）。",
+                    )
+                )
+        elif ctype == "SPACER":
+            size = component.get("size")
+            if not isinstance(size, dict) or "value" not in size:
+                issues.append(
+                    _issue(
+                        "STRUCTURE",
+                        "SPACER_SIZE_MISSING",
+                        f"区域 {rid} 的留白没有声明尺寸。",
+                        path=f"/regions{idx}/component/size",
+                        suggestion="给一个尺寸，例如 24 像素。",
+                    )
+                )
+        elif ctype == "REPEATER":
+            group_fields = component.get("groupFields")
+            if not isinstance(group_fields, list) or not group_fields:
+                issues.append(
+                    _issue(
+                        "STRUCTURE",
+                        "REPEATER_GROUP_FIELDS_EMPTY",
+                        f"区域 {rid} 的重复区没有声明分组字段。",
+                        path=f"/regions{idx}/component/groupFields",
+                        suggestion="至少给一个分组字段（例如设备名称）。",
+                    )
+                )
+            children = region.get("children")
+            if not isinstance(children, list) or not children:
+                issues.append(
+                    _issue(
+                        "STRUCTURE",
+                        "REPEATER_CHILDREN_EMPTY",
+                        f"区域 {rid} 的重复区里没有子模板。",
+                        path=f"/regions{idx}/children",
+                        suggestion="把要每组重复的内容放进重复区里。",
+                    )
+                )
+        elif ctype == "TIMELINE":
+            for field_name, catalog in (
+                ("timeFieldRef", TIMELINE_FIELDS),
+                ("labelFieldRef", TIMELINE_FIELDS),
+            ):
+                value = str(component.get(field_name) or "")
+                if not value:
+                    issues.append(
+                        _issue(
+                            "STRUCTURE",
+                            "TIMELINE_FIELD_MISSING",
+                            f"区域 {rid} 的时间线没有声明 {field_name}。",
+                            path=f"/regions{idx}/component/{field_name}",
+                        )
+                    )
+                elif field_of(catalog, value) is None:
+                    issues.append(
+                        _issue(
+                            "FIELD",
+                            "TIMELINE_FIELD_UNKNOWN",
+                            f"区域 {rid} 的时间线字段 {value!r} 不在可用字段里。",
+                            path=f"/regions{idx}/component/{field_name}",
+                            suggestion=(
+                                "可用字段："
+                                + "、".join(field_refs(catalog))
+                                + "。"
+                            ),
+                        )
+                    )
+            category_ref = str(component.get("categoryFieldRef") or "")
+            if category_ref and field_of(TIMELINE_FIELDS, category_ref) is None:
+                issues.append(
+                    _issue(
+                        "FIELD",
+                        "TIMELINE_FIELD_UNKNOWN",
+                        f"区域 {rid} 的时间线分类字段 {category_ref!r} 不在可用字段里。",
+                        path=f"/regions{idx}/component/categoryFieldRef",
+                        suggestion=(
+                            "可用字段：" + "、".join(field_refs(TIMELINE_FIELDS)) + "。"
+                        ),
+                    )
+                )
+        elif ctype == "MATRIX":
+            for field_name in ("rowFieldRef", "columnFieldRef", "valueFieldRef"):
+                value = str(component.get(field_name) or "")
+                if not value:
+                    issues.append(
+                        _issue(
+                            "STRUCTURE",
+                            "MATRIX_FIELD_MISSING",
+                            f"区域 {rid} 的矩阵没有声明 {field_name}。",
+                            path=f"/regions{idx}/component/{field_name}",
+                        )
+                    )
+                elif field_of(MATRIX_FIELDS, value) is None:
+                    issues.append(
+                        _issue(
+                            "FIELD",
+                            "MATRIX_FIELD_UNKNOWN",
+                            f"区域 {rid} 的矩阵字段 {value!r} 不在可用字段里。",
+                            path=f"/regions{idx}/component/{field_name}",
+                            suggestion=(
+                                "可用字段：" + "、".join(field_refs(MATRIX_FIELDS)) + "。"
+                            ),
+                        )
+                    )
+            if not isinstance(component.get("format"), dict):
+                issues.append(
+                    _issue(
+                        "STRUCTURE",
+                        "MATRIX_FORMAT_MISSING",
+                        f"区域 {rid} 的矩阵没有声明值格式。",
+                        path=f"/regions{idx}/component/format",
+                    )
+                )
+        elif ctype == "PIVOT_TABLE":
+            for field_name in ("rowDimensions", "columnDimensions", "valueFields"):
+                value = component.get(field_name)
+                if not isinstance(value, list) or not value:
+                    issues.append(
+                        _issue(
+                            "STRUCTURE",
+                            "PIVOT_DIMENSIONS_EMPTY",
+                            f"区域 {rid} 的透视表没有声明 {field_name}。",
+                            path=f"/regions{idx}/component/{field_name}",
+                        )
+                    )
+                    continue
+                for item_index, item in enumerate(value):
+                    if field_of(PIVOT_FIELDS, str(item or "")) is None:
+                        issues.append(
+                            _issue(
+                                "FIELD",
+                                "PIVOT_FIELD_UNKNOWN",
+                                f"区域 {rid} 的透视表字段 {item!r} 不在可用字段里。",
+                                path=f"/regions{idx}/component/{field_name}/{item_index}",
+                                suggestion=(
+                                    "可用字段：" + "、".join(field_refs(PIVOT_FIELDS)) + "。"
+                                ),
+                            )
+                        )
+            # 总计开关**必须有合法的汇总绑定**（协议 §8）：
+            # 绑定不在这儿就不能开 —— 不许把明细重新求和当作总计。
+            summaries = (region.get("binding") or {}).get("summaries")
+            for flag_name, summary_field in (
+                ("showRowTotals", "rowTotals"),
+                ("showColumnTotals", "columnTotals"),
+            ):
+                if component.get(flag_name) is not True:
+                    continue
+                bound = any(
+                    isinstance(item, dict)
+                    and str(item.get("fieldRef") or "") == summary_field
+                    for item in (summaries or [])
+                )
+                if not bound:
+                    issues.append(
+                        _issue(
+                            "FIELD",
+                            "PIVOT_TOTALS_BINDING_MISSING",
+                            f"区域 {rid} 打开了 {flag_name}，但没有绑定对应的"
+                            "汇总结果。",
+                            path=f"/regions{idx}/component/{flag_name}",
+                            suggestion=(
+                                "先把已算好的汇总结果绑定到 "
+                                f"binding.summaries[{summary_field}]，再打开总计。"
+                            ),
+                        )
+                    )
 
         # ---- 字段层：有 data.inputs 的区域要指向已声明的 dataset ----
         data = region.get("data") or {}

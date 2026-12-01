@@ -25,6 +25,9 @@ const session = {
   designSessionId: null,
   reportDefinitionId: null,
   baseDefinitionRevision: null,
+  // 服务端**当前** pendingEditPlan 的 planId（会话恢复时带上）：
+  // 历史回放的候选卡只有它是可操作的，其余只读。
+  currentPendingPlanId: null,
   definition: null, // 当前草稿（用于应用 changeSet 和用户编辑）
   policy: null,     // 当前报表策略草稿
   editingTargetRegionId: null, // 5.5 用户编辑模版中当前指向的 section
@@ -97,6 +100,32 @@ const sessionApi = {
       body: JSON.stringify({ title }),
     });
   },
+  // 第五批：**会话级**参数应用。
+  //
+  // 草稿对象还没建出来的时候（报表刚生成、还没保存），参数面板也必须能用 ——
+  // 这时候运行值跟着会话快照的预览上下文走。
+  //
+  // 错误详情要单独解析：面板上要把服务端说的原因**原样**显示给用户
+  //（越界、必填、只读都是服务端说的，前端不自己编）。
+  async applyParameters(sessionId, payload) {
+    const res = await fetch(
+      API_BASE + "/api/sessions/" + encodeURIComponent(sessionId) + "/parameters/apply",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload || {}),
+      },
+    );
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const body = await res.json();
+        detail = body?.detail || body?.message || "";
+      } catch (e) { /* 响应体不是 JSON：只报状态码 */ }
+      throw new Error(detail ? `HTTP ${res.status}：${detail}` : `HTTP ${res.status}`);
+    }
+    return res.json();
+  },
   workspaces() {
     return this.request("/api/workspaces");
   },
@@ -143,6 +172,23 @@ const draftApi = {
       method: "POST",
       body: JSON.stringify({ sessionId: sessionId || null }),
     });
+  },
+  // 第五批：应用参数面板上的取值（运行参数 —— 不改模板默认值、不进撤销历史）。
+  applyParameters(draftId, payload) {
+    return this.request("/api/drafts/" + encodeURIComponent(draftId) + "/parameters/apply", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  },
+  // 第七批：执行一次点击交互（筛选参数 / 钻取 / 已登记链接）。
+  executeInteraction(draftId, payload) {
+    return this.request(
+      "/api/drafts/" + encodeURIComponent(draftId) + "/interactions/execute",
+      {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
+      }
+    );
   },
   stopTask(taskId) {
     return this.request("/api/draft-tasks/" + encodeURIComponent(taskId) + "/stop", {
@@ -211,6 +257,11 @@ let sessionRestoreToken = 0;
 // 历史回放期间是否已经画过业务菜单。
 // 查询轮也会把原待确认菜单带回来，已经画过就别再画一张重复的。
 let businessMenuReplayed = false;
+
+// 第五批：参数面板的请求序号。
+// 连续点「应用」时，后发先至的旧响应不能覆盖新结果 —— 回来时序号不是最新的
+// 那一次就丢弃（见 applyDraftParameters）。
+let parameterRequestSeq = 0;
 
 // --------------------------------------------------------------------------
 // 文字方案（#19 先确认，再生成；#66 底部追加最新版）
@@ -902,11 +953,19 @@ function isAuthoritativeChoice(choice) {
 function menuLocksInput(choice, planWaiting = false) {
   if (planWaiting) return true;
   if (!isAuthoritativeChoice(choice)) return false;
+  // **服务端明确不锁**（20261123 重构 05：待确认修改卡等待期间聊天可用，
+  // 另提的修改排队）：lockScope=none 的卡不再因为「有选项」把输入框锁住。
+  if (lockScopeOf(choice) === LOCK_SCOPE_NONE) return false;
   const scope = lockScopeOf(choice);
   return (
     scope === LOCK_SCOPE_INPUT_AND_MENU
     || Boolean(choice?.options?.length)
-    || choice?.allowsOther === true
+    // 「其他」只有**卡片里真有那个输入**（inlineEdit 的两段式 / 有选项的下拉）
+    // 才锁普通输入：没选项又没 inlineEdit 的追问卡（方案阶段的
+    // plan_clarification：allowsOther + 空 options + lockScope=menu_only）
+    // 卡片本身没有任何作答控件，唯一入口就是底部输入框 —— 再锁就是死路。
+    // 后端口径本来就是 menu_only（「追问允许自由作答」），这里保持一致。
+    || (choice?.allowsOther === true && choice?.inlineEdit === true)
     // 文字型待决（「直接填写」）：合法入口是卡片里的**专用输入**，
     // 普通聊天框必须锁住 —— 否则这一步就有两个入口，
     // 用户能从普通输入绕过这一步的约束（契约 §3.3）。
@@ -979,7 +1038,28 @@ function syncInputLockHint(controls) {
 
 function syncInputControls() {
   const busy = isBusy();
-  const controls = inputControlState(lockedChoice, busy, hasPendingPlan());
+  let controls = inputControlState(lockedChoice, busy, hasPendingPlan());
+  // 有效候选待确认时**锁住底部普通聊天**（20261130 第二次手动验收 03）：
+  // 提问 / 纠正 / 确认 / 取消都在卡上完成；服务端对直发的普通请求做同样
+  // 的拒绝（edit_card_pending）。锁只看服务端认可的那份候选
+  // （session.currentPendingPlanId 由服务端响应 / 会话详情写入）。
+  const editCardWaiting = Boolean(session?.currentPendingPlanId) &&
+    Boolean(
+      document.querySelector(
+        '[data-unified-confirm-card][data-pending-plan="' + session.currentPendingPlanId + '"]'
+      )
+    );
+  if (editCardWaiting && !controls.inputLocked) {
+    const cardHint = "请先处理上方的修改卡";
+    controls = {
+      ...controls,
+      inputLocked: true,
+      inputDisabled: true,
+      sendDisabled: true,
+      placeholder: cardHint,
+      hint: cardHint,
+    };
+  }
   const input = $("chat-input");
   // Pending choices are answered inside their card, never through ordinary chat.
   input.disabled = controls.inputDisabled;
@@ -1001,7 +1081,14 @@ function syncInputControls() {
   syncInputLockHint(controls);
   document.querySelectorAll("[data-quick], #btn-regenerate").forEach((button) => {
     // 快捷生成 / 重新生成是**操作**，不是提问：待确认菜单没选完之前仍然不给点。
-    button.disabled = controls.quickDisabled;
+    // **例外（20261123 重构 05 §1）**：统一修改确认卡（lockScope=none）
+    // 等待期间**重新生成必须可点** —— 它要作废的就是这份候选；
+    // 真正锁输入的那些菜单（lockScope=input_and_menu）照旧禁用。
+    const quickLockOverrides =
+      button.id === "btn-regenerate" &&
+      lockedChoice &&
+      !menuLocksInput(lockedChoice, false);
+    button.disabled = quickLockOverrides ? Boolean(busy) : controls.quickDisabled;
   });
   const selects = document.querySelectorAll(".question-select");
   // 优先启用与当前锁对应的那一个（恢复历史会话时页面上可能有多个下拉框）。
@@ -1702,7 +1789,11 @@ function appendDebugTrace({ text, state, isAdvance, history = false }) {
             <span class="mx-1.5 text-slate-300">|</span>
             <span class="font-medium text-slate-600">message</span>: <span class="mono">${esc(text)}</span>
           </div>
-          <div class="debug-rows max-h-56 overflow-y-auto no-bar divide-y divide-slate-100"></div>
+          <div class="debug-workflow hidden px-3.5 py-2 border-b border-slate-100"></div>
+          <details class="debug-details px-3.5 py-2">
+            <summary class="cursor-pointer select-none text-blue-600 text-[11px]">查看详情（ReAct 逐轮 / 参数与返回 / 错误）</summary>
+            <div class="debug-rows max-h-56 overflow-y-auto no-bar divide-y divide-slate-100 mt-1"></div>
+          </details>
         </div>
       </div>
     </div>
@@ -2332,6 +2423,43 @@ function renderTraceRoundBody(data, options = {}) {
   `;
 }
 
+// ===== 五步工作摘要（验收 08-手动验收v1）=====
+//
+// 正文是服务端从既有 trace 事件确定性整理出来的（edit_trace_service
+// 的 build_workflow_steps），这里**只渲染**：每步一行（步骤名 + 1–2 行
+// 摘要），没走到的步骤服务端本来就不会给，这里也不补占位。
+
+const WORKFLOW_STEP_ICONS = {
+  "理解任务": "mdi:lightbulb-on-outline",
+  "定位卡片": "mdi:crosshairs-gps",
+  "编排工具": "mdi:tools",
+  "草稿试做": "mdi:flask-outline",
+  "处理结果": "mdi:flag-checkered",
+};
+
+/**
+ * 五步工作摘要的 HTML（纯函数，自检与 DOM 更新共用同一份实现）。
+ *
+ * 步骤名不在已知五步里也照常渲染（不丢事实）；摘要为空的步骤跳过。
+ */
+function renderWorkflowStepsHtml(steps) {
+  if (!Array.isArray(steps) || !steps.length) return "";
+  const rows = steps
+    .filter((step) => step && (String(step.summary || "").trim() || String(step.step || "").trim()))
+    .map((step) => {
+      const name = String(step.step || "").trim();
+      const summary = String(step.summary || "").trim();
+      const icon = WORKFLOW_STEP_ICONS[name] || "mdi:checkbox-blank-circle-outline";
+      return `
+        <div class="debug-workflow-row flex gap-2 items-start py-1">
+          <iconify-icon class="shrink-0 mt-0.5 text-slate-400" icon="${esc(icon)}"></iconify-icon>
+          <span class="shrink-0 font-medium text-slate-600 w-16">${esc(name)}</span>
+          <span class="flex-1 text-slate-600 break-words">${esc(summary)}</span>
+        </div>`;
+    });
+  return rows.join("");
+}
+
 // 自检出口：把这几个纯函数挂出去，node 自检脚本按同一份实现跑。
 if (typeof window !== "undefined") {
   window.WorkbenchTraceRender = {
@@ -2342,6 +2470,7 @@ if (typeof window !== "undefined") {
     traceStepStatus,
     traceStepGroups,
     renderTraceRoundBody,
+    renderWorkflowStepsHtml,
     renderTraceRoundLayers,
     renderTraceRoundCalls,
     renderTraceRoundTechnical,
@@ -2349,6 +2478,26 @@ if (typeof window !== "undefined") {
 }
 
 // ===== TRACE RENDER PURE END =====
+
+/**
+ * 把五步工作摘要画进卡片的**默认摘要区**。
+ *
+ * steps 为空数组或缺失（旧数据）→ 摘要区保持隐藏，不铺占位 ——
+ * 「查看详情」里的逐轮记录就是那时的全部内容。
+ */
+function renderWorkflowSteps(card, steps) {
+  if (!card) return;
+  const box = card.querySelector(".debug-workflow");
+  if (!box) return;
+  const html = renderWorkflowStepsHtml(steps);
+  if (!html) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = html;
+  box.classList.remove("hidden");
+}
 
 /**
  * 渲染（或更新）一行「ReAct 第 N 轮」。
@@ -2396,6 +2545,8 @@ function addTraceRoundRow(card, data) {
   if (hasRevision) {
     card._roundRevisions.set(key, stored === undefined ? incoming : Math.max(stored, incoming));
   }
+  // 流式随轮次推送带上**最新**五步摘要 → 默认摘要区同步更新。
+  if (Array.isArray(data.workflowSteps)) renderWorkflowSteps(card, data.workflowSteps);
   refreshDebugCard(card);
   scrollDebugRows(card);
   scrollChatBottom();
@@ -2412,6 +2563,9 @@ function renderTraceRoundsFromSummary(card, summary) {
       messageId: round.messageId || summary.messageId || "",
     });
   });
+  // final / 历史回放以摘要里的五步收口；旧数据没有这个字段 → 摘要区
+  // 维持流式阶段已有的内容（没有就隐藏），**不**凭空补。
+  if (Array.isArray(summary.workflowSteps)) renderWorkflowSteps(card, summary.workflowSteps);
 }
 
 /**
@@ -2424,7 +2578,12 @@ function renderTraceRoundsFromSummary(card, summary) {
 function appendTraceHistoryCard(payload) {
   const summary = payload?.debug?.traceSummary;
   const rounds = summary?.rounds;
-  if (!Array.isArray(rounds) || !rounds.length) return null;
+  const steps = summary?.workflowSteps;
+  // 有逐轮**或**五步摘要才画卡：规则路径的请求没有 ReAct 轮次，
+  // 但有五步摘要（验收 08）—— 只看轮次会把这类请求的历史 Trace 丢掉。
+  if (!Array.isArray(rounds) || !rounds.length) {
+    if (!Array.isArray(steps) || !steps.length) return null;
+  }
   const card = appendDebugTrace({
     text: payload?.reply || "",
     state: payload?.state || "",
@@ -2832,6 +2991,16 @@ function hasRenderedActionableEntry(choice) {
     if (cards.some((card) => card.getAttribute("data-step-id") === stepId)) return true;
   }
   const id = String(choice.id || "");
+  // 统一确认卡就是候选待决菜单（pending_edit_plan_confirm）的可操作入口
+  // （20261130 第二次手动验收 02）：屏上有**当前候选**的那张统一卡时，
+  // 这个菜单不算「缺入口」—— 再拉会话详情补画通用问题卡，就会出现
+  // 第二个「需要你补充信息」入口。
+  if (id === "pending_edit_plan_confirm" && session.currentPendingPlanId) {
+    const card = Array.from(document.querySelectorAll("[data-unified-confirm-card]")).find(
+      (el) => el.getAttribute("data-pending-plan") === session.currentPendingPlanId
+    );
+    if (card && !card.closest("[data-history]")) return true;
+  }
   if (!id) return false;
   const selects = Array.from(document.querySelectorAll(".question-select"));
   if (selects.some((select) => select.dataset.questionId === id && !select.disabled)) return true;
@@ -3324,6 +3493,22 @@ function readPendingEditPlan(data) {
     operations: Array.isArray(operations) ? operations : operations ? [operations] : [],
     summary: readText(pickValue(raw, EDIT_PLAN_CONTRACT.summaryKeys)),
     unverified: readText(pickValue(raw, EDIT_PLAN_CONTRACT.unverifiedKeys)),
+    // 20261123 重构：统一修改确认卡。「改哪儿」用报表上的名称，
+    // 「怎么改」按试做出来的实际差异说；带这两个字段的候选画新版卡。
+    targetLabel: readText(pickValue(raw, ["targetLabel", "target_label"])),
+    changeSummary: readText(pickValue(raw, ["changeSummary", "change_summary"])),
+    planFormat: String(pickValue(raw, ["planFormat", "plan_format"]) || ""),
+    replacedPlanId: readText(pickValue(raw, ["replacedPlanId", "replaced_plan_id"])),
+    correctionFailed: pickValue(raw, ["correctionFailed"]) === true,
+    correctionRow: readText(pickValue(raw, ["correctionRow", "correction_row"])),
+    // **草稿身份**（版本与候选确认共用链路）：候选基于哪份草稿对象、
+    // 哪个工作区编辑版本。服务端随候选公开（新出卡 / 纠正后 / 会话恢复
+    // 都带）；旧候选没有 → null，走既有的 baseDefinitionRevision 兼容判断。
+    draftId: readText(pickValue(raw, ["draftId", "draft_id"])),
+    workspaceRevision:
+      pickValue(raw, ["workspaceRevision", "workspace_revision"]) === undefined
+        ? null
+        : Number(pickValue(raw, ["workspaceRevision", "workspace_revision"])),
   };
 }
 
@@ -3400,7 +3585,34 @@ function finalPreviewBadge(region) {
 
 // 计划绑定的草稿版本和当前草稿不一致 = 这份计划已经过期，不能直接接受
 function isPendingPlanStale(plan) {
-  if (!plan || plan.draftRevision === null) return false;
+  if (!plan) return false;
+  // **绑定工作区的候选**：与页面当前的工作区**身份和版本**比对 ——
+  // 不拿 baseDefinitionRevision。响应里原始定义的 ``metadata.revision``
+  // 是落库展示戳（可能停在 0），候选带的是工作区编辑版本（可能已是 1），
+  // 两个口径混着比会把刚出的新卡误判成「过期」禁掉按钮
+  // （实测：候选与工作区都是 1，卡却被禁）。
+  if (plan.workspaceRevision !== undefined && plan.workspaceRevision !== null) {
+    if (plan.draftId && session.draftId && plan.draftId !== session.draftId) {
+      // 候选属于另一份草稿对象：过期。
+      return true;
+    }
+    if (
+      session.draftRevision !== null &&
+      session.draftRevision !== undefined &&
+      Number(plan.workspaceRevision) !== Number(session.draftRevision)
+    ) {
+      // 出卡之后工作区推进过版本（另一窗口提交 / 撤销重做）：过期。
+      return true;
+    }
+    return false;
+  }
+  if (session.draftId) {
+    // 会话绑定着工作区，但候选没有工作区身份（更老的存量候选）：
+    // 前端不猜 —— 交给后端接受时的最终核对（指纹 / 期望版本）。
+    return false;
+  }
+  // 旧候选兼容判断（无工作区绑定的会话）：既有口径原样保留。
+  if (plan.draftRevision === null) return false;
   const current = session.baseDefinitionRevision;
   if (current === null || current === undefined) return false;
   return Number(plan.draftRevision) !== Number(current);
@@ -3439,126 +3651,293 @@ function pendingEditMenuQuestion(question, options) {
   };
 }
 
-// 渲染「待确认的修改」：具体摘要 + 接受 / 继续调整 / 取消。
-// 这张卡只描述计划，不动草稿；真正写草稿由后端收到「接受修改」后做。
+// 渲染「待确认的修改」：统一确认卡（改哪儿 / 怎么改 + 提问 / 确认 / 取消）。
+// 这张卡只描述计划，不动草稿；真正写草稿由后端收到「确认修改」后做。
 // 返回值：这份计划对应的业务菜单（过期计划没有可选菜单，返回 null）。
-function appendPendingEditPlan(plan, { lock = true, question = null } = {}) {
+//
+// 20261130 第二次手动验收 02：**只保留一个操作入口** —— 所有候选（含
+// 旧格式存量候选）都走统一确认卡；旧下拉渲染删除（同一候选出现第二个
+// 确认入口就是这么来的）。
+function appendPendingEditPlan(plan, { lock = true, question = null, readOnly = false } = {}) {
+  if (!plan) return null;
+  return appendUnifiedConfirmCard(plan, { question, readOnly });
+}
+
+// ---------------------------------------------------------------------------
+// 统一修改确认卡（20261123 重构 05 §修改确认卡）
+//
+// 「改哪儿」「怎么改」两行，可分别打钩 / 纠正；底部「确认修改」。
+// 纠正处理中暂停确认；重新试做通过后原地更新这张卡（旧候选作废）。
+// **不锁聊天框**：等待确认期间可以提问、可以另提修改（后者排队）。
+// ---------------------------------------------------------------------------
+
+function removePendingPlanCard(planId) {
+  if (!planId) return;
+  document.querySelectorAll(`[data-pending-plan="${planId}"]`).forEach((el) => el.remove());
+}
+
+function setCardBusy(card, busy) {
+  if (!card) return;
+  card.querySelectorAll("button[data-card-action]").forEach((btn) => {
+    btn.disabled = busy;
+  });
+}
+
+function appendUnifiedConfirmCard(plan, { question = null, readOnly = false } = {}) {
   if (!plan) return null;
 
-  const visibleIds = visibleBodyRegionIds();
-  const targetIndex = plan.targetRegionId ? visibleIds.indexOf(plan.targetRegionId) : -1;
-  const targetLabel = plan.targetRegionId ? visibleRegionLabel(plan.targetRegionId) : "";
-  const stale = isPendingPlanStale(plan);
+  // 纠正没通过：后端返回的是**同一份候选**（planId 相同）+ 失败标注。
+  // 在原卡上提示原因并恢复按钮，不再画第二张。
+  if (plan.correctionFailed) {
+    const existing = [...document.querySelectorAll("[data-pending-plan]")].find(
+      (el) => el.getAttribute("data-pending-plan") === plan.planId
+    );
+    if (existing) {
+      const row = existing.querySelector(
+        plan.correctionRow === "target"
+          ? '[data-card-row="target"]'
+          : '[data-card-row="change"]'
+      );
+      const note = document.createElement("div");
+      note.className = "text-[11px] text-rose-600 mt-1";
+      note.setAttribute("data-correction-note", "");
+      note.textContent = plan.summary || "纠正后的改法没能通过核验，原候选保留。";
+      (row || existing).appendChild(note);
+      setCardBusy(existing, false);
+      return null;
+    }
+    // 原卡不在了（刷新等）：按普通候选画回来。
+  }
+
+  // 纠正通过的原地更新：同一张卡已被替换（旧 planId 移除），画新候选。
+  if (plan.replacedPlanId && plan.replacedPlanId !== plan.planId) {
+    removePendingPlanCard(plan.replacedPlanId);
+  }
+
+  const stale = isPendingPlanStale(plan) || readOnly;
   const simulated = readReportSourceMode(session.definition, session.reportPreviewPayload) === "simulated";
 
-  const operationItems = plan.operations
-    .map((op) => {
-      const described = describeEditOperation(op);
-      if (!described) return "";
-      const details = described.details.length
-        ? `<div class="text-[11px] text-slate-500 mt-0.5">${esc(described.details.join(" · "))}</div>`
-        : "";
-      return `<li class="text-xs text-slate-700">${esc(described.title)}${details}</li>`;
-    })
-    .join("");
+  // 20261130 第二次手动验收 02：卡片只保留「改哪儿」「怎么改」两行 ——
+  // 旧的「具体改什么」区块（工具回执 / 内部字段）删除；执行回执与内部
+  // 字段在 Debug Trace 里看。实际变化逐条写在「怎么改」（服务端按试做
+  // 前后差异生成的 changeSummary）。
 
   const wrap = aiBubble(`
-    <div class="rounded-xl border border-amber-200 bg-white overflow-hidden" data-pending-plan="${esc(plan.planId || "")}"${question?.stepId ? ` data-step-id="${esc(question.stepId)}"` : ""}>
+    <div class="rounded-xl border border-amber-200 bg-white overflow-hidden" data-pending-plan="${esc(plan.planId || "")}" data-unified-confirm-card="1"${question?.stepId ? ` data-step-id="${esc(question.stepId)}"` : ""}>
       <div class="px-3.5 py-2.5 bg-amber-50 border-b border-amber-100 flex items-center gap-2">
         <iconify-icon class="text-amber-600" icon="mdi:clipboard-text-clock-outline"></iconify-icon>
         <span class="text-sm font-semibold text-amber-900">待确认的修改</span>
       </div>
       <div class="p-3 space-y-2 text-xs text-slate-700" data-plan-body>
-        <div>
-          <span class="text-slate-500">目标：</span>
-          ${
-            !plan.targetRegionId
-              // 整页级修改（排版、间距…）本来就没有「某一张卡」这个目标：
-              // 说成「不在当前可见正文顺序里」是误导 —— 那是**目标卡片失效**的提示。
-              ? `<span class="font-medium text-slate-800">整页（全部正文卡片）</span>`
-              : targetIndex >= 0
-                ? `<span class="font-medium text-slate-800">第 ${targetIndex + 1} 个正文卡片「${esc(targetLabel)}」</span>`
-                : `<span class="text-rose-600">目标卡片不在当前可见正文顺序里</span>`
-          }
+        <div data-card-row="target" class="rounded-lg border border-slate-200 px-2.5 py-2">
+          <div class="flex items-start gap-2">
+            <span class="text-slate-500 whitespace-nowrap">改哪儿</span>
+            <span class="font-medium text-slate-800 flex-1" data-row-text>${esc(plan.targetLabel || (plan.targetRegionId ? visibleRegionLabel(plan.targetRegionId) : "整页（全部正文卡片）"))}</span>
+          </div>
+          <div class="flex items-center gap-2 mt-1.5" data-row-actions>
+            <button type="button" data-card-action="confirm-row" data-row="target" class="text-[11px] px-2 py-0.5 rounded border border-emerald-300 text-emerald-700 hover:bg-emerald-50">✓ 对</button>
+            <button type="button" data-card-action="correct-row" data-row="target" class="text-[11px] px-2 py-0.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-50">纠正</button>
+          </div>
+          <div class="hidden mt-1.5" data-row-editor>
+            <input type="text" class="w-full rounded-md border border-slate-300 px-2 py-1 text-xs" placeholder="例如：总耗电量那张" data-row-input />
+            <div class="flex gap-2 mt-1">
+              <button type="button" data-card-action="submit-correction" data-row="target" class="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-white">提交纠正</button>
+              <button type="button" data-card-action="cancel-correction" class="text-[11px] px-2 py-0.5 rounded border border-slate-300 text-slate-600">不改了</button>
+            </div>
+          </div>
         </div>
-        ${plan.summary ? `<div class="whitespace-pre-wrap">${esc(plan.summary)}</div>` : ""}
-        ${
-          operationItems
-            ? `<div><div class="text-[11px] text-slate-500 mb-1">具体改什么</div><ul class="list-disc pl-4 space-y-1">${operationItems}</ul></div>`
-            : ""
-        }
+        <div data-card-row="change" class="rounded-lg border border-slate-200 px-2.5 py-2">
+          <div class="flex items-start gap-2">
+            <span class="text-slate-500 whitespace-nowrap">怎么改</span>
+            <span class="font-medium text-slate-800 flex-1" data-row-text>${esc(plan.changeSummary || plan.summary || "")}</span>
+          </div>
+          <div class="flex items-center gap-2 mt-1.5" data-row-actions>
+            <button type="button" data-card-action="confirm-row" data-row="change" class="text-[11px] px-2 py-0.5 rounded border border-emerald-300 text-emerald-700 hover:bg-emerald-50">✓ 对</button>
+            <button type="button" data-card-action="correct-row" data-row="change" class="text-[11px] px-2 py-0.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-50">纠正</button>
+          </div>
+          <div class="hidden mt-1.5" data-row-editor>
+            <input type="text" class="w-full rounded-md border border-slate-300 px-2 py-1 text-xs" placeholder="例如：换成折线图" data-row-input />
+            <div class="flex gap-2 mt-1">
+              <button type="button" data-card-action="submit-correction" data-row="change" class="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-white">提交纠正</button>
+              <button type="button" data-card-action="cancel-correction" class="text-[11px] px-2 py-0.5 rounded border border-slate-300 text-slate-600">不改了</button>
+            </div>
+          </div>
+        </div>
         ${plan.unverified && !simulated ? `<div class="text-[11px] text-amber-800">未验证能力：${esc(plan.unverified)}</div>` : ""}
-        <div class="text-[11px] text-slate-400">草稿版本 ${esc(plan.draftRevision ?? "—")}</div>
-        <div class="text-[11px] text-slate-400">${simulated ? "展示数据均为模拟；明确要求只显示名称的项不填数值。" : "接受修改后才会更新草稿。"}</div>
+        <div class="text-[11px] text-slate-400">草稿版本 ${esc(plan.draftRevision ?? "—")} · 点「确认修改」后才会更新右侧草稿</div>
+        ${simulated ? `<div class="text-[11px] text-slate-400">展示数据均为模拟；明确要求只显示名称的项不填数值。</div>` : ""}
+        <div class="hidden mt-1.5" data-ask-editor>
+          <input type="text" class="w-full rounded-md border border-slate-300 px-2 py-1 text-xs" placeholder="例如：这张地图会怎么显示？" data-ask-input />
+          <div class="flex gap-2 mt-1">
+            <button type="button" data-card-action="submit-ask" class="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-white">提交提问</button>
+            <button type="button" data-card-action="cancel-ask" class="text-[11px] px-2 py-0.5 rounded border border-slate-300 text-slate-600">不问了</button>
+          </div>
+        </div>
+        <div class="hidden mt-1.5 text-[11px] text-slate-700" data-ask-answer></div>
+      </div>
+      <div class="px-3 pb-3 flex items-center gap-2">
+        <button type="button" data-card-action="accept" class="flex-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-sm font-medium px-3 py-1.5">确认修改</button>
+        <button type="button" data-card-action="ask" class="rounded-md border border-slate-300 text-slate-600 text-xs px-3 py-1.5 hover:bg-slate-50">提问</button>
+        <button type="button" data-card-action="cancel" class="rounded-md border border-slate-300 text-slate-600 text-xs px-3 py-1.5 hover:bg-slate-50">取消候选</button>
       </div>
     </div>
   `);
 
-  const body = wrap.querySelector("[data-plan-body]");
+  const card = wrap.querySelector("[data-unified-confirm-card]");
 
   if (stale) {
+    const body = card.querySelector("[data-plan-body]");
     body.insertAdjacentHTML(
       "beforeend",
-      `<div class="text-[11px] text-rose-600">这份修改是对着旧草稿做的，已经过期，不能直接接受。请重新说明要怎么改。</div>`
+      `<div class="text-[11px] text-rose-600">${esc(
+        readOnly
+          ? "这份候选已不是当前待确认的修改（已接受 / 取消 / 被替换），仅供查看。"
+          : "这份修改是对着旧草稿做的，已经过期，不能直接接受。请重新说明要怎么改。"
+      )}</div>`
     );
-    // 过期计划不再提供可选项，同时把之前那轮的输入锁放掉
-    if (lock) clearChoiceLock();
+    setCardBusy(card, true);
     return null;
   }
 
-  // 选项值固定用契约里的三个中文词（发回后端的消息正文就是它），
-  // 后端给了问题对象就沿用它的 id 和文案，锁的 id 才对得上 pending_choice。
-  //
-  // **按值对齐，不按序号对齐**：服务端可能在选项里多插一项
-  // （例如「先占位，只显示名称」），按序号对齐会整体错位 ——
-  // 用户看到「接受修改」，发出去的却是「继续调整」。
-  // 服务端给了哪些选项就画哪些（一个都不吞），契约里的三个词按值认。
-  const backendOptions = Array.isArray(question?.options) ? question.options : [];
-  const contractChoices = new Set(Object.values(EDIT_PLAN_CONTRACT.choice));
-  const options = backendOptions.length
-    ? backendOptions
-        .map((option) => {
-          const rawValue = String(option?.value ?? option?.label ?? "").trim();
-          const rawLabel = String(option?.label ?? option?.value ?? "").trim();
-          if (!rawValue && !rawLabel) return null;
-          // 契约里的三个词：值与文案都用契约值（后端按值认）。
-          const displayLabel = (value) => value === EDIT_PLAN_CONTRACT.choice.adjust ? "继续修改" : value === EDIT_PLAN_CONTRACT.choice.cancel ? "撤回上一步" : value;
-          if (contractChoices.has(rawValue)) return { value: rawValue, label: displayLabel(rawValue) };
-          if (contractChoices.has(rawLabel)) return { value: rawLabel, label: displayLabel(rawLabel) };
-          return { value: rawValue || rawLabel, label: rawLabel || rawValue };
-        })
-        .filter(Boolean)
-    : [
-        { value: EDIT_PLAN_CONTRACT.choice.accept, label: EDIT_PLAN_CONTRACT.choice.accept },
-        { value: EDIT_PLAN_CONTRACT.choice.cancel, label: "撤回上一步" },
-        { value: EDIT_PLAN_CONTRACT.choice.adjust, label: "继续修改" },
-      ];
-  const questionId = question?.id || "pending_edit_plan_confirm";
+  // 这是**当前待确认**的那张卡：记下 planId —— 重渲染 / 会话恢复时
+  // 只有它对应的卡可操作，其余候选卡只读。
+  session.currentPendingPlanId = plan.planId;
+  // 等待确认期间聊天可用：**不锁输入**（lockScope 由服务端给 none）。
+  // 但卡片仍是「当前待决」的那张：确认/取消要按**这份菜单的选项值**发，
+  // 旧卡片的答案不能当新菜单的答案（服务端按 pending_choice 核对）。
+  const contractOptions = [
+    { value: EDIT_PLAN_CONTRACT.choice.accept, label: "确认修改" },
+    { value: EDIT_PLAN_CONTRACT.choice.cancel, label: "取消候选" },
+    { value: EDIT_PLAN_CONTRACT.choice.adjust, label: "继续修改" },
+  ];
+  // 统一卡**永不锁聊天**：纠正响应不带 question 对象时，合成菜单必须
+  // 显式 lockScope=none —— 默认 menu_only + 有选项会把输入框锁死，
+  // 等待期间的提问/排队全都发不出去（实测 T02 step4/5）。
+  const menuQuestion = pendingEditMenuQuestion(
+    { ...(question || {}), lockScope: question?.lockScope || LOCK_SCOPE_NONE },
+    contractOptions
+  );
+  setChoiceLock(menuQuestion);
+  card.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-card-action]");
+    if (!btn || btn.disabled) return;
+    const action = btn.getAttribute("data-card-action");
+    const row = btn.getAttribute("data-row");
+    if (action === "confirm-row") {
+      btn.classList.add("bg-emerald-600", "text-white");
+      btn.textContent = "✓ 已核对";
+      return;
+    }
+    if (action === "correct-row") {
+      const editor = btn.closest("[data-card-row]")?.querySelector("[data-row-editor]");
+      if (editor) {
+        editor.classList.remove("hidden");
+        editor.querySelector("[data-row-input]")?.focus();
+      }
+      return;
+    }
+    if (action === "cancel-correction") {
+      const editor = btn.closest("[data-row-editor]");
+      if (editor) {
+        editor.classList.add("hidden");
+        const input = editor.querySelector("[data-row-input]");
+        if (input) input.value = "";
+      }
+      return;
+    }
+    if (action === "submit-correction") {
+      const editorHost = btn.closest("[data-card-row]");
+      const input = editorHost?.querySelector("[data-row-input]");
+      const text = String(input?.value || "").trim();
+      if (!text) {
+        toast("请先填写纠正内容");
+        return;
+      }
+      submitCardCorrection(card, plan, row, text);
+      return;
+    }
+    if (action === "ask") {
+      // 卡内「提问」（20261130 第二次手动验收 03）：请求带当前候选 ID，
+      // 服务端按这份候选与当前草稿回答；草稿、候选、待确认状态原样。
+      const editor = card.querySelector("[data-ask-editor]");
+      if (editor) {
+        editor.classList.remove("hidden");
+        editor.querySelector("[data-ask-input]")?.focus();
+      }
+      return;
+    }
+    if (action === "cancel-ask") {
+      const editor = card.querySelector("[data-ask-editor]");
+      if (editor) {
+        editor.classList.add("hidden");
+        const input = editor.querySelector("[data-ask-input]");
+        if (input) input.value = "";
+      }
+      return;
+    }
+    if (action === "submit-ask") {
+      const input = card.querySelector("[data-ask-input]");
+      const text = String(input?.value || "").trim();
+      if (!text) {
+        toast("请先填写要问的问题");
+        return;
+      }
+      sendMessage(text, { cardAsk: true, pendingPlanId: plan.planId });
+      return;
+    }
+    if (action === "accept") {
+      setCardBusy(card, true);
+      sendMessage(EDIT_PLAN_CONTRACT.choice.accept, { fromChoice: true, pendingPlanId: plan.planId });
+      return;
+    }
+    if (action === "cancel") {
+      setCardBusy(card, true);
+      sendMessage(EDIT_PLAN_CONTRACT.choice.cancel, { fromChoice: true, pendingPlanId: plan.planId });
+      return;
+    }
+  });
 
-  // 菜单对象带上服务端的锁范围与「其他」入口（归一化不能把这两样弄丢）。
-  const menuQuestion = pendingEditMenuQuestion(question, options);
+  // 历史回放 / 恢复：同一 question-id 的旧卡已由回放层控制；
+  // 新卡只保证**当前会话只有一张活动确认卡**：画新卡前移除上一张活动卡。
+  const previousActive = [...document.querySelectorAll("[data-unified-confirm-card]")].filter(
+    (el) => el !== card && !el.closest("[data-history]")
+  );
+  previousActive.forEach((el) => {
+    const elPlanId = el.getAttribute("data-pending-plan");
+    if (elPlanId && elPlanId !== plan.planId) el.remove();
+  });
 
-  const menu = document.createElement("div");
-  menu.className = "px-3 pb-3";
-  menu.innerHTML = `
-    <label class="block text-sm text-slate-700 leading-relaxed mb-2">确认后才会修改草稿，请选择：</label>
-    <select class="question-select w-full rounded-md border border-amber-200 bg-white px-3 py-2 text-sm text-slate-700" data-question-id="${esc(questionId)}">
-      <option value="">请选择</option>
-      ${renderQuestionOptions(menuQuestion)}
-    </select>
-    ${renderOtherAnswerHtml(menuQuestion)}
-  `;
-  body.appendChild(menu);
-
-  bindQuestionSelects(menu, [menuQuestion]);
-
-  if (lock) setChoiceLock(menuQuestion);
-  else businessMenuReplayed = true;
-  // 「其他」：卡片内自由文本。启用状态由 syncInputControls 按
-  // 「当前待答的那张卡」统一管（历史回放出来的卡是灰的）。
-  bindOtherAnswers(menu);
   syncInputControls();
-  return menuQuestion;
+  return card;
+}
+
+// 在确认卡上提交一行纠正：整卡暂停（按钮禁用），服务端重新试做后
+// 原地更新（旧候选作废）；失败时同一张卡上提示原因。
+function submitCardCorrection(card, plan, row, text) {
+  setCardBusy(card, true);
+  const editor = card.querySelector(`[data-card-row="${row}"] [data-row-editor]`);
+  if (editor) editor.classList.add("hidden");
+  const note = card.querySelector("[data-correction-note]");
+  if (note) note.remove();
+  const indicator = document.createElement("div");
+  indicator.className = "text-[11px] text-slate-500 mt-1";
+  indicator.setAttribute("data-correction-note", "");
+  indicator.textContent = "正在按你的纠正重新核验…";
+  card.querySelector(`[data-card-row="${row}"]`)?.appendChild(indicator);
+  const contextExtra =
+    row === "target"
+      ? { correctionTarget: text, correctionChange: "" }
+      : { correctionTarget: "", correctionChange: text };
+  sendMessage(
+    row === "target" ? `纠正目标：${text}` : `纠正改法：${text}`,
+    {
+      // **不是菜单选项**：带 cardCorrection 走纠正通路（服务端核对候选
+      // 绑定与草稿版本）。fromChoice 会撞上「必须从菜单里选」的校验。
+      fromChoice: false,
+      pendingPlanId: plan.planId,
+      cardCorrection: { ...contextExtra, pendingPlanId: plan.planId, correctionRow: row },
+    }
+  );
 }
 
 // -------- 请求 --------
@@ -3619,13 +3998,16 @@ async function postAgentStream(body, debugCard, signal) {
   return finalData;
 }
 
-async function sendMessage(text, { fromChoice = false, designAction = null, fromOther = false, fromPlan = false, inlineEditText = "", fromInline = false, fromQuestionText = false, targetRegionId = null } = {}) {
+async function sendMessage(text, { fromChoice = false, designAction = null, fromOther = false, fromPlan = false, inlineEditText = "", fromInline = false, fromQuestionText = false, targetRegionId = null, pendingPlanId = null, cardCorrection = null, cardAsk = false, queuedRequestId = null } = {}) {
   if (!text || activeRequest || advanceTimers.size) return;
   const inlineChoice = inlineEditText ? lockedChoice : null;
   if (
     !fromChoice &&
     !fromPlan &&
     !designAction &&
+    !cardCorrection &&
+    !cardAsk &&
+    !queuedRequestId &&
     text !== "__advance__" &&
     menuLocksInput(lockedChoice, hasPendingPlan())
   ) {
@@ -3722,6 +4104,16 @@ async function sendMessage(text, { fromChoice = false, designAction = null, from
     context.stepId = stepRef.stepId;
     context.stepVersion = stepRef.stepVersion ?? null;
   }
+  // 20261123 重构：确认卡的两行纠正 / 候选绑定 / 排队处理标记。
+  // 纠正带「改哪儿 / 怎么改」其一的文本与候选 id —— 服务端核对候选仍
+  // 当前、草稿版本未变，才更新同一事项并重新试做。
+  if (cardCorrection) {
+    if (cardCorrection.correctionTarget) context.correctionTarget = cardCorrection.correctionTarget;
+    if (cardCorrection.correctionChange) context.correctionChange = cardCorrection.correctionChange;
+  }
+  if (cardAsk) context.cardAsk = true;
+  if (pendingPlanId) context.pendingPlanId = pendingPlanId;
+  if (queuedRequestId) context.queuedRequestId = queuedRequestId;
   // 客户可见正文卡片的顺序：后端按这个顺序理解「第三个」这类说法
   const visibleRegionIds = visibleBodyRegionIds();
   if (visibleRegionIds.length) {
@@ -3828,6 +4220,12 @@ async function sendMessage(text, { fromChoice = false, designAction = null, from
   // （同一轮多个气泡/卡片共用一个入口，不逐个挂）。
   // typeof 守卫：只抽走部分函数的测试沙箱里没有这个函数 —— 不该因此炸掉。
   const feedbackBubbleMark = typeof aiBubbleCount === "function" ? aiBubbleCount() : 0;
+  // 候选已关闭（确认 / 取消成功，20261130 第二次手动验收 03）：清掉当前
+  // 候选标识 —— 底部输入锁按它解锁，历史候选卡只供回看。
+  if (data.debug?.editCardClosed) {
+    session.currentPendingPlanId = null;
+    lastPendingPlan = null;
+  }
   // 方案状态跟着响应走：成功、失败、冲突都如实反映到方案卡片上。
   syncPlanFromResponse(data);
   if (data.error) {
@@ -4000,6 +4398,16 @@ async function sendMessage(text, { fromChoice = false, designAction = null, from
         session.previewPayload = null;
         session.reportPreviewPayload = null;
         session.reportPreviewError = null;
+        // 复位清掉旧候选与排队要求（服务端已作废；前端同步收掉卡片）：
+        // 屏上不再挂着已经作废的「待确认的修改」。
+        lastPendingPlan = null;
+        session.draftId = null;
+        session.canUndo = false;
+        session.canRedo = false;
+        document
+          .querySelectorAll("[data-pending-plan], [data-wp-stopped]")
+          .forEach((el) => el.remove());
+        clearChoiceLock();
         destroyCharts();
         previewRoot.innerHTML = "";
         previewRoot.appendChild(previewEmpty);
@@ -4042,6 +4450,15 @@ async function sendMessage(text, { fromChoice = false, designAction = null, from
       if (pendingPlan) {
         // 计划卡片自带「接受修改 / 继续调整 / 取消」，不再画旧的「同意 / 修改 / 重新开始」
         renderPendingPlan();
+        // 统一修改确认卡（改哪儿 / 怎么改）自带全部入口：
+        // 那张候选问答下拉**一律**不再叠加渲染 —— 同一件事两个确认入口
+        // 会让用户不知道点哪个（20261130 第二次手动验收 02：旧格式候选
+        // 也要走统一卡，过滤不再按 targetLabel/changeSummary 放行旧菜单）。
+        // 其它问题（澄清追问等）照常画。
+        const otherQuestions = (data.questions || []).filter(
+          (q) => q?.id !== "pending_edit_plan_confirm"
+        );
+        if (otherQuestions.length) appendAiQuestions(otherQuestions);
       } else if (data.uiActions?.includes("confirm_template_edit")) {
         appendConfirmActions(data.questions?.find((question) => question.id === "template_edit_confirm"));
       } else if (data.questions?.length) {
@@ -4136,6 +4553,31 @@ async function sendMessage(text, { fromChoice = false, designAction = null, from
       if (pendingPlan) renderPendingPlan();
   }
 
+  // 卡内「提问」的答复**关联回同一张卡**（20261130 第二次手动验收 03）：
+  // 回复正常上屏之外，把答案挂进当前候选卡（候选继续等待确认），
+  // 恢复卡上的按钮与提问入口。
+  if (data.debug?.cardAskPlanId) {
+    const askCard = Array.from(
+      document.querySelectorAll("[data-unified-confirm-card]")
+    ).find((el) => el.getAttribute("data-pending-plan") === data.debug.cardAskPlanId);
+    if (askCard) {
+      const answerEl = askCard.querySelector("[data-ask-answer]");
+      if (answerEl) {
+        answerEl.textContent = `关于这张卡的回答：${data.reply || ""}`;
+        answerEl.classList.remove("hidden");
+      }
+      const editor = askCard.querySelector("[data-ask-editor]");
+      if (editor) {
+        editor.classList.add("hidden");
+        const input = editor.querySelector("[data-ask-input]");
+        if (input) input.value = "";
+      }
+      askCard
+        .querySelectorAll("button[data-card-action]")
+        .forEach((btn) => { btn.disabled = false; });
+    }
+  }
+
   updateMeta();
   renderSessionList();
   // 受限步骤：这一轮**没有**给出新的权威菜单 → 不因为「请求结束」就解锁。
@@ -4167,6 +4609,10 @@ async function sendMessage(text, { fromChoice = false, designAction = null, from
   }
   // 这一轮的反馈入口：一个回复一个入口（挂在本轮第一条气泡里）。
   if (typeof mountFeedbackTarget === "function") mountFeedbackTarget(data.feedbackTarget, feedbackBubbleMark);
+
+  // 排队中的修改要求**不再自动接续**（20261130 第二次手动验收 03）：
+  // 等待确认期间不排队，旧队列里的残留项只作为历史信息随响应可见；
+  // 确认 / 取消后由用户在底部**手动**发送下一条修改。
   return data;
 }
 
@@ -4259,12 +4705,29 @@ function applyChangeSet(cs, bubbleWrap) {
 
   const definition = session.definition;
 
+  // **只数真正落到定义上的改动**。
+  //
+  // 旧格式的 changeSet 是前端应用的，而这里**只认两种形状**
+  // （删除整块卡片 / 改时间窗口）。其余形状（复制、隐藏、改名……）
+  // 以前是**静默丢弃**，界面上却照样写「变更已应用」——
+  // 用户说「隐藏这张卡」，代理回「已隐藏」，页面上一个字节没变
+  // （第四批专项 X05 / X06 / X07 实测）。
+  //
+  // 现在：不支持的改动**照实说**，一条都没落上就**不加版本号**。
+  const applied = [];
+  const skipped = [];
+
   for (const entry of cs.changed || []) {
     const regionIdx = definition.regions.findIndex((r) => r.id === entry.regionId);
 
     if (entry.after === null) {
       // 删除
-      if (regionIdx >= 0) definition.regions.splice(regionIdx, 1);
+      if (regionIdx >= 0) {
+        definition.regions.splice(regionIdx, 1);
+        applied.push(entry);
+      } else {
+        skipped.push(entry);
+      }
       continue;
     }
 
@@ -4272,24 +4735,45 @@ function applyChangeSet(cs, bubbleWrap) {
       if (regionIdx >= 0) {
         definition.regions[regionIdx].context = definition.regions[regionIdx].context || {};
         definition.regions[regionIdx].context.timeWindow = entry.after;
+        applied.push(entry);
+      } else {
+        skipped.push(entry);
       }
+      continue;
+    }
+
+    // 其余形状：这条**没有**被应用 —— 记下来，如实告诉用户。
+    skipped.push(entry);
+  }
+
+  // 一条都没落上：**版本号不动**，不写「变更已应用」。
+  if (applied.length) {
+    // 自增 revision
+    if (definition.metadata) {
+      definition.metadata.revision = (definition.metadata.revision ?? 0) + 1;
+      session.baseDefinitionRevision = definition.metadata.revision;
     }
   }
 
-  // 自增 revision
-  if (definition.metadata) {
-    definition.metadata.revision = (definition.metadata.revision ?? 0) + 1;
-    session.baseDefinitionRevision = definition.metadata.revision;
+  // UI 反馈
+  const acceptRow = bubbleWrap.querySelector(".btn-accept").parentElement;
+  if (!applied.length) {
+    acceptRow.innerHTML =
+      '<span class="inline-flex items-center gap-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 text-xs font-medium px-2.5 py-1.5"><iconify-icon icon="mdi:alert-circle-outline" class="text-sm"></iconify-icon>这条改动系统不支持，没有应用</span>';
+    toast("这条改动系统不支持，草稿保持不变");
+  } else if (skipped.length) {
+    acceptRow.innerHTML =
+      `<span class="inline-flex items-center gap-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 text-xs font-medium px-2.5 py-1.5"><iconify-icon icon="mdi:alert-circle-outline" class="text-sm"></iconify-icon>已应用 ${applied.length} 条，${skipped.length} 条不支持（未应用）</span>`;
+    toast(`已应用 ${applied.length} 条改动，${skipped.length} 条系统不支持（未应用）`);
+  } else {
+    acceptRow.innerHTML =
+      '<span class="inline-flex items-center gap-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-medium px-2.5 py-1.5"><iconify-icon icon="mdi:check" class="text-sm"></iconify-icon>变更已应用</span>';
+    toast("变更已应用，草稿版本 → " + definition.metadata?.revision);
   }
 
-  // UI 反馈
-  bubbleWrap.querySelector(".btn-accept").parentElement.innerHTML =
-    '<span class="inline-flex items-center gap-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-medium px-2.5 py-1.5"><iconify-icon icon="mdi:check" class="text-sm"></iconify-icon>变更已应用</span>';
-
   setState("WAITING_USER_CONFIRM"); // 应用后回到确认态
-  renderReportPanel(cs.changed.map((e) => e.regionId));
+  renderReportPanel(applied.map((e) => e.regionId));
   updateMeta();
-  toast("变更已应用，草稿版本 → " + definition.metadata.revision);
 }
 
 // -------- 渲染预览 --------
@@ -5153,6 +5637,13 @@ function renderReportPanel(highlightRegionIds = []) {
     // 渲染在**自己的子容器**里，面板头另放在前面 —— 顺序不能反。
     const panel = document.createElement("div");
     panel.className = "wp-panel";
+    // 整份报表的状态（完成 / 部分完成 / 失败）挂在面板上，测试与样式都能看它。
+    //
+    // typeof 守卫：这段渲染函数会被既有单测单独抽进沙箱跑，
+    // 那边没有模块级的状态助手 —— 跳过即可（真实页面里它一定在）。
+    if (typeof readReportStatus === "function") {
+      panel.dataset.reportStatus = readReportStatus(payload);
+    }
     previewRoot.appendChild(panel);
     presentation.render(
       panel,
@@ -5164,13 +5655,26 @@ function renderReportPanel(highlightRegionIds = []) {
       },
       {
         renderLeaf: (leafRegion, payloadRegion, ctx) => {
-          const region = payloadRegion || {
-            regionId: leafRegion?.id || "",
-            name: leafRegion?.name || "",
-            role: leafRegion?.role || "",
-            componentType: (leafRegion?.component || {}).type || "",
-            payload: {},
-          };
+          // 区域信封：优先用载荷自带的；组内子模板的载荷是**组件载荷**
+          // （没有外层信封），信封按定义补齐 —— 不然组内卡片会变成
+          // 「没有名字、没有类型」的孤儿。
+          const leafComponentType = (leafRegion?.component || {}).type || "";
+          const isBareComponentPayload =
+            payloadRegion != null && typeof payloadRegion === "object" && payloadRegion.payload === undefined;
+          const region = payloadRegion && !isBareComponentPayload
+            ? payloadRegion
+            : {
+                regionId: leafRegion?.id || "",
+                name: leafRegion?.name || "",
+                role: leafRegion?.role || "",
+                componentType: leafRegion?.componentType || leafComponentType,
+                dataSource: payloadRegion?.dataSource || leafRegion?.dataSource || "simulated",
+                capabilityPending: false,
+                payload: payloadRegion || {},
+              };
+          // 载荷判定为不显示（条件可见性 / 空且策略是隐藏）→ 这块不进 DOM，
+          // 也不留空壳卡：让出来的位置由剩下的块补上。
+          if (typeof isRegionSuppressed === "function" && isRegionSuppressed(region)) return null;
           const card = renderRegionCard(region, definition, payload, (ctx || {}).totalsByUnit);
           const highlight = (ctx || {}).highlightRegionIds || highlightRegionIds || [];
           if (highlight.includes(region.regionId)) card.classList.add("region-highlight");
@@ -5186,10 +5690,16 @@ function renderReportPanel(highlightRegionIds = []) {
       },
     );
     // 面板头排在内容前面。
-    panel.insertBefore(renderPanelHeader(definition, payload, bodyRegions.length), panel.firstChild);
+    // 状态属性已经挂在面板上（``.wp-panel``），头里就不再重复挂一份。
+    panel.insertBefore(
+      renderPanelHeader(definition, payload, bodyRegions.length, { statusAttribute: false }),
+      panel.firstChild,
+    );
   } else {
     previewRoot.appendChild(renderPanelHeader(definition, payload, bodyRegions.length));
     for (const region of bodyRegions) {
+      // 不显示的区域不进 DOM（不画卡、不留占位）。
+      if (typeof isRegionSuppressed === "function" && isRegionSuppressed(region)) continue;
       const card = renderRegionCard(region, definition, payload, totalsByUnit);
       if (highlightRegionIds.includes(region.regionId)) card.classList.add("region-highlight");
       previewRoot.appendChild(card);
@@ -5784,6 +6294,105 @@ function restoreStoppedTurn(activeTask) {
 }
 
 /**
+ * 第五批：参数面板的「应用」。
+ *
+ * **参数应用不是一次修改**：它改的是「本次查看所用的运行参数」，
+ * 不改模板默认值、不进撤销历史、不推进版本号。
+ *
+ * 迟到响应不能覆盖最新选择：每次请求带一个**递增序号**，
+ * 回来时序号不是最新的那一次就**丢弃**（不改页面）。
+ *
+ * 失败时：保留**上一份完整结果**与用户输入，页面可以继续操作、可以改对了重试。
+ */
+async function applyDraftParameters(values, meta) {
+  const draftId = session.draftId;
+  const seq = ++parameterRequestSeq;
+  const requestId = "param-" + seq + "-" + Date.now();
+  const payload = {
+    values: values || {},
+    regionId: (meta && meta.regionId) || null,
+    applyMode: (meta && meta.applyMode) || null,
+    requestId: requestId,
+    expectedRevision: session.draftRevision ?? undefined,
+  };
+  try {
+    // 有草稿对象 → 运行值落在**草稿**上（权威副本）；
+    // 还没有草稿对象（报表刚生成）→ 运行值落在**会话**的预览上下文上。
+    // 两条路径的校验与语义一致，区别只在于「这一份运行值记在哪个对象上」。
+    const result = draftId
+      ? await draftApi.applyParameters(draftId, payload)
+      : await sessionApi.applyParameters(session.sessionId, payload);
+    // 迟到响应：序号不是最新的 → 丢弃，**不改页面**。
+    if (seq !== parameterRequestSeq) return;
+    if (result && result.reportPreviewPayload) {
+      session.reportPreviewPayload = result.reportPreviewPayload;
+      session.previewPayload = result.reportPreviewPayload;
+    }
+    if (result && typeof result.revision === "number") {
+      session.draftRevision = result.revision;
+    }
+    renderReportPanel();
+    setParameterPanelStatus(meta && meta.regionId, "参数已应用，相关区域已按新取值刷新。", false);
+  } catch (error) {
+    if (seq !== parameterRequestSeq) return;
+    // 失败：保留上一份完整结果（不重新渲染、不清输入），只把原因说清楚。
+    setParameterPanelStatus(
+      meta && meta.regionId,
+      `参数没有应用：${error && error.message ? error.message : "未知原因"}。上一次的有效结果仍然保留。`,
+      true,
+    );
+  }
+}
+
+/**
+ * 把主工作台的通道注入**交互模块**（第七批）。
+ *
+ * 交互模块自己不知道「怎么发请求」「怎么重画报表」—— 它只管
+ * 「点了 → 调后端 → 展示权威结果」。通道在这里注入一次。
+ */
+function setupInteractionHooks() {
+  const api = typeof window !== "undefined" ? window.WorkbenchInteractions : null;
+  if (!api || !api.hooks) return;
+  api.hooks.execute = async (request) => {
+    const draftId = session && session.draftId;
+    const payload = {
+      regionId: request.regionId,
+      actionType: request.actionType,
+      objectId: request.objectId,
+      requestId: request.requestId,
+      expectedRevision: session.draftRevision ?? undefined,
+    };
+    if (!draftId) {
+      throw new Error("这份报表还没有保存成草稿，交互暂时用不了。");
+    }
+    return draftApi.executeInteraction(draftId, payload);
+  };
+  api.hooks.applyPayload = (previewPayload) => {
+    if (!previewPayload) return;
+    session.reportPreviewPayload = previewPayload;
+    session.previewPayload = previewPayload;
+    renderReportPanel();
+  };
+  api.hooks.regionBody = (regionId) => {
+    const scope = document.querySelector(`[data-region-id="${regionId}"]`);
+    return scope ? scope.querySelector(".region-body") : null;
+  };
+}
+
+/** 在参数面板的状态位上显示一句话（就地显示，不弹 toast）。 */
+function setParameterPanelStatus(region, text, isError) {
+  const regionId = region && region.regionId;
+  const scope = regionId ? document.querySelector(`[data-region-id="${regionId}"]`) : null;
+  const host = (scope || document).querySelector("[data-wbc-params-status]");
+  if (!host) {
+    toast(text, isError);
+    return;
+  }
+  host.textContent = String(text || "");
+  host.setAttribute("data-wbc-params-status-error", isError ? "1" : "0");
+}
+
+/**
  * 走一次草稿动作（撤销 / 重做 / 保存 / 另存为）。
  *
  * 动作在**服务端**做：前端不改定义，只把服务端返回的权威状态收回来重画。
@@ -5971,10 +6580,23 @@ async function syncChoiceLockFromServer() {
   }
   if (epoch !== requestEpoch || session.sessionId !== sessionId) return;
   if (detail.state) setState(detail.state);
+  // 服务端的候选是权威：重开 / 刷新 / 重同步都按它恢复当前候选标识
+  // （没有有效候选 → 清掉，底部输入解锁）。
+  session.currentPendingPlanId = detail?.pendingEditPlan?.planId || null;
   const pending = detail?.pendingChoice?.question || null;
   if (!pending) {
     // 服务端说这一步不在了 → 放锁。
     clearChoiceLock();
+    return;
+  }
+  // 统一确认卡就是候选待决的可操作入口（20261130 第二次手动验收 02）：
+  // 它已经在屏上时**不再补画**通用问题卡（旧下拉 / 需要你补充信息）——
+  // 同一候选只显示这一张确认卡。
+  if (
+    String(pending.id || "") === "pending_edit_plan_confirm" &&
+    hasRenderedActionableEntry(pending)
+  ) {
+    setChoiceLock(pending);
     return;
   }
   // 服务端说这一步还在 → 把那张卡画出来（专用输入要真的在屏幕上，
@@ -6018,13 +6640,26 @@ async function restoreSessionSceneAfterHistoryAction(action, result) {
  */
 async function restoreDraftWorkspace(detail) {
   const draftId = detail?.snapshot?.draftId || null;
+  const sessionId = detail?.sessionId || session.sessionId;
+  const restoreToken = sessionRestoreToken;
   session.draftId = draftId;
   session.canUndo = false;
   session.canRedo = false;
   if (!draftId) return;
   try {
     const state = await draftApi.detail(draftId);
+    // 恢复途中用户已经切走（切会话 / 新建对话）：这次草稿详情**不落页面**
+    // —— 否则旧会话的草稿身份、撤销能力、停止现场会写进新会话
+    // （20261123 重构 05 §2 复现问题 1/2）。
+    if (restoreToken !== sessionRestoreToken || session.sessionId !== sessionId) return;
     applyWorkspaceState(state);
+    // **草稿内容与版本一起加载**（20261123 重构 05 §2 复现问题 3）：
+    // 同一份草稿在另一条会话里更新过时，定义取**工作区这份**，
+    // 不用会话快照里的旧定义；版本号同步成工作区的当前值。
+    if (state?.definition && session.draftId === draftId) {
+      session.definition = state.definition;
+      session.baseDefinitionRevision = state.revision ?? session.definition?.metadata?.revision ?? session.baseDefinitionRevision;
+    }
   } catch (err) {
     // 草稿对象取不到（老会话 / 库被换过）：不清空定义，也不报错打扰用户。
     session.canUndo = false;
@@ -6054,7 +6689,14 @@ async function refreshPreviewPayload(options = {}) {
   }
 }
 
-function renderPanelHeader(definition, payload, regionCount) {
+/**
+ * 面板头。
+ *
+ * `options.statusAttribute` 传 false 时，头上**不**挂 ``data-report-status``：
+ * 那条路径里外层面板已经挂了同一个属性（一个页面上只该有一个「报表状态」
+ * 落点，否则浏览器测试按选择器找会命中两个元素）。
+ */
+function renderPanelHeader(definition, payload, regionCount, options) {
   const header = document.createElement("div");
   header.className = "bg-white rounded-xl border border-slate-200 p-5";
   const name = definition?.metadata?.name || "报表草稿";
@@ -6062,6 +6704,38 @@ function renderPanelHeader(definition, payload, regionCount) {
   // 来源模式只按服务端给的信号说；拿不到就不写来源说明（宁可少说，不许说假话）。
   const sourceMode = readReportSourceMode(definition, payload);
   const sourceNote = renderSourceNoteHtml(sourceMode);
+  // 整份报表的状态：完成 / 部分完成 / 失败。
+  //
+  // 挂在面板头上（``data-report-status``）—— 状态是**服务端说的**，
+  // 前端不自己判断「看起来像不像完成了」。
+  //
+  // typeof 守卫：这段渲染函数会被既有单测单独抽进沙箱跑，
+  // 那边没有模块级的状态助手 —— 跳过即可（真实页面里它一定在）。
+  const reportStatus = typeof readReportStatus === "function" ? readReportStatus(payload) : "";
+  // 同一份状态只挂一处：外层面板已经挂了的话，头上就让位。
+  if (reportStatus && !(options && options.statusAttribute === false)) {
+    header.dataset.reportStatus = reportStatus;
+  }
+  const statusBadge = reportStatus === "FAILED"
+    ? `<span class="inline-flex items-center gap-1 rounded-md text-xs font-medium px-2 py-1 border bg-rose-50 text-rose-700 border-rose-200" data-report-status-badge="FAILED">
+        <iconify-icon class="text-sm" icon="mdi:alert-circle-outline"></iconify-icon>生成失败
+      </span>`
+    : reportStatus === "PARTIAL"
+      ? `<span class="inline-flex items-center gap-1 rounded-md text-xs font-medium px-2 py-1 border bg-amber-50 text-amber-700 border-amber-200" data-report-status-badge="PARTIAL">
+          <iconify-icon class="text-sm" icon="mdi:alert-outline"></iconify-icon>部分完成
+        </span>`
+      : "";
+  const statusNote = reportStatus === "FAILED"
+    ? `<div class="mt-3 flex items-start gap-1.5 text-[11px] leading-relaxed text-rose-700 bg-rose-50 border border-rose-200 rounded px-2 py-1.5" data-report-status-note="FAILED" data-report-failure="true">
+        <iconify-icon class="text-sm mt-px" icon="mdi:alert-circle-outline"></iconify-icon>
+        报表生成失败：有区域取数失败且策略是「整份报表失败」，这份报表未完成。
+      </div>`
+    : reportStatus === "PARTIAL"
+      ? `<div class="mt-3 flex items-start gap-1.5 text-[11px] leading-relaxed text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1.5" data-report-status-note="PARTIAL">
+          <iconify-icon class="text-sm mt-px" icon="mdi:alert-outline"></iconify-icon>
+          本次报表部分完成/部分失败：部分区域取数失败，其余区域已正常渲染。
+        </div>`
+      : "";
   header.innerHTML = `
     <div class="flex items-start justify-between gap-4">
       <div class="flex-1 min-w-0">
@@ -6070,6 +6744,7 @@ function renderPanelHeader(definition, payload, regionCount) {
           <span class="inline-flex items-center gap-1 rounded-md text-xs font-medium px-2 py-1 border bg-amber-50 text-amber-700 border-amber-200 draft-status-badge">
             <iconify-icon class="text-sm" icon="mdi:robot-outline"></iconify-icon>${esc(definitionStatusLabel(definition?.metadata?.status))}
           </span>
+          ${statusBadge}
           <span class="edit-hint text-[11px] text-slate-400 inline-flex items-center gap-1"><iconify-icon icon="mdi:pencil-outline"></iconify-icon>点击名称可直接编辑</span>
         </div>
         <div class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 draft-meta-row">
@@ -6080,6 +6755,7 @@ function renderPanelHeader(definition, payload, regionCount) {
         ${renderGenerationInputs(definition)}
       </div>
     </div>
+    ${statusNote}
     ${sourceNote ? `
     <div class="mt-3 flex items-start gap-1.5 text-[11px] leading-relaxed ${sourceMode === "simulated" ? "text-slate-500" : "text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1.5"}" data-simulated-note="${esc(sourceMode)}">
       <iconify-icon class="text-sm mt-px" icon="mdi:flask-outline"></iconify-icon>
@@ -6120,6 +6796,249 @@ function renderPanelHeader(definition, payload, regionCount) {
     }
   });
   return header;
+}
+
+// --------------------------------------------------------------------------
+// 条件样式 / 可见性 / 空与失败 / 统计窗口 / 数据质量
+//
+// 服务端按条件规则给每个区域（以及表格的行与格、图表的系列与数据点）带上了
+// **样式**、**可见性**、**取数状态**、**渲染策略**、**统计窗口**与**质量**。
+// 前端在这里只做一件事：**照着画**，并且守住下面这几条：
+//
+//   - 样式里**没有的属性 = 没声明** → 不写（前端不补默认色、不补默认字号）；
+//   - 窗口未知 → 写「未知」，**不编日期**、不写「100%」；
+//   - 质量值缺失 → 写「未知」，**不写 0**（0 是一个有意义的数，不是「没有」）；
+//   - 状态「空」= 没有记录（值为 0 **不是**空）；
+//   - 状态「失败」= 这块取数失败 —— 按渲染策略说清楚，别装作没事。
+// --------------------------------------------------------------------------
+
+/**
+ * 条件样式键（服务端驼峰）→ CSS 属性名（也是 JS 的驼峰写法）。
+ *
+ * 服务端的 ``textColor`` 落到 CSS 的 ``color`` —— 两边的键名不一样，
+ * 这里只做这一处翻译，别处别自己拼。
+ */
+const CONDITIONAL_STYLE_PROPS = {
+  backgroundColor: "backgroundColor",
+  textColor: "color",
+  fontWeight: "fontWeight",
+  fontSize: "fontSize",
+  borderRadius: "borderRadius",
+  opacity: "opacity",
+};
+
+/** 长度值 → CSS 长度（数字按 px；``{value, unit}`` 按它自己的单位）。 */
+function conditionalCssLength(raw) {
+  if (raw == null) return "";
+  if (typeof raw === "number") return Number.isFinite(raw) ? `${raw}px` : "";
+  if (typeof raw === "object") {
+    const value = Number(raw.value);
+    if (!Number.isFinite(value)) return "";
+    const unit = String(raw.unit == null ? "px" : raw.unit).trim();
+    return `${value}${unit || "px"}`;
+  }
+  return String(raw).trim();
+}
+
+/**
+ * 条件样式 → CSS 声明（对象，键是**驼峰**属性名：backgroundColor / color / …）。
+ *
+ * **没声明的属性不出现** —— 前端不补默认值：补一个默认色等于自己编了个样式，
+ * 用户看到的就不是服务端说的那个样子了。
+ */
+function conditionalStyleToCss(style) {
+  const out = {};
+  if (!style || typeof style !== "object") return out;
+  for (const key of Object.keys(CONDITIONAL_STYLE_PROPS)) {
+    if (!Object.prototype.hasOwnProperty.call(style, key)) continue;
+    const raw = style[key];
+    if (raw == null) continue;
+    const prop = CONDITIONAL_STYLE_PROPS[key];
+    if (key === "fontSize" || key === "borderRadius") {
+      const value = conditionalCssLength(raw);
+      if (value) out[prop] = value;
+      continue;
+    }
+    if (key === "opacity") {
+      const num = Number(raw);
+      if (Number.isFinite(num)) out[prop] = String(num);
+      continue;
+    }
+    const text = String(raw).trim();
+    if (text) out[prop] = text;
+  }
+  return out;
+}
+
+/** 驼峰属性名 → CSS 写法（``backgroundColor`` → ``background-color``）。 */
+function cssPropertyName(prop) {
+  return String(prop).replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());
+}
+
+/** 把条件样式落到元素上（只写**声明过**的属性）。 */
+function applyConditionalStyle(element, style) {
+  const css = conditionalStyleToCss(style);
+  const keys = Object.keys(css);
+  if (!element || !keys.length) return false;
+  for (const key of keys) {
+    const value = css[key];
+    try {
+      if (element.style && typeof element.style.setProperty === "function") {
+        element.style.setProperty(cssPropertyName(key), value);
+      } else if (element.style) {
+        element.style[key] = value;
+      }
+    } catch (err) {
+      /* 样式写不进去不影响数据：忽略 */
+    }
+  }
+  return true;
+}
+
+/**
+ * 统计窗口 → 显示串。
+ *
+ * 窗口未知（``known === false``）就写「未知」—— **不编日期**、不写「100%」。
+ */
+function readWindowLabelText(win) {
+  if (!win || typeof win !== "object") return "";
+  if (win.known === false) return "统计窗口：未知";
+  const start = win.start ? String(win.start).slice(0, 10) : "";
+  const end = win.end ? String(win.end).slice(0, 10) : "";
+  const timezone = win.timezone ? String(win.timezone) : "";
+  if (!start && !end) return "统计窗口：未知";
+  const range = start && end ? (start === end ? start : `${start} ~ ${end}`) : start || end;
+  return timezone ? `统计窗口：${range}（${timezone}）` : `统计窗口：${range}`;
+}
+
+/** 覆盖率 → 百分比（0..1 与 0..100 都认；缺失是「未知」，**不是 0**）。 */
+function coverageText(value) {
+  if (value == null || value === "") return "未知";
+  const num = Number(value);
+  if (!Number.isFinite(num)) return String(value);
+  return (Math.abs(num) <= 1 ? num * 100 : num).toFixed(1) + "%";
+}
+
+/** 数据来源状态 → 中文说法（认不出来的就照原样写）。 */
+function sourceStatusText(value) {
+  if (value == null || value === "") return "未知";
+  const code = String(value).trim().toUpperCase();
+  const table = {
+    OK: "正常",
+    NORMAL: "正常",
+    GOOD: "正常",
+    WARNING: "警告",
+    DEGRADED: "降级",
+    PARTIAL: "部分可用",
+    ERROR: "异常",
+    FAILED: "失败",
+    MISSING: "缺失",
+    UNKNOWN: "未知",
+  };
+  return table[code] || String(value);
+}
+
+/**
+ * 质量摘要 → 显示串。
+ *
+ * 全空就说「质量：未知」；缺的那一项写「未知」——
+ * **缺失不是 0**（0 是一个有意义的数，说成 0 等于编了一个数出来）。
+ */
+function readQualityBadgeText(quality) {
+  const q = quality && typeof quality === "object" ? quality : null;
+  if (!q) return "质量：未知";
+  const parts = [];
+  if (q.coverage != null) parts.push("覆盖率 " + coverageText(q.coverage));
+  if (q.missing != null) parts.push("缺失 " + String(q.missing));
+  if (q.duplicates != null) parts.push("重复 " + String(q.duplicates));
+  if (q.invalid != null) parts.push("无效 " + String(q.invalid));
+  if (q.freshnessSeconds != null) parts.push("新鲜度 " + String(q.freshnessSeconds) + "s");
+  if (q.sourceStatus != null) parts.push("来源 " + sourceStatusText(q.sourceStatus));
+  if (!parts.length) return "质量：未知";
+  return "质量：" + parts.join(" · ");
+}
+
+/**
+ * 区域头部的那两枚小标签：统计窗口 + 质量摘要。
+ *
+ * 只有服务端**明确要求**（``renderPolicy.showWindowLabel`` /
+ * ``showQualityBadge``）才画 —— 没要求就不多话。
+ */
+function renderRegionHeaderBadges(p) {
+  const policy = p && p.renderPolicy && typeof p.renderPolicy === "object" ? p.renderPolicy : null;
+  if (!policy) return "";
+  const items = [];
+  if (policy.showWindowLabel === true) {
+    const text = readWindowLabelText(p.window);
+    if (text) {
+      items.push(
+        `<span class="region-window-label inline-flex items-center rounded-md text-[11px] px-2 py-0.5 border bg-slate-50 text-slate-600 border-slate-200" data-window-label="${esc(text)}">${esc(text)}</span>`,
+      );
+    }
+  }
+  if (policy.showQualityBadge === true) {
+    const text = readQualityBadgeText(p.quality);
+    items.push(
+      `<span class="region-quality-badge inline-flex items-center rounded-md text-[11px] px-2 py-0.5 border bg-slate-50 text-slate-600 border-slate-200" data-quality-badge="${esc(text)}">${esc(text)}</span>`,
+    );
+  }
+  if (!items.length) return "";
+  return `<div class="mt-1.5 flex flex-wrap items-center gap-1.5 region-header-badges">${items.join("")}</div>`;
+}
+
+/** 区域取数失败 → 明确的错误占位（别装作没事）。 */
+function renderRegionFailureHtml(reason) {
+  const detail = reason ? "：" + reason : "";
+  return `<div class="rounded-lg bg-rose-50 border border-rose-200 p-3 text-xs text-rose-700" data-region-status="FAILED" data-region-error="true">
+      该区域取数失败${esc(detail)}。其余板块不受影响。
+    </div>`;
+}
+
+/** 区域没有记录 → 占位（服务端给了什么文案就写什么，不自己改写）。 */
+function renderRegionEmptyHtml(text) {
+  return `<div class="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600" data-region-status="EMPTY" data-region-empty="true">${esc(text)}</div>`;
+}
+
+/**
+ * 这块区域**不显示**吗（载荷判定）。
+ *
+ * 两种情况：
+ *   - ``visibility.visible === false``：条件可见性判定为不显示；
+ *   - ``status === "EMPTY"`` 且 ``renderPolicy.onEmpty === "HIDE"``。
+ *
+ * 不显示 = **真的不进 DOM**（不留空壳卡）：让出来的位置由剩下的块补上。
+ */
+function isRegionSuppressed(region) {
+  const p = region?.payload || {};
+  const visibility = p.visibility && typeof p.visibility === "object" ? p.visibility : null;
+  if (visibility && visibility.visible === false) return true;
+  const status = String(p.status || "").toUpperCase();
+  const policy = p.renderPolicy && typeof p.renderPolicy === "object" ? p.renderPolicy : null;
+  if (status === "EMPTY" && policy && String(policy.onEmpty || "").toUpperCase() === "HIDE") {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 整份报表的状态（顶层 ``reportStatus``）。
+ *
+ * 顶层没给就按区域推断：有区域「失败且策略是整份报表失败」→ 整份失败；
+ * 只是有区域失败 → 部分完成。**没有失败区域** → 完成。
+ */
+function readReportStatus(payload) {
+  const declared = String(payload?.reportStatus || "").toUpperCase();
+  if (declared) return declared;
+  const regions = Array.isArray(payload?.regions) ? payload.regions : [];
+  let anyFailed = false;
+  for (const region of regions) {
+    const p = region?.payload || {};
+    if (String(p.status || "").toUpperCase() !== "FAILED") continue;
+    anyFailed = true;
+    const policy = p.renderPolicy && typeof p.renderPolicy === "object" ? p.renderPolicy : null;
+    if (policy && String(policy.onFailure || "").toUpperCase() === "FAIL_REPORT") return "FAILED";
+  }
+  return anyFailed ? "PARTIAL" : "COMPLETE";
 }
 
 /**
@@ -6177,6 +7096,17 @@ function renderRegionCard(region, definition, payload, totalsByUnit) {
     TIME_SERIES: "时间序列",
     CATEGORY_RANKING: "分类排行",
     DESCRIPTION: "说明",
+    // 第四批（20261112）：八类新组件。
+    IMAGE: "图片",
+    LEGEND: "图例",
+    DIVIDER: "分隔线",
+    SPACER: "留白",
+    REPEATER: "重复区",
+    TIMELINE: "时间线",
+    MATRIX: "矩阵",
+    PIVOT_TABLE: "透视表",
+    // 第五批（20261116）：参数面板。
+    PARAMETER_PANEL: "参数面板",
   };
   const KIND_LABELS = {
     LINE: "折线图",
@@ -6190,7 +7120,16 @@ function renderRegionCard(region, definition, payload, totalsByUnit) {
   };
 
   const card = document.createElement("div");
-  card.className = "bg-white rounded-xl border border-slate-200 p-5 group";
+  // 分隔线与留白是**布局元素**，不是数据卡。
+  //
+  // 它们不给卡片边框、不给底色、不给内边距 —— 一条线和一段空白
+  // 本来就不该看起来像一张有数据的卡（说明书第 5 步：
+  // 「留白和线本身不出现无数据提示、空表格或多余卡片边框」）。
+  const componentType = String(region.componentType || defRegion?.component?.type || "").toUpperCase();
+  const isLayoutElement = componentType === "DIVIDER" || componentType === "SPACER";
+  card.className = isLayoutElement
+    ? "wbc-layout-card group"
+    : "bg-white rounded-xl border border-slate-200 p-5 group";
   card.dataset.regionId = region.regionId || "";
 
   const title = region.name || defRegion?.name || region.componentType || "板块";
@@ -6206,11 +7145,28 @@ function renderRegionCard(region, definition, payload, totalsByUnit) {
   const metaHtml = metaParts.length
     ? `<p class="text-xs text-slate-500 mt-0.5">${metaParts.join(" · ")}</p>`
     : "";
-  const header = `
+  const header = isLayoutElement
+    ? `
+    <div class="flex items-center justify-between gap-4">
+      <div class="flex-1 min-w-0">
+        <h3 class="region-name editable-field text-[11px] font-medium text-slate-400">${esc(title)}</h3>
+      </div>
+      <div class="flex items-center gap-1 shrink-0">
+        ${defRegion ? `
+        <span class="region-tools">
+          <button class="btn-del-region w-6 h-6 rounded border border-slate-200 hover:bg-rose-50 hover:border-rose-200 hover:text-rose-600 text-slate-400 flex items-center justify-center transition" title="删除此区域">
+            <iconify-icon class="text-sm" icon="mdi:trash-can-outline"></iconify-icon>
+          </button>
+        </span>
+        ` : ""}
+      </div>
+    </div>`
+    : `
     <div class="flex items-start justify-between gap-4">
       <div class="flex-1 min-w-0">
         <h3 class="region-name editable-field font-semibold text-slate-900">${esc(title)}</h3>
         ${metaHtml}
+        ${typeof renderRegionHeaderBadges === "function" ? renderRegionHeaderBadges(p) : ""}
       </div>
       <div class="flex items-center gap-1 shrink-0">
         ${sourceMode === "user_json" ? `
@@ -6226,6 +7182,9 @@ function renderRegionCard(region, definition, payload, totalsByUnit) {
         <span class="region-tools">
           <button class="btn-display-options h-7 rounded border border-slate-200 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 text-[11px] text-slate-500 px-2 transition" title="查看适合当前数据的展示方式">展示方式</button>
           <button class="btn-grain-options h-7 rounded border border-slate-200 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 text-[11px] text-slate-500 px-2 transition" title="查看当前数据源支持的粒度">粒度</button>
+          ${(p.chartKind || (defRegion?.component || {}).chartKind) ? `<button class="btn-download-image w-7 h-7 rounded border border-slate-200 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 text-slate-400 flex items-center justify-center transition" title="下载此图表为图片">
+            <iconify-icon class="text-base" icon="mdi:image-download-outline"></iconify-icon>
+          </button>` : ""}
           <button class="btn-del-region w-7 h-7 rounded border border-slate-200 hover:bg-rose-50 hover:border-rose-200 hover:text-rose-600 text-slate-400 flex items-center justify-center transition" title="删除此区域">
             <iconify-icon class="text-base" icon="mdi:trash-can-outline"></iconify-icon>
           </button>
@@ -6234,18 +7193,91 @@ function renderRegionCard(region, definition, payload, totalsByUnit) {
       </div>
     </div>`;
 
-  card.innerHTML = header + '<div class="mt-3 region-body"></div>';
+  card.innerHTML = header + (isLayoutElement
+    ? '<div class="region-body"></div>'
+    : '<div class="mt-3 region-body"></div>');
+
+  // 区域级条件样式（载荷 ``presentation.region.style``）。
+  //
+  // 只写**声明过**的属性：样式对象里没有的键 = 服务端没要求，前端不补默认值
+  // （补一个默认色等于自己编了个样式出来）。
+  //
+  // typeof 守卫：这段渲染函数会被既有单测单独抽进沙箱跑，
+  // 那边没有模块级的样式助手 —— 跳过即可（**不是**功能降级：
+  // 真实页面里它与主脚本同文件，一定在）。
+  const regionStyle = p.presentation?.region?.style;
+  if (typeof applyConditionalStyle === "function" && applyConditionalStyle(card, regionStyle)) {
+    card.dataset.regionConditionalStyle = "true";
+  }
+
+  // 取数状态与渲染策略：空 / 失败 / 藏起来，三种说法各不相同。
+  const regionStatus = String(p.status || "").toUpperCase();
+  const renderPolicy = p.renderPolicy && typeof p.renderPolicy === "object" ? p.renderPolicy : null;
+  const onEmpty = String(renderPolicy?.onEmpty || "").toUpperCase();
+  const onFailure = String(renderPolicy?.onFailure || "").toUpperCase();
+  const emptyText = renderPolicy && renderPolicy.emptyText != null
+    ? String(renderPolicy.emptyText)
+    : "";
+  const failureReason = String(p.visibility?.reason || p.error?.message || "");
 
   // 正文：按载荷渲染（草稿阶段与预览阶段共用这一套）。
   const body = card.querySelector(".region-body");
-  try {
-    renderRegionPayloadBody(body, region, payload, { unit, defRegion, totalsByUnit });
-  } catch (err) {
-    console.error("[AI Report] 板块渲染失败", region?.regionId, err);
-    body.innerHTML = `
-      <div class="rounded-lg bg-rose-50 border border-rose-200 p-3 text-xs text-rose-700">
-        这个板块渲染失败：${esc(err?.message || String(err))}。其余板块和后续流程不受影响。
-      </div>`;
+  if (regionStatus === "FAILED") {
+    // 取数失败：这块画明确的错误占位（别的块照常渲染）。
+    card.dataset.regionStatus = "FAILED";
+    if (onFailure) card.dataset.regionFailurePolicy = onFailure;
+    body.innerHTML = typeof renderRegionFailureHtml === "function"
+      ? renderRegionFailureHtml(failureReason)
+      : `<div class="rounded-lg bg-rose-50 border border-rose-200 p-3 text-xs text-rose-700" data-region-status="FAILED" data-region-error="true">该区域取数失败。其余板块不受影响。</div>`;
+  } else if (regionStatus === "EMPTY" && onEmpty === "SHOW_PLACEHOLDER" && emptyText.trim()) {
+    // 没有记录且策略要求占位：写服务端给的文案（不给就退回空表）。
+    card.dataset.regionStatus = "EMPTY";
+    body.innerHTML = typeof renderRegionEmptyHtml === "function"
+      ? renderRegionEmptyHtml(emptyText)
+      : `<div class="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600" data-region-status="EMPTY" data-region-empty="true">${esc(emptyText)}</div>`;
+  } else {
+    // 正常出数：把区域状态**写在卡上**（OK / EMPTY / FAILED 三种说法
+    // 各自独立，不能靠「有没有占位块」反推）。
+    //
+    // 为什么要写：服务端已经给了权威状态（``p.status``），但页面上只有
+    // 失败 / 空态两种占位块带 ``data-region-status``，正常卡片**什么都不
+    // 带** —— 于是「有结果但值为空」（null）和「无结果」（EMPTY）在 DOM
+    // 上分不出来：null 的卡片照样出数，只是值为空；EMPTY 的卡片才画占位。
+    // 验收第 16 步b 要核对的正是这条区别，所以每张卡都要写明自己的状态。
+    //
+    // **状态照抄服务端**（``p.status``）：空表（EMPTY + 保留空表策略）
+    // 也写 EMPTY —— 「保留空表」是**呈现方式**，不是「有数据」。
+    card.dataset.regionStatus = regionStatus || "OK";
+    try {
+      renderRegionPayloadBody(body, region, payload, { unit, defRegion, totalsByUnit });
+      // 第五批：**比较块**（当前期 / 比较期 / 差值 / 变化率）。
+      //
+      // 载荷里没有 ``comparison`` 就不画 —— 区域没有比较口径时，
+      // 页面上不该出现一个空的比较框（那会让人以为比较没算出来）。
+      //
+      // typeof 守卫：这段渲染函数会被既有单测单独抽进沙箱跑，
+      // 那边没有模块级的 renderComparisonBlock。缺了就当「这块没有比较」
+      // —— 真实页面里它与主脚本同文件，一定在。
+      if (typeof renderComparisonBlock === "function") {
+        renderComparisonBlock(body, region, payload, unit);
+      }
+      // 第七批：**点击交互**。区域声明了交互才绑；没声明或已关闭
+      // → 一个监听都不挂（不留隐藏副作用）。
+      const interactionsApi = typeof window !== "undefined" ? window.WorkbenchInteractions : null;
+      if (interactionsApi && typeof interactionsApi.attach === "function") {
+        try {
+          interactionsApi.attach(body, region, { unit, defRegion, totalsByUnit });
+        } catch (err) {
+          console.error("[AI Report] 交互绑定失败", region?.regionId, err);
+        }
+      }
+    } catch (err) {
+      console.error("[AI Report] 板块渲染失败", region?.regionId, err);
+      body.innerHTML = `
+        <div class="rounded-lg bg-rose-50 border border-rose-200 p-3 text-xs text-rose-700">
+          这个板块渲染失败：${esc(err?.message || String(err))}。其余板块和后续流程不受影响。
+        </div>`;
+    }
   }
 
   // 载荷自带的说明文字（JSON 模式：契约表 §4.3 的 `payload.notes`）。
@@ -6272,6 +7304,15 @@ function renderRegionCard(region, definition, payload, totalsByUnit) {
     }
     body.appendChild(noteBox);
   }
+
+  // 第七批 G07：把**实际生效**的统计口径写出来（窗口 / 粒度 / 对齐 / 事件锚点）。
+  //
+  // 服务端在载荷里下发了这块区域**实际解析后**的窗口与粒度；页面上要看得见，
+  // 否则「按月统计」「事件相对窗口」改完只能靠猜（说明书第 2/11/12 步都要求
+  // 看得见实际窗口与粒度）。
+  //
+  // **全部照抄载荷**：前端不推算窗口、不补默认粒度、不猜对齐方式。
+  renderRegionScopeLine(body, p);
 
   // 「能力待接通 / 不在授权范围」：角标之外额外写明哪些指标还没接通、为什么。
   // 文案按原因分好类（授权类不是能力缺失）—— 不承诺计算口径或公式，
@@ -6316,6 +7357,20 @@ function renderRegionCard(region, definition, payload, totalsByUnit) {
     sendTemplateEditAction("这个数据能按哪些粒度编译？", defRegion.id);
   });
 
+  // 图表图片下载（第13步）：ECharts getDataURL → a[download]。
+  // 只对带 chartKind 的卡片出现这个按钮（按钮本身也是按 chartKind 渲染的）。
+  card.querySelector(".btn-download-image")?.addEventListener("click", () => {
+    const inst = card.querySelector("[_echarts_instance_]");
+    const chart = inst && window.echarts && window.echarts.getInstanceByDom(inst);
+    if (!chart || typeof chart.getDataURL !== "function") return;
+    const a = document.createElement("a");
+    a.href = chart.getDataURL({ type: "png", pixelRatio: 2, backgroundColor: "#fff" });
+    a.download = `${region.regionId || title}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  });
+
   // 区域删除
   card.querySelector(".btn-del-region")?.addEventListener("click", () => {
     if (!confirm(`确定删除「${originalName}」吗？`)) return;
@@ -6331,6 +7386,127 @@ function renderRegionCard(region, definition, payload, totalsByUnit) {
  * 这是草稿阶段与预览阶段共用的唯一一套渲染逻辑（规格 #46）：
  * 数据一律从 `region.payload` 读，前端不造数、不按标题猜口径、不改写组件类型。
  */
+/**
+ * 第五批：把**比较块**画到区域正文下面。
+ *
+ * 载荷里有 ``payload.comparison`` 才有比较块（没有就不画）。
+ * 具体怎么画由 ``workbench_comparison.js`` 负责 —— 它只画，不算：
+ * 两段窗口、两期值、差值、变化率全部照服务端载荷抄。
+ *
+ * 变化率**算不出来**时显示载荷给的解释（比较期为 0 之类），
+ * 不补一个 0% —— 补出来的百分比是编的。
+ */
+function renderComparisonBlock(container, region, payload, unit) {
+  const p = payload || {};
+  const comparison = p.comparison;
+  if (!comparison || typeof comparison !== "object") return false;
+  const api = typeof window !== "undefined" ? window.WorkbenchComparison : null;
+  if (!api || typeof api.renderComparison !== "function") return false;
+  return api.renderComparison(container, comparison, { unit: unit || "" });
+}
+
+/**
+ * 统计口径 → 中文标签（九种粒度、两种对齐、四类窗口类型）。
+ *
+ * 取值域来自服务端契约（``extended_contract`` 的 ``grains`` /
+ * ``grainAlignments``）；认不出来的照原样写，不猜。
+ */
+const REGION_GRAIN_LABELS = {
+  RAW: "原始",
+  SECOND: "秒",
+  MINUTE: "分钟",
+  HOUR: "小时",
+  DAY: "日",
+  WEEK: "周",
+  MONTH: "月",
+  QUARTER: "季",
+  YEAR: "年",
+};
+
+const REGION_GRAIN_ALIGNMENT_LABELS = {
+  CALENDAR: "历法边界",
+  WINDOW_START: "窗口起点",
+};
+
+const REGION_WINDOW_TYPE_LABELS = {
+  CALENDAR: "日历窗口",
+  ROLLING: "滚动窗口",
+  ABSOLUTE: "绝对区间",
+  EVENT_RELATIVE: "事件相对窗口",
+  FIXED_INTERVAL: "固定区间",
+};
+
+const REGION_EVENT_ANCHOR_SOURCE_LABELS = {
+  LITERAL: "固定登记值",
+  CONTEXT: "运行上下文",
+  PARAMETER: "运行参数",
+  FIELD: "数据字段",
+};
+
+/**
+ * 第七批 G07：区域正文下的**统计口径行**。
+ *
+ * 服务端下发这块区域**实际生效**的窗口与粒度（``payload.window`` /
+ * ``payload.grain`` / ``grainStep`` / ``grainAlignment``），这里照抄出来：
+ *
+ * * 窗口类型、起止、时区；
+ * * 事件相对窗口的事件锚点与锚点来源；
+ * * 粒度、步长、对齐方式。
+ *
+ * **一条都不自己算**：窗口由服务端解析，前端不推算、不补默认值、不猜。
+ * 载荷里没有这些字段就不画（区域没有统计口径时不该多出一行空话）。
+ */
+function renderRegionScopeLine(body, payload) {
+  if (!body || !payload || typeof payload !== "object") return false;
+  const win = payload.window && typeof payload.window === "object" ? payload.window : null;
+  const grain = String(payload.grain || "").trim();
+  const step = payload.grainStep;
+  const alignment = String(payload.grainAlignment || "").trim();
+  if (!win && !grain) return false;
+
+  const parts = [];
+  const winType = String(win?.type || "").trim();
+  if (winType) {
+    parts.push("窗口 " + (REGION_WINDOW_TYPE_LABELS[winType] || winType));
+  }
+  const start = String(win?.start || "").trim();
+  const end = String(win?.end || "").trim();
+  if (start || end) {
+    parts.push((start || "（未定）") + " → " + (end || "（未定）"));
+  }
+  const timezone = String(win?.timezone || "").trim();
+  if (timezone) parts.push(timezone);
+  if (grain) {
+    let text = "粒度 " + (REGION_GRAIN_LABELS[grain] || grain);
+    if (step != null && String(step) !== "") text += "（步长 " + String(step) + "）";
+    parts.push(text);
+  }
+  if (alignment) {
+    parts.push(
+      "对齐 " + (REGION_GRAIN_ALIGNMENT_LABELS[alignment] || alignment)
+    );
+  }
+  const anchor = String(win?.eventAnchor || "").trim();
+  if (anchor) {
+    const source = String(win?.eventAnchorSource || "").trim();
+    parts.push(
+      "事件锚点 " + anchor + (source ? "（" + (REGION_EVENT_ANCHOR_SOURCE_LABELS[source] || source) + "）" : "")
+    );
+  }
+  if (!parts.length) return false;
+
+  const line = document.createElement("div");
+  line.className = "region-scope-line text-[11px] leading-relaxed text-slate-500 mt-2";
+  line.dataset.regionScopeLine = "true";
+  if (winType) line.dataset.regionWindowType = winType;
+  if (grain) line.dataset.regionGrain = grain;
+  if (alignment) line.dataset.regionGrainAlignment = alignment;
+  if (anchor) line.dataset.regionEventAnchor = anchor;
+  line.textContent = "统计口径：" + parts.join("｜");
+  body.appendChild(line);
+  return true;
+}
+
 function renderRegionPayloadBody(container, region, payload, ctx = {}) {
   const type = region.componentType;
   const p = region.payload || {};
@@ -6496,6 +7672,23 @@ function renderRegionPayloadBody(container, region, payload, ctx = {}) {
 
   if (type === "CHART") {
     // 第二批：图表专属渲染（图型区分、编码、轴、图例、配色、提示、参考线）。
+    //
+    // 第七批：十种新图型（散点 / 气泡 / 直方 / 箱线 / 热力 / 雷达 /
+    // 仪表 / 瀑布 / 组合 / 堆叠面积）各有自己的渲染路径 ——
+    // **不能用折线渲染器凑合**（那正是本批要消灭的行为）。
+    const chartKind = String(
+      p.chartKind || (ctx.defRegion && ctx.defRegion.component?.chartKind) || ""
+    ).toUpperCase();
+    const contractApi = typeof window !== "undefined" ? window.WorkbenchExtendedContract : null;
+    const extendedApi = typeof window !== "undefined" ? window.WorkbenchExtendedCharts : null;
+    const isExtendedKind =
+      !!(contractApi &&
+        contractApi.chartKinds &&
+        contractApi.chartKinds[chartKind]);
+    if (isExtendedKind && extendedApi && typeof extendedApi.renderExtendedChart === "function") {
+      extendedApi.renderExtendedChart(container, region, ctx);
+      return;
+    }
     const chartApi = typeof window !== "undefined" ? window.WorkbenchChart : null;
     if (chartApi && typeof chartApi.renderChart === "function") {
       chartApi.renderChart(container, region, ctx);
@@ -6505,31 +7698,206 @@ function renderRegionPayloadBody(container, region, payload, ctx = {}) {
     return;
   }
 
+  // ------------------------------------------------------------------
+  // 第四批：八类新组件。
+  //
+  // 统一走同一个模块（window.WorkbenchComponents），模块没加载时走兜底
+  // （把载荷原样列出来 —— 不是功能降级，是让页面仍然可读）。
+  //
+  // 这些组件**只画**，不取数、不改会话；数值与格式全部来自服务端载荷，
+  // 前端绝不自己求和、绝不按字符串排序、绝不把缺失当成 0。
+  // ------------------------------------------------------------------
+  if (
+    type === "IMAGE" ||
+    type === "LEGEND" ||
+    type === "DIVIDER" ||
+    type === "SPACER" ||
+    type === "REPEATER" ||
+    type === "TIMELINE" ||
+    type === "MATRIX" ||
+    type === "PIVOT_TABLE"
+  ) {
+    const componentsApi = typeof window !== "undefined" ? window.WorkbenchComponents : null;
+    const renderers = {
+      IMAGE: "renderImage",
+      LEGEND: "renderLegend",
+      DIVIDER: "renderDivider",
+      SPACER: "renderSpacer",
+      REPEATER: "renderRepeater",
+      TIMELINE: "renderTimeline",
+      MATRIX: "renderMatrix",
+      PIVOT_TABLE: "renderPivotTable",
+    };
+    const method = renderers[type];
+    if (componentsApi && typeof componentsApi[method] === "function") {
+      componentsApi[method](container, region, ctx);
+      return;
+    }
+    container.innerHTML = `<pre class="mono text-[11px] text-slate-500 bg-slate-50 rounded p-2 overflow-x-auto">${esc(JSON.stringify(p, null, 2).slice(0, 400))}</pre>`;
+    return;
+  }
+
+  if (
+    type === "MAP" ||
+    type === "GANTT" ||
+    type === "DIAGRAM" ||
+    type === "PLUGIN"
+  ) {
+    // 第七批：地图 / 甘特 / 关系图 / 注册插件。
+    //
+    // 走同一个独立模块（window.WorkbenchExtendedComponents）；模块没加载时
+    // 走兜底（把载荷原样列出来 —— 不是功能降级，是让页面仍然可读）。
+    const extendedApi = typeof window !== "undefined" ? window.WorkbenchExtendedComponents : null;
+    const extendedRenderers = {
+      MAP: "renderMap",
+      GANTT: "renderGantt",
+      DIAGRAM: "renderDiagram",
+      PLUGIN: "renderPlugin",
+    };
+    const extendedMethod = extendedRenderers[type];
+    if (extendedApi && typeof extendedApi[extendedMethod] === "function") {
+      extendedApi[extendedMethod](container, region, ctx);
+      return;
+    }
+    container.innerHTML = `<pre class="mono text-[11px] text-slate-500 bg-slate-50 rounded p-2 overflow-x-auto">${esc(JSON.stringify(p, null, 2).slice(0, 400))}</pre>`;
+    return;
+  }
+
+  if (
+    type === "PAGE_HEADER" ||
+    type === "PAGE_FOOTER" ||
+    type === "TOC" ||
+    type === "PAGE_BREAK"
+  ) {
+    // 第六批：打印专属组件。
+    //
+    // 它们**不是数据卡**：网页里要标出用途（页眉 / 页脚 / 目录 / 分页），
+    // 让用户知道这块是版式构件，不会误当成"没出数的空卡片"。
+    const exportApi3 = typeof window !== "undefined" ? window.WorkbenchExport : null;
+    const printRenderers = {
+      PAGE_HEADER: "renderPageHeader",
+      PAGE_FOOTER: "renderPageFooter",
+      TOC: "renderToc",
+      PAGE_BREAK: "renderPageBreak",
+    };
+    const method = printRenderers[type];
+    if (exportApi3 && typeof exportApi3[method] === "function") {
+      exportApi3[method](container, region, ctx);
+      return;
+    }
+    container.innerHTML = `<pre class="mono text-[11px] text-slate-500 bg-slate-50 rounded p-2 overflow-x-auto">${esc(JSON.stringify(p, null, 2).slice(0, 400))}</pre>`;
+    return;
+  }
+
+  if (type === "PARAMETER_PANEL") {
+    // 第五批：参数面板。
+    //
+    // 面板**只画**：参数清单、类型、约束、当前生效值全部来自服务端载荷；
+    // 「应用」把面板上的取值交给主工作台，由主工作台发请求（服务端再校验
+    // 一次、重新解析受影响的区域、重建载荷）。
+    const paramsApi = typeof window !== "undefined" ? window.WorkbenchParameters : null;
+    if (paramsApi && typeof paramsApi.renderParameterPanel === "function") {
+      paramsApi.renderParameterPanel(container, region, {
+        ...(ctx || {}),
+        onApply: (values, meta) => applyDraftParameters(values, meta),
+        onStatus: (text, isError) => setParameterPanelStatus(region, text, isError),
+      });
+      return;
+    }
+    container.innerHTML = `<pre class="mono text-[11px] text-slate-500 bg-slate-50 rounded p-2 overflow-x-auto">${esc(JSON.stringify(p, null, 2).slice(0, 400))}</pre>`;
+    return;
+  }
+
   if (type === "DATA_QUALITY") {
-    const coverage = Number(p.coverage);
-    const coverageText = p.coverage == null
-      ? "—"
-      : Number.isFinite(coverage)
-        ? (Math.abs(coverage) <= 1 ? (coverage * 100).toFixed(1) + "%" : coverage.toFixed(1) + "%")
-        : String(p.coverage);
-    const items = [
-      { label: "覆盖率", value: coverageText },
-      { label: "缺失点", value: p.missing ?? "—" },
-      { label: "重复点", value: p.duplicates ?? 0 },
-      { label: "新鲜度 (s)", value: p.freshnessSeconds ?? "—" },
+    // 数据质量区域：显示**哪几个字段**由定义里的声明决定（``component.fields``），
+    // 没声明就六个都显示（与旧行为一致）。
+    //
+    // 缺失的值写「未知」—— **不写 0**：0 是一个有意义的数，
+    // 把「没测到」说成「重复点 0」等于自己编了一个数出来。
+    const quality = p.quality && typeof p.quality === "object" ? p.quality : null;
+    const component =
+      ctx.defRegion && typeof ctx.defRegion.component === "object" ? ctx.defRegion.component : null;
+    // 六个字段（服务端可在定义的 component.fields 里声明只显示其中几个）。
+    //
+    // 这张表写在分支里：这段渲染函数会被既有单测单独抽进沙箱跑，
+    // 那边没有模块级的常量可用 —— 写在这里就不用依赖它。
+    const fieldDefs = [
+      { key: "COVERAGE", label: "覆盖率", prop: "coverage" },
+      { key: "MISSING", label: "缺失点", prop: "missing" },
+      { key: "DUPLICATES", label: "重复点", prop: "duplicates" },
+      { key: "INVALID", label: "无效点", prop: "invalid" },
+      { key: "FRESHNESS", label: "新鲜度 (s)", prop: "freshnessSeconds" },
+      { key: "SOURCE_STATUS", label: "来源状态", prop: "sourceStatus" },
     ];
+    const coverageDisplay = typeof coverageText === "function"
+      ? coverageText
+      : (value) => (value == null ? "未知" : String(value));
+    const statusDisplay = typeof sourceStatusText === "function"
+      ? sourceStatusText
+      : (value) => (value == null ? "未知" : String(value));
+    const declaredFields = Array.isArray(component?.fields)
+      ? component.fields
+          .map((item) => String(item == null ? "" : item).trim().toUpperCase())
+          .filter(Boolean)
+      : null;
+    const fields = declaredFields && declaredFields.length
+      ? fieldDefs.filter((field) => declaredFields.includes(field.key))
+      : fieldDefs;
+    const showDetails = component?.showDetails === true;
+
+    // 取值：先看 ``payload.quality`` 里那一份，再看区域载荷上的同名值。
+    const valueOf = (field) => {
+      const fromQuality = quality && quality[field.prop] != null ? quality[field.prop] : undefined;
+      if (fromQuality !== undefined) return fromQuality;
+      const fromPayload = p[field.prop];
+      return fromPayload === undefined ? null : fromPayload;
+    };
+
+    const items = fields.map((field) => {
+      const raw = valueOf(field);
+      let display = "未知";
+      if (raw != null) {
+        if (field.key === "COVERAGE") display = coverageDisplay(raw);
+        else if (field.key === "SOURCE_STATUS") display = statusDisplay(raw);
+        else display = String(raw);
+      }
+      return { field, raw, display };
+    });
+
+    // 明细块：只有定义里说「要看明细」时才画（每一项的原始值 + 来源状态）。
+    const details = showDetails
+      ? `<div class="mt-3 rounded-lg border border-slate-200 bg-white px-3 py-2" data-quality-details="true">
+          <div class="text-[11px] text-slate-500 mb-1">质量明细</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1">
+            ${items
+              .map(
+                (it) => `
+              <div class="flex items-center justify-between gap-2 text-[11px]" data-quality-detail="${esc(it.field.key)}">
+                <span class="text-slate-500">${esc(it.field.label)}</span>
+                <span class="text-slate-700 mono">${esc(it.raw == null ? "未知" : String(it.raw))}</span>
+              </div>`,
+              )
+              .join("")}
+          </div>
+          <div class="mt-1 text-[11px] text-slate-500" data-quality-detail-source="true">来源状态：${esc(
+            statusDisplay(quality?.sourceStatus != null ? quality.sourceStatus : p.sourceStatus),
+          )}</div>
+        </div>`
+      : "";
+
     container.innerHTML = `
       <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
         ${items
           .map(
-            (it) =>
-              `<div class="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
-                <div class="text-[11px] text-slate-500">${esc(it.label)}</div>
-                <div class="text-sm font-semibold text-slate-800 mt-1">${esc(String(it.value))}</div>
-              </div>`
+            (it) => `
+          <div class="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5" data-quality-field="${esc(it.field.key)}">
+            <div class="text-[11px] text-slate-500">${esc(it.field.label)}</div>
+            <div class="text-sm font-semibold text-slate-800 mt-1">${esc(it.display)}</div>
+          </div>`,
           )
           .join("")}
-      </div>`;
+      </div>
+      ${details}`;
     return;
   }
 
@@ -6825,6 +8193,11 @@ function destroyCharts() {
   if (chartApi && typeof chartApi.destroy === "function") {
     try { chartApi.destroy(); } catch (e) {}
   }
+  // 第七批：十种新图型的实例由**它们自己的模块**销毁（同一份清理口径）。
+  const extendedChartsApi = typeof window !== "undefined" ? window.WorkbenchExtendedCharts : null;
+  if (extendedChartsApi && typeof extendedChartsApi.destroy === "function") {
+    try { extendedChartsApi.destroy(); } catch (e) {}
+  }
 }
 
 // 独立的预览面板渲染器（renderFinalReport / renderFinalRegion）已下线：
@@ -6936,6 +8309,15 @@ async function deleteSession(sessionId) {
 function pendingMenuCardShown(question) {
   const id = String(question?.id || "").trim();
   if (!id) return false;
+  // 统一确认卡就是候选待决菜单的呈现形态（20261130 第二次手动验收 02）：
+  // 恢复 / 刷新时它在屏上 = 这张菜单已经呈现，不能再补画一张
+  // 「需要你补充信息」的通用问题卡。
+  if (id === "pending_edit_plan_confirm" && session.currentPendingPlanId) {
+    const card = Array.from(document.querySelectorAll("[data-unified-confirm-card]")).find(
+      (el) => el.getAttribute("data-pending-plan") === session.currentPendingPlanId
+    );
+    if (card) return true;
+  }
   const stepId = String(question?.stepId || "").trim();
   return Array.from(document.querySelectorAll(".question-select")).some(
     (el) => el.getAttribute("data-question-id") === id && (
@@ -6981,6 +8363,13 @@ async function restoreSession(sessionId, { silent = false, token = null, detail:
   // 对话区清空了：屏上的方案卡片（含历史卡）与去重登记一并清掉。
   clearPlanCards();
   previewRoot.innerHTML = "";
+  // 停止现场属于**上一个会话**：切会话 / 新建时一并清掉，
+  // 由本会话的工作区状态（activeTask）决定要不要重新摆出来 ——
+  // 否则从「有停止任务的草稿」切到无草稿会话后，输入框仍按旧现场锁着
+  // （20261123 重构 05 §2 复现问题 2）。
+  session.stoppedTaskId = null;
+  session.stoppedChoices = null;
+  document.querySelectorAll("[data-wp-stopped]").forEach((el) => el.remove());
 
   session.sessionId = detail.sessionId;
   session.conversationId = "conv_" + Date.now() + "_" + requestEpoch;
@@ -6995,6 +8384,9 @@ async function restoreSession(sessionId, { silent = false, token = null, detail:
   //   - 没有待确认计划 = 操作已经结束：按快照里的临时目标
   //     （服务端在释放时必须把这个字段清掉，否则刷新会带回一张「还选着」的卡）。
   const pendingPlanTargetRegionId = detail.pendingEditPlan?.targetRegionId || null;
+  // 服务端**当前**待确认计划的 planId：历史回放里只有它对应的卡可操作，
+  // 其余候选卡只读（刷新后确认卡的可操作性以服务端为准）。
+  session.currentPendingPlanId = detail.pendingEditPlan?.planId || null;
   session.editingTargetRegionId =
     pendingPlanTargetRegionId ?? detail.snapshot?.editingTargetRegionId ?? null;
   session.definition = detail.snapshot?.definition ?? null;
@@ -7017,6 +8409,11 @@ async function restoreSession(sessionId, { silent = false, token = null, detail:
   // 草稿工作区状态（契约 0002 §6）：草稿 id、能不能撤销 / 重做、解析好的主题。
   // 快照里只存了 draftId；撤销能力与主题要向草稿对象问 —— 前端不自己数历史。
   await restoreDraftWorkspace(detail);
+
+  // 恢复途中用户点了别的会话 / 新建对话：这次恢复**到此为止**，
+  // 后面不再回放、不再写任何页面状态（20261123 重构 05 §2 复现问题 1：
+  // 之前只在读完详情时检查一次，草稿详情慢一点返回就会把 A 画到 B 上）。
+  if (myToken !== sessionRestoreToken) return { ok: false, missing: false };
 
   // 恢复文字方案（#19）：方案与阶段存在服务端快照里，
   // 不依赖聊天正文、debug 或浏览器本地变量。
@@ -7119,6 +8516,9 @@ async function restoreSession(sessionId, { silent = false, token = null, detail:
 
   await renderSessionList();
   scrollChatBottom(true);
+  // 收尾前最后一次核对：整个恢复期间的任何一次 await 之后用户都可能
+  // 已经切走 —— 到这一步才画完的旧会话不能覆盖用户最后选中的那个。
+  if (myToken !== sessionRestoreToken) return { ok: false, missing: false };
   return { ok: true, missing: false };
 }
 
@@ -7205,7 +8605,13 @@ function replayAssistantMessage(data, pending = null) {
       const plan = readPendingEditPlan(data);
       if (plan) {
         const planQuestion = resolvePlanQuestion(data) || (hasContractChoices(pending) ? pending : null);
-        const menu = appendPendingEditPlan(plan, { lock: false, question: planQuestion });
+        // 历史回放：只有**服务端当前**待确认计划对应的卡可操作，
+        // 其余（已被接受 / 取消 / 替换的旧候选）只读。
+        // 服务端没有有效候选时，回放里的候选**全是历史**——不能把
+        // 已接受的旧候选当成「当前卡」（它会误抢输入锁，03）。
+        const isCurrent = Boolean(session.currentPendingPlanId) &&
+          session.currentPendingPlanId === plan.planId;
+        const menu = appendPendingEditPlan(plan, { lock: false, question: planQuestion, readOnly: !isCurrent });
         lastPendingPlan = { planId: plan.planId, draftRevision: plan.draftRevision };
         return menu;
       }
@@ -7248,6 +8654,11 @@ function startNewSession() {
   if (activeRequest || advanceTimers.size) detachActiveRequest();
   clearChoiceLock();
   lastPendingPlan = null;
+  // 停止现场属于上一个会话（20261123 重构 05 §2）：切新对话必须清掉，
+  // 否则输入框仍按「已停止」锁着（实测 T03）。
+  session.stoppedTaskId = null;
+  session.stoppedChoices = null;
+  document.querySelectorAll("[data-wp-stopped]").forEach((el) => el.remove());
   destroyCharts();
   session.sessionId = null;
   session.conversationId = "conv_" + Date.now() + "_" + requestEpoch;
@@ -7445,13 +8856,247 @@ $("session-search").addEventListener("input", () => {
 });
 
 $("btn-regenerate").addEventListener("click", () => {
-  if (lockedChoice || activeRequest || advanceTimers.size) return;
-  session.state = "ANALYZING";
-  sendMessage("生成 A 机房昨日能耗日报，包含总耗电、设备排名和趋势分析");
+  // 顶部「重新生成」→ 服务端「重新开始」复位（20261123 重构 05 §1）：
+  // 作废旧候选、排队要求与旧菜单，回到 PLAN_NEEDED 等新需求；
+  // 已生成的草稿与历史保留，旧草稿可重新打开。不再发送固定示例需求。
+  //
+  // **自检重试**：复位是「发出请求 → 服务端落库 → 回到 PLAN_NEEDED」
+  // 的链路，上一轮的写锁刚释放 / 前端收尾的几百毫秒窗口里点下去，
+  // 请求可能被 409 挡回或静默没发出去（实测）。4 秒后还没回到
+  // 「ANALYZING / PLAN_NEEDED」就再试，最多 3 次；静默的早退也
+  // 用 toast 说出来，不让按钮「点了没反应」。
+  if (activeRequest || advanceTimers.size) {
+    toast("请等当前请求结束后再点「重新生成」。");
+    return;
+  }
+  const originSessionId = session.sessionId;
+  if (!originSessionId && !session.pendingResume) {
+    toast("还没有正在进行的报表会话。");
+    return;
+  }
+  // **重试绑发起会话**（验收 R04）：A 点重新生成后切到 B，
+  // 定时重试绝不能把 RESTART 发到 B 的会话上。
+  let attempts = 0;
+  const landed = () =>
+    session.sessionId === originSessionId &&
+    (session.state === "ANALYZING" ||
+      (typeof planState !== "undefined" && planState.designPhase === "PLAN_NEEDED"));
+  const attempt = () => {
+    attempts += 1;
+    if (session.sessionId !== originSessionId) return; // 已切走
+    if (activeRequest || advanceTimers.size) return; // 上一次还在跑
+    sendMessage("重新开始", { designAction: { designAction: "RESTART" } });
+  };
+  attempt();
+  const verify = () => {
+    if (landed()) return;
+    if (attempts >= 3) return;
+    if (session.sessionId !== originSessionId) return; // 已切走：取消重试
+    if (activeRequest || advanceTimers.size) {
+      setTimeout(verify, 2000);
+      return;
+    }
+    attempt();
+    setTimeout(verify, 3000);
+  };
+  setTimeout(verify, 4000);
 });
 $("btn-stop").addEventListener("click", cancelActiveRequest);
 $("btn-save-draft").addEventListener("click", () => runDraftAction("SAVE"));
 $("btn-manage-drafts").addEventListener("click", () => openDraftPicker(true));
+
+// ---------------------------------------------------------------------------
+// 第六批：打印预览与导出
+// ---------------------------------------------------------------------------
+//
+// **打印预览**：按当前默认打印版式分页，逐页预览（与 PDF 同一份分页结果）。
+// **导出**：建任务 → 看状态 → 下载。三步都在服务端，前端不生成文件。
+//
+// 两条都**不改草稿**：不写定义、不进撤销历史、不推进版本号。
+// 候选待决 / AI 执行中时，按状态白名单禁用入口（见下面 _exportBusy）。
+
+const exportApi = {
+  async request(path, options = {}) {
+    const res = await fetch(API_BASE + path, {
+      headers: { "Content-Type": "application/json" },
+      ...options,
+    });
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const body = await res.json();
+        detail = body?.detail || body?.message || "";
+      } catch (e) { /* 响应体不是 JSON：只报状态码 */ }
+      throw new Error(detail ? `HTTP ${res.status}：${detail}` : `HTTP ${res.status}`);
+    }
+    if (res.status === 204) return null;
+    return res.json();
+  },
+  capabilities() {
+    return this.request("/api/export-capabilities");
+  },
+  preview(payload) {
+    return this.request("/api/export-preview", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  },
+  create(payload) {
+    return this.request("/api/export-tasks", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  },
+  detail(taskId) {
+    return this.request("/api/export-tasks/" + encodeURIComponent(taskId));
+  },
+  list(params = {}) {
+    const query = new URLSearchParams();
+    if (params.draftId) query.set("draftId", params.draftId);
+    if (params.sessionId) query.set("sessionId", params.sessionId);
+    const suffix = query.toString() ? "?" + query.toString() : "";
+    return this.request("/api/export-tasks" + suffix);
+  },
+  retry(taskId, payload = {}) {
+    return this.request("/api/export-tasks/" + encodeURIComponent(taskId) + "/retry", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+  },
+  downloadUrl(taskId) {
+    const query = new URLSearchParams();
+    // **和建任务时用同一套身份**：draftId 在就用 draftId，否则用 sessionId。
+    // 两个都发会被服务端的归属校验判成「不属于当前会话」——建任务时没带
+    // sessionId 的任务，sessionId 那一栏本来就是空的。
+    if (session.draftId) query.set("draftId", session.draftId);
+    else if (session.sessionId) query.set("sessionId", session.sessionId);
+    const suffix = query.toString() ? "?" + query.toString() : "";
+    return API_BASE + "/api/export-tasks/" + encodeURIComponent(taskId) + "/download" + suffix;
+  },
+};
+
+/**
+ * 当前锁住的是不是**待确认的修改候选**。
+ *
+ * 「请选择下一步操作」（同意 / 修改 / 重新开始）**不是候选** —— 候选在
+ * 上一轮已经被接受或撤回了，这一步只是问「接下来做什么」。把它当成
+ * 「候选未决」会把导出入口整个锁住：接受完修改 → 菜单弹出 → 这时候
+ * 想导出的用户导不出来（说明书第 9 步就卡在这儿）。
+ *
+ * 判据看**选项本身**：待确认的候选菜单里有「接受修改」，
+ * 下一步操作菜单里没有（它是同意 / 修改 / 重新开始）。
+ */
+const NEXT_STEP_CHOICE_IDS = new Set([
+  "template_edit_confirm",
+  "confirm_draft",
+  "confirm_change",
+]);
+
+function isPendingCandidateChoice(choice) {
+  if (!choice) return false;
+  const id = String(choice.id || "");
+  if (NEXT_STEP_CHOICE_IDS.has(id)) return false;
+  const options = Array.isArray(choice.options) ? choice.options : [];
+  return options.some((option) => {
+    const value = String((option && (option.value ?? option.label)) || "");
+    return value === EDIT_PLAN_CONTRACT.choice.accept;
+  });
+}
+
+/** 导出/预览能不能用：候选待决、AI 执行中、停止待决时**禁用**。 */
+function exportEntryBlocked() {
+  if (isPendingCandidateChoice(lockedChoice)) {
+    return "还有待确认的候选，先处理候选再导出。";
+  }
+  if (activeRequest) return "AI 还在处理，先等它处理完。";
+  if (session.stoppedTaskId) return "上一轮被停止了，先继续或撤销再导出。";
+  if (!session.definition || !session.definition.regions || !session.definition.regions.length) {
+    return "这份报表还没有生成定义，先先生成报表。";
+  }
+  return "";
+}
+
+function exportTargetPayload() {
+  return {
+    draftId: session.draftId || "",
+    sessionId: session.draftId ? "" : session.sessionId || "",
+  };
+}
+
+let exportCapabilitiesCache = null;
+async function loadExportCapabilities() {
+  if (exportCapabilitiesCache) return exportCapabilitiesCache;
+  exportCapabilitiesCache = await exportApi.capabilities();
+  return exportCapabilitiesCache;
+}
+
+/**
+ * 打开一个**对话框**（复用既有 <dialog> 范式）：打印预览 / 导出面板。
+ */
+function openExportDialog(kind) {
+  const blocked = exportEntryBlocked();
+  if (blocked) {
+    toast(blocked);
+    return;
+  }
+  const dialog = document.createElement("dialog");
+  dialog.className = "wbe-dialog";
+  dialog.id = "wbe-export-dialog";
+  const body = document.createElement("div");
+  body.className = kind === "preview" ? "wbe-preview-panel" : "wbe-export-panel";
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "wbe-dialog-close";
+  close.textContent = "关闭";
+  close.addEventListener("click", () => {
+    if (typeof dialog.close === "function") dialog.close();
+    dialog.remove();
+  });
+  const host = document.createElement("div");
+  host.className = "wbe-dialog-body";
+  host.appendChild(body);
+  const foot = document.createElement("div");
+  foot.className = "wbe-dialog-foot";
+  foot.appendChild(close);
+  dialog.appendChild(host);
+  dialog.appendChild(foot);
+  document.body.appendChild(dialog);
+  if (typeof dialog.showModal === "function") dialog.showModal();
+
+  const exportApi2 = typeof window !== "undefined" ? window.WorkbenchExport : null;
+  if (!exportApi2) {
+    body.textContent = "导出模块没有加载。";
+    return;
+  }
+  if (kind === "preview") {
+    exportApi2.renderPrintPreview(body, {
+      load: () => exportApi.preview({ ...exportTargetPayload(), format: "PDF" }),
+    });
+    return;
+  }
+  loadExportCapabilities()
+    .then((capabilities) => {
+      exportApi2.renderExportPanel(body, {
+        capabilities,
+        createTask: (payload) =>
+          exportApi.create({ ...exportTargetPayload(), ...payload }),
+        listTasks: () =>
+          exportApi.list({
+            draftId: session.draftId || "",
+            sessionId: session.draftId ? "" : session.sessionId || "",
+          }),
+        retryTask: (taskId) =>
+          exportApi.retry(taskId, exportTargetPayload()),
+        downloadUrl: (taskId) => exportApi.downloadUrl(taskId),
+      });
+    })
+    .catch((error) => {
+      body.textContent = "读取导出能力失败：" + (error?.message || error);
+    });
+}
+
+$("btn-print-preview").addEventListener("click", () => openExportDialog("preview"));
+$("btn-export-report").addEventListener("click", () => openExportDialog("export"));
 
 /**
  * 主题联动：窗口重新拿到焦点时，向服务端要一次**权威主题**。
@@ -7810,6 +9455,8 @@ function closePaneMenu(restoreFocus) {
   } catch (e) {
     toast("后端未连接，请先启动 uvicorn");
   }
+  // 第七批：把「怎么发请求 / 怎么重画」注入交互模块。
+  setupInteractionHooks();
   setState("ANALYZING");
   updateMeta();
   await renderSessionList();

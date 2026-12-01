@@ -23,7 +23,16 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.schemas.agent import QualitySummary, ReportRunPreview
+from app.services.acceptance_simulation_service import apply_acceptance_profile
+from app.services.conditional_style_service import (
+    REGION_STATUS_FAILED,
+    REPORT_STATUS_FAILED,
+    evaluate_region,
+    report_status,
+)
 from app.services.edit_time_resolver import DEFAULT_TIMEZONE
+from app.services.extended_contract import STATISTICS_GRAINS
+from app.services.parameter_service import effective_parameter_values
 from app.services.mock_data_service import (
     HourlyPoint,
     RoomEnergySnapshot,
@@ -1112,7 +1121,43 @@ PREVIEW_CONTEXT_FIELDS: tuple[str, ...] = (
 )
 
 #: ``previewContext.grainUnit`` 的合法取值。
-PREVIEW_CONTEXT_GRAINS: tuple[str, ...] = ("MINUTE", "HOUR", "DAY", "WEEK", "MONTH")
+#:
+#: **取值域只从契约读**（``extended_contract.STATISTICS_GRAINS``）——
+#: 第七批起是**九种**粒度：RAW / SECOND / MINUTE / HOUR / DAY / WEEK /
+#: MONTH / QUARTER / YEAR。这里不另抄一份。
+PREVIEW_CONTEXT_GRAINS: tuple[str, ...] = tuple(STATISTICS_GRAINS.keys())
+
+#: ``previewContext`` 里**不属于上下文身份**的附加键。
+#:
+#: 验收用的隔离运行状态（``simulationState``）走这里：它**不是**上下文身份
+#: （换了它不重建时间窗），但要跟着上下文一起落库、一起复用 —— 否则
+#: 「切到异常计数 2 → 刷新」就丢了状态。
+#:
+#: 它的内容**只是运行状态**（测试载荷 / 运行参数），不是业务数值：
+#: 状态切换不改定义、不改草稿版本、不进撤销历史。
+SIMULATION_STATE_KEY = "simulationState"
+
+#: 预览载荷里**回填**的「实际生效口径」键（第七批 G07）。
+#:
+#: 页面要显示「实际窗口及粒度」—— 不是定义里写了什么，而是**解析出来**的
+#: 粒度单位 / 步长 / 对齐、窗口类型与事件锚点。
+PREVIEW_CONTEXT_RESOLVED_FIELDS: tuple[str, ...] = (
+    "grain",
+    "grainStep",
+    "grainAlignment",
+    "windowType",
+    "eventAnchor",
+    "eventAnchorSource",
+)
+
+#: ``previewContext`` 里**运行参数**的键（第五批 P01）。
+#:
+#: 运行参数是「本次查看所用的值」，**不是模板默认值** —— 它跟着预览
+#: 上下文一起走（刷新 / 重开都保留），但不进撤销历史、不改定义。
+PARAMETER_VALUES_KEY = "parameterValues"
+
+#: ``previewContext`` 里可以跟着上下文一起复用的附加键。
+PREVIEW_CONTEXT_EXTRA_FIELDS: tuple[str, ...] = (SIMULATION_STATE_KEY, PARAMETER_VALUES_KEY)
 
 #: 标题区域不出数、不进 ``regions[]``（前端靠 ``role`` 跳过它）。
 TITLE_ROLES: tuple[str, ...] = ("REPORT_TITLE",)
@@ -1174,27 +1219,33 @@ def _resolve_report_timezone(definition: dict[str, Any]) -> str:
 def _window_from_definition(
     definition: dict[str, Any], anchor: datetime, tz: ZoneInfo
 ) -> tuple[datetime, datetime]:
-    """按定义的日历窗口推导**左闭右开**的时间窗。
+    """按定义里的统计窗口推导**左闭右开**的时间窗。
 
     口径与造数器一致：``offset = -1`` 是「昨天」，``offset = -7,
-    count = 7`` 是「过去 7 个完整自然日」。定义不是按自然日的日历窗口
-    时，落到锚点所在的那一个自然日 —— 仍然是一个确定的、跨天不变的窗口。
+    count = 7`` 是「过去 7 个完整自然日」。
+
+    第五批：自然周期 / 滚动窗口 / 绝对窗口**都走统一解析**
+    （``report_context_service.resolve_window``）—— 报表默认窗口改成
+    滚动或绝对时，取数窗口必须跟着变，不能还落在「锚点所在的那一个
+    自然日」上。解析不了（规格不合法 / 老定义没有窗口）时，落到锚点
+    所在的那一个自然日 —— 仍然是一个确定的、跨天不变的窗口。
     """
     value = _definition_window_value(definition)
-    if str(value.get("type") or "").upper() == "CALENDAR":
-        unit = str(value.get("unit") or "DAY").upper()
-        if unit == "DAY":
-            count = max(1, int(value.get("count") or 1))
-            offset = int(
-                value.get("offset") if value.get("offset") is not None else -1
+    if value:
+        from app.services.report_context_service import ReportContextError, resolve_window
+
+        spec = dict(value)
+        spec.setdefault("timezone", tz.key)
+        try:
+            resolved = resolve_window(
+                spec,
+                anchor=anchor,
+                timezone=tz.key,
+                field_path="defaults.timeWindow",
             )
-            anchor_date = anchor.astimezone(tz).date()
-            start_date = anchor_date + timedelta(days=offset)
-            end_date = start_date + timedelta(days=count)
-            return (
-                datetime.combine(start_date, time(0, 0), tzinfo=tz),
-                datetime.combine(end_date, time(0, 0), tzinfo=tz),
-            )
+            return resolved.start, resolved.end
+        except ReportContextError:
+            pass  # 规格不合法 → 落回锚点所在自然日
     anchor_date = anchor.astimezone(tz).date()
     return (
         datetime.combine(anchor_date, time(0, 0), tzinfo=tz),
@@ -1302,6 +1353,56 @@ def preview_context_matches(
     return same_version
 
 
+def _context_anchor_time(context: dict[str, Any]) -> datetime | None:
+    """上下文里冻结的锚点（重建上下文时沿用它，数据不因重建而漂移）。"""
+    raw = str((context or {}).get("anchorTime") or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _context_matches_definition_window(
+    context: dict[str, Any], definition: dict[str, Any]
+) -> bool:
+    """这份上下文里的窗口 / 粒度，还跟定义**现在**的默认一致吗？
+
+    报表默认窗口 / 粒度改了之后，旧上下文的窗口就不作数了 —— 复用它会让
+    「把报表默认统计窗口改为最近 3 个完整自然日」在页面上**完全看不出来**
+    （实测第五批主链第 9 步：默认窗口确实改成 3 天了，表格数值仍是 1 天的数，
+    页头时间范围也没变）。
+
+    上下文身份（定义 id / 版本）只认**方案绑定**，草稿改了不会变 —— 所以这里
+    额外按**实际解析出来的窗口与粒度**核对一次。
+    """
+    if not isinstance(context, dict) or not isinstance(definition, dict):
+        return True
+    grain = _definition_grain_unit(definition)
+    if grain and str(context.get("grainUnit") or "").strip().upper() != grain:
+        return False
+    anchor = _context_anchor_time(context)
+    if anchor is None:
+        return True
+    timezone = str(
+        context.get("timezone") or _resolve_report_timezone(definition)
+    ).strip()
+    try:
+        tz = ZoneInfo(timezone)
+    except Exception:  # noqa: BLE001 — 时区不合法时按「一致」处理，不改上下文
+        return True
+    try:
+        start, end = _window_from_definition(definition, anchor, tz)
+    except Exception:  # noqa: BLE001 — 解析不出来时沿用旧上下文
+        return True
+    if str(context.get("windowStart") or "") != start.isoformat():
+        return False
+    if str(context.get("windowEnd") or "") != end.isoformat():
+        return False
+    return True
+
+
 def resolve_preview_context(
     definition: dict[str, Any],
     *,
@@ -1345,9 +1446,30 @@ def resolve_preview_context(
         definition_version = 1
 
     if preview_context_matches(existing, definition_id, definition_version):
-        return {key: existing[key] for key in PREVIEW_CONTEXT_FIELDS if key in existing}
+        reused = {key: existing[key] for key in PREVIEW_CONTEXT_FIELDS if key in existing}
+        # 隔离运行状态（验收用）跟着上下文一起复用 —— 它不是上下文身份，
+        # 但刷新 / 重开要保持住「切到了哪个状态」。
+        for key in PREVIEW_CONTEXT_EXTRA_FIELDS:
+            if key in existing:
+                reused[key] = existing[key]
+        # **报表默认窗口 / 粒度改了** → 旧上下文的窗口不作数了，重建一份。
+        # 锚点沿用旧的：数据不因重建而漂移，只是窗口按新默认重新解析。
+        if not _context_matches_definition_window(reused, definition):
+            fresh = build_preview_context(
+                definition,
+                definition_id=definition_id,
+                definition_version=definition_version,
+                grain_unit=_definition_grain_unit(definition),
+                anchor_time=anchor_time or _context_anchor_time(reused),
+            )
+            if isinstance(existing, dict) and PARAMETER_VALUES_KEY in existing:
+                values = existing.get(PARAMETER_VALUES_KEY)
+                if isinstance(values, dict):
+                    fresh[PARAMETER_VALUES_KEY] = dict(values)
+            return fresh
+        return reused
 
-    return build_preview_context(
+    fresh = build_preview_context(
         definition,
         definition_id=definition_id,
         definition_version=definition_version,
@@ -1356,6 +1478,17 @@ def resolve_preview_context(
         grain_unit=_definition_grain_unit(definition),
         anchor_time=anchor_time,
     )
+    # 第五批：**运行参数跨定义版本继续有效**。
+    #
+    # 定义改了（方案重定稿、参数定义调整）之后，运行参数**不是**就丢了 ——
+    # 它是「用户显式改过什么」，与上下文身份无关。仍然存在的参数继续按
+    # 运行值走；已经被删掉的参数在 ``effective_parameter_values`` 那里
+    # 自然被忽略（那里只认已登记的参数）。
+    if isinstance(existing, dict) and PARAMETER_VALUES_KEY in existing:
+        values = existing.get(PARAMETER_VALUES_KEY)
+        if isinstance(values, dict):
+            fresh[PARAMETER_VALUES_KEY] = dict(values)
+    return fresh
 
 
 def _is_container_region(region: dict[str, Any]) -> bool:
@@ -1375,6 +1508,9 @@ def _iter_leaf_regions(regions: Any) -> Any:
 
     容器（分组）自己不造数、不进载荷；它里面的子卡片才要。
     老平面定义没有 ``children`` 时，产出结果与改造前**逐条一致**。
+
+    **重复区（REPEATER）自己是一个叶子**（它产出一组载荷）；
+    它的 ``children`` 是子模板 —— 每组各渲染一次，不是独立区域。
     """
     if not isinstance(regions, list):
         return
@@ -1471,6 +1607,53 @@ def _region_capability_pending(
     return bool(spec.get("capabilityPending"))
 
 
+def _resolved_context_facts(
+    definition: dict[str, Any],
+    preview_context: dict[str, Any],
+    payloads: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """预览上下文里**实际生效**的口径（第七批 G07）。
+
+    页面要显示「实际窗口及粒度」：
+
+    * ``grain`` / ``grainStep`` / ``grainAlignment`` —— 报表默认粒度
+      **解析出来**的单位 / 步长 / 对齐；
+    * ``windowType`` / ``eventAnchor`` / ``eventAnchorSource`` ——
+      **实际**窗口的类型与事件锚点（事件相对窗口才有锚点）。
+
+    取不到就**不写**这个键（不编一个值上去）。
+    """
+    from app.services.report_context_service import ReportContextError, resolve_grain_spec
+
+    facts: dict[str, Any] = {}
+    try:
+        grain = resolve_grain_spec(definition, None)
+    except ReportContextError:
+        grain = None
+    if grain is not None:
+        facts["grain"] = grain.unit
+        facts["grainStep"] = grain.step
+        facts["grainAlignment"] = grain.alignment
+    window_type = ""
+    event_anchor = ""
+    event_anchor_source = ""
+    for payload in (payloads or {}).values():
+        if not isinstance(payload, dict):
+            continue
+        window = payload.get("window")
+        if not isinstance(window, dict):
+            continue
+        window_type = window_type or str(window.get("type") or "")
+        event_anchor = event_anchor or str(window.get("eventAnchor") or "")
+        event_anchor_source = event_anchor_source or str(
+            window.get("eventAnchorSource") or ""
+        )
+    facts["windowType"] = window_type
+    facts["eventAnchor"] = event_anchor
+    facts["eventAnchorSource"] = event_anchor_source
+    return facts
+
+
 def build_report_preview_payload(
     definition: dict[str, Any],
     preview_context: dict[str, Any],
@@ -1510,7 +1693,31 @@ def build_report_preview_payload(
     prepared = _prepare_definition_for_simulation(definition, plan=plan)
     payloads = generate_simulated_data(prepared, preview_context)
 
+    # -- 第三批：验收用的隔离运行状态 ------------------------------------
+    #
+    # 只有载荷里带 ``simulationState.profile = "batch3_acceptance"`` 时才生效。
+    # 它只改**运行状态**（测试载荷 / 运行参数），不改定义、不改草稿版本、
+    # 不进撤销历史。
+    simulation_state = preview_context.get(SIMULATION_STATE_KEY)
+    parameter_values: dict[str, Any] = {}
+    if simulation_state is not None:
+        payloads, parameter_values = apply_acceptance_profile(
+            prepared, payloads, simulation_state
+        )
+    # -- 第五批：运行参数 ------------------------------------------------
+    #
+    # 「本次查看所用的参数值」：模板默认值 + 面板应用过的运行值。
+    # **不改模板默认值**（那是定义层的另一件事）。
+    if not parameter_values:
+        runtime_values = preview_context.get(PARAMETER_VALUES_KEY)
+        if isinstance(runtime_values, dict):
+            parameter_values = effective_parameter_values(prepared, runtime_values)
+        else:
+            parameter_values = effective_parameter_values(prepared, {})
+
     regions: list[dict[str, Any]] = []
+    region_statuses: list[str] = []
+    fail_report = False
     for region in prepared.get("regions") or []:
         if not isinstance(region, dict):
             continue
@@ -1534,6 +1741,44 @@ def build_report_preview_payload(
         final_payload = _payload_with_unit(
             payload, component_type=component_type, spec=spec
         )
+        # -- 第三批：条件样式 / 条件显示 / 空态失败 / 窗口与质量 -------------
+        #
+        # 这一层**只读**载荷、只写呈现事实：数值、分类、来源、全量合计与
+        # 计算计划一律不动（协议 §5.2：样式只影响呈现）。
+        evaluated = evaluate_region(
+            region, final_payload, definition=prepared, parameters=parameter_values
+        )
+        final_payload["presentation"] = evaluated["presentation"]
+        final_payload["visibility"] = evaluated["visibility"]
+        final_payload["status"] = evaluated["status"]
+        final_payload["renderPolicy"] = evaluated["renderPolicy"]
+        # 第七批：区域**实际窗口**的「类型」与「事件锚点」是**口径事实** ——
+        # 呈现层只算「窗口事实」（起止 / 标签 / 时区），不能把它覆盖掉，
+        # 否则页面显示不出「这是事件相对窗口、锚点是哪一刻」。
+        #
+        # 先把口径事实**取出来**（载荷对象就地改，`window` 会被换掉）。
+        source_window = payload.get("window") if isinstance(payload, dict) else None
+        source_window_facts = (
+            {
+                key: source_window[key]
+                for key in ("type", "eventAnchor", "eventAnchorSource")
+                if isinstance(source_window, dict) and key in source_window
+            }
+            if isinstance(source_window, dict)
+            else {}
+        )
+        final_payload["window"] = evaluated["window"]
+        if source_window_facts and isinstance(final_payload.get("window"), dict):
+            final_payload["window"].update(source_window_facts)
+        if component_type == "DATA_QUALITY":
+            final_payload["quality"] = evaluated["quality"]
+        region_statuses.append(evaluated["status"])
+        if (
+            evaluated["status"] == REGION_STATUS_FAILED
+            and str(evaluated["renderPolicy"].get("onFailure") or "").upper()
+            == "FAIL_REPORT"
+        ):
+            fail_report = True
         regions.append(
             {
                 "regionId": region_id,
@@ -1550,9 +1795,20 @@ def build_report_preview_payload(
 
     return {
         "previewContext": {
-            key: preview_context[key]
-            for key in PREVIEW_CONTEXT_FIELDS
-            if key in preview_context
+            **{
+                key: preview_context[key]
+                for key in (*PREVIEW_CONTEXT_FIELDS, *PREVIEW_CONTEXT_EXTRA_FIELDS)
+                if key in preview_context
+            },
+            # 第七批：回填**实际解析出来**的粒度与窗口口径。
+            **_resolved_context_facts(prepared, preview_context, payloads),
         },
         "regions": regions,
+        # 报表级状态：任一区域按 FAIL_REPORT 失败 → 整份报表失败；
+        # 否则按区域状态汇总（部分完成 / 完整）。
+        "reportStatus": (
+            REPORT_STATUS_FAILED
+            if fail_report
+            else report_status(region_statuses)
+        ),
     }

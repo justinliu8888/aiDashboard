@@ -47,9 +47,13 @@ def _fresh_settings():
 
 
 def test_edit_budget_defaults_to_eight():
-    """编辑预算默认 **8** 圈 —— 不是旧的 4。"""
+    """编辑预算默认 **16** 圈（20261123 重构上调：候选/排队/纠正同一循环）。
+
+    旧的默认是 4，第二批上调到 8，重构后随统一编辑循环再上调到 16 ——
+    这里钉死当前基线，只不许悄悄回落。
+    """
     settings = get_settings()
-    assert settings.react_max_iters_edit == 8
+    assert settings.react_max_iters_edit == 16
 
 
 def test_edit_budget_is_configurable(monkeypatch):
@@ -576,13 +580,45 @@ def test_failed_submit_does_not_take_the_success_slot(monkeypatch):
             assert failed["accepted"] is False
             assert take_submission() is None, "失败的提交不该占掉提交槽"
             # 第二次（同一循环内修正）：合法载荷 → 写提交槽。
-            ok = submit_edit_plan_tool.run(
-                intent="RENAME_SECTION",
-                target={"regionId": "region_total_energy"},
-                operation={"newTitle": "昨日总耗电量"},
-                confidence=0.9,
+            # 20261123 重构：统一 operations 格式 + 先展开能力树。
+            from app.tools.context import ToolContext, bind_tool_context
+            from app.tools.browse_edit_capabilities_tool import run as browse
+
+            # 修改事项要写进会话快照 → 需要一条真实会话与会话标识。
+            from app.services.session_context import set_session_key
+            from app.services.session_service import session_service
+
+            session_service._repo.upsert_session(
+                session_id="conv_trace_test",
+                state="USER_EDITING_TEMPLATE", snapshot={},
             )
-            assert ok["accepted"] is True
+            set_session_key("conv_trace_test")
+            # 循环外层绑的上下文不带草稿（这个桩请求没带快照）——
+            # 重绑一份带草稿的，试做才有基准。
+            from app.services.report_draft_service import build_definition_draft
+
+            bind_tool_context(ToolContext(
+                state=AgentState.USER_EDITING_TEMPLATE,
+                subject_ref="machine_room",
+                subject_id="room_a",
+                project_id="project_001",
+                selected_region_id="",
+                base_definition_revision=0,
+                definition=build_definition_draft("A 机房能耗日报", "room_a"),
+                policy=None,
+            ))
+            # 20261123 重构：改名能力是 SET_REGION_NAME（旧 RENAME_SECTION
+            # 不在能力树上了），提交前先展开它的参数契约。
+            browse(op="SET_REGION_NAME")
+            ok = submit_edit_plan_tool.run(
+                operations=[{
+                    "op": "SET_REGION_NAME",
+                    "target": {"regionId": "region_total_energy"},
+                    "params": {"newName": "昨日总耗电量"},
+                }],
+                originalRequest="把标题改成昨日总耗电量",
+            )
+            assert ok["accepted"] is True, ok
             return _StubMsg("completed")
 
     stub = _FixingStubAgent(iterations=2, finished_reason="completed")

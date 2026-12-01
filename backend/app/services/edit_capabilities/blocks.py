@@ -15,6 +15,13 @@ from app.services.validation_service import (
 )
 from app.services.template_edit_engine import DISPLAY_OPTIONS_BY_SHAPE
 
+from app.services.report_component_builder import (
+    BATCH4_DEFINITION_TYPES,
+    BATCH7_DEFINITION_TYPES,
+    build_batch4_region,
+    plan_type_of,
+)
+
 from app.services.edit_capabilities.base import (
     CapabilityError,
     CapabilityOutcome,
@@ -92,7 +99,14 @@ class AddSectionParams(BaseModel):
     title: str = Field(min_length=1)
     componentType: str = Field(
         default="CHART",
-        description="组件类型（TEXT / METRIC_CARD / TABLE / CHART）",
+        # 说明**从登记处生成**（不手抄一份白名单）：支持哪些组件类型，
+        # 这里就写哪些 —— 目录与后端校验永远一致。
+        description=(
+            "组件类型。可用："
+            + " / ".join(_COMPONENT_TYPE_VALUES)
+            + "。其中 PAGE_HEADER / PAGE_FOOTER / TOC / PAGE_BREAK 是打印专属组件"
+            "（页眉 / 页脚 / 目录 / 分页），不消费数据。"
+        ),
         json_schema_extra={"x-allowedValues": _COMPONENT_TYPE_VALUES},
     )
     chartKind: str = Field(
@@ -108,6 +122,26 @@ class AddSectionParams(BaseModel):
     )
     categories: list[CategoryItem] = Field(default_factory=list)
     unit: str = ""
+    componentSpec: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "新组件的定稿参数。只有 componentType 是 IMAGE / LEGEND / DIVIDER / "
+            "SPACER / REPEATER / TIMELINE / MATRIX / PIVOT_TABLE / PAGE_HEADER / "
+            "PAGE_FOOTER / TOC / PAGE_BREAK / MAP / GANTT / DIAGRAM / PLUGIN 时才用；"
+            "键与取值域见能力目录里的字段说明。"
+            "打印专属组件的键：PAGE_HEADER → {title, logoAssetRef}；"
+            "PAGE_FOOTER → {content, showPageNumber}；"
+            "TOC → {includedRegionIds, includedRoles, showPageNumbers}；"
+            "PAGE_BREAK → {}。"
+            "地图（MAP）的键：mapMode（POINT 点位图 / CHOROPLETH 分区着色，"
+            "用户要分区着色时必填 CHOROPLETH）、mapAssetRef（底图，必须在登记表里，"
+            "默认 china_provinces）、mapValueField（CHOROPLETH 必填：着色依据的数值"
+            "字段，如 energyKwh）、mapTitle（显示标题）。"
+            "甘特（GANTT）：ganttTimezone / ganttTaskField / ganttProgressField；"
+            "关系图（DIAGRAM）：diagramForm（TOPOLOGY / FLOW / PROCESS）与 "
+            "diagramLayout；插件（PLUGIN）：pluginRef / pluginVersion / pluginConfig。"
+        ),
+    )
     replaceRegionId: str = ""
     afterRegionId: str = ""
     beforeRegionId: str = ""
@@ -378,6 +412,92 @@ def _build_categorical_region(
 # 执行实现
 # --------------------------------------------------------------------------
 
+#: 分区着色（CHOROPLETH）的用户说法。命中任意一个 = 用户明确要的是
+#: 「按数值给区域填色」的地图，构造器回落成点位图不算满足要求。
+_CHOROPLETH_WORDS = ("分区", "着色", "色阶", "填色", "热力", "分省", "按省", "按区域")
+#: 点位图（POINT）的用户说法。
+_POINT_WORDS = ("点位", "标点", "打点", "标记点")
+#: 「组内 / 分组」这类范围词：用户指定的是分组内的布局范围（与全宽核对
+#: 共用这一组口径，试做层也用它）。
+GROUP_SCOPE_WORDS = ("组内", "分组内", "组里", "分组里")
+
+
+def _requested_map_mode(user_text: str) -> str:
+    """用户原话里**明确点名**的地图模式（没点名返回空）。"""
+    text = str(user_text or "")
+    lowered = text.lower()
+    wants_choropleth = (
+        any(word in text for word in _CHOROPLETH_WORDS) or "choropleth" in lowered
+    )
+    wants_point = any(word in text for word in _POINT_WORDS) or "point" in lowered
+    if wants_choropleth and not wants_point:
+        return "CHOROPLETH"
+    if wants_point and not wants_choropleth:
+        return "POINT"
+    return ""
+
+
+def _validate_map_requirements(
+    params: "AddSectionParams",
+    built_component: dict[str, Any],
+    user_text: str,
+    region_id: str,
+) -> None:
+    """核对「用户明确指定的地图效果」有没有被定稿的组件承载（04 整改 3）。
+
+    构造器对不合法的模式 / 没登记的底图有**默认回落**（并写进 notes）——
+    回落对「用户随便给一张地图」是宽容，对「用户点名分区着色 / 指定底图」
+    是**不满足**：这里按用户原话把回落拦下来，说清缺哪个参数。
+    """
+    user_text = str(user_text or "")
+    wanted_mode = _requested_map_mode(user_text)
+    mode = str((built_component or {}).get("mapMode") or "").upper()
+    target = params.ref or region_id
+    if wanted_mode and mode != wanted_mode:
+        raise CapabilityError(
+            (
+                f"用户要求的是{'分区着色' if wanted_mode == 'CHOROPLETH' else '点位'}地图，"
+                f"但这次提交的配置让组件落成了 {mode or '（未指定）'}。"
+                + (
+                    "分区着色必须在 componentSpec 里写 "
+                    "mapMode=\"CHOROPLETH\"，并给 mapValueField（着色依据的数值字段）。"
+                    if wanted_mode == "CHOROPLETH"
+                    else "componentSpec 里要明确写 mapMode=\"POINT\"。"
+                )
+            ),
+            op="ADD_SECTION",
+            target=target,
+            constraint=f"地图模式必须与用户要求一致（{wanted_mode}）",
+            reason="map_mode_mismatch",
+        )
+    if mode == "CHOROPLETH" and not str(
+        (built_component or {}).get("mapValueField") or ""
+    ).strip():
+        raise CapabilityError(
+            "分区着色地图缺着色依据：componentSpec.mapValueField 没有给。"
+            "请补一个可用的数值字段名（例如 energyKwh）。",
+            op="ADD_SECTION",
+            target=target,
+            constraint="CHOROPLETH 必须给 mapValueField",
+            reason="map_value_field_missing",
+        )
+    # 底图：用户**点名了具体底图**时必须是登记过的资产；没登记就明确报，
+    # 不能接受构造器静默回落到默认底图。
+    requested_asset = str((params.componentSpec or {}).get("mapAssetRef") or "").strip()
+    if requested_asset:
+        from app.services.extended_component_service import map_asset, map_asset_refs
+
+        if map_asset(requested_asset) is None:
+            raise CapabilityError(
+                f"底图「{requested_asset}」没有登记，不能静默换图。"
+                f"已登记的底图：{'、'.join(map_asset_refs())}。",
+                op="ADD_SECTION",
+                target=target,
+                constraint="指定的底图必须在登记表里",
+                reason="map_asset_unknown",
+            )
+
+
 def _add_section(
     ctx: OperationContext, params: AddSectionParams
 ) -> CapabilityOutcome:
@@ -448,6 +568,68 @@ def _add_section(
             categories=categories,
             unit=params.unit,
         )
+    elif component_type in BATCH4_DEFINITION_TYPES or component_type in BATCH7_DEFINITION_TYPES:
+        # 第四 / 七批的新组件：按**登记处**定稿形状与绑定（不猜）。
+        #
+        # 第七批（地图 / 甘特 / 关系图 / 插件）也走**共享构造器**
+        # （20261130 第二次手动验收 04）：它经 ``plan_type_of`` 分派到
+        # ``build_extended_region``。此前 MAP 落到下面的通用分支，只有
+        # type/title，``componentSpec`` 里的 mapMode / mapAssetRef /
+        # mapValueField 整包丢失 —— 预览退化成默认点位图。
+        built = build_batch4_region(
+            plan_type_of(component_type),
+            title=params.title,
+            region_id=region_id,
+            bindings=params.componentSpec,
+        )
+        if built is None:
+            raise CapabilityError(
+                f"组件类型 {component_type!r} 无法定稿。",
+                op="ADD_SECTION",
+                target=region_id,
+                constraint="登记处组件必须能按登记处定稿",
+                reason="unsupported_component_type",
+            )
+        batch4_region, batch4_notes = built
+        if component_type == "MAP":
+            # 用户明确指定的地图效果必须**真的出现在定稿里**：构造器的
+            # 默认点位图 / 默认底图回落不能把不满足要求的试做变成成功。
+            _validate_map_requirements(
+                params, batch4_region.get("component") or {},
+                ctx.original_request, region_id
+            )
+        region = {
+            "id": region_id,
+            "name": params.title,
+            "role": batch4_region.get("role") or params.role,
+            "layout": {
+                "placement": batch4_region.get("placement")
+                or {"type": "GRID", "column": 1, "columnSpan": 12},
+                # 第六批：打印专属组件（页眉 / 页脚 / 目录 / 分页）自带
+                # 打印槽位与重复语义；网页栅格与打印排版**正交**。
+                **({"print": batch4_region["print"]} if batch4_region.get("print") else {}),
+            },
+            "component": batch4_region.get("component") or {},
+            "templateBinding": {
+                "dataStatus": "bound",
+                "placeholderReason": None,
+                "metricRefs": [],
+                "previewSpec": {
+                    "role": batch4_region.get("role") or params.role,
+                    "kind": "generic",
+                    "unit": None,
+                    "metrics": [],
+                    "columns": [],
+                },
+                "notes": list(batch4_notes),
+            },
+        }
+        if batch4_region.get("data"):
+            region["data"] = batch4_region["data"]
+        if batch4_region.get("binding"):
+            region["binding"] = batch4_region["binding"]
+        if batch4_region.get("children"):
+            region["children"] = batch4_region["children"]
     else:
         region = {
             "id": region_id,
@@ -511,6 +693,20 @@ def _add_section(
                 reason="unknown_anchor",
             )
         insert_at = index
+    elif component_type == "TOC":
+        # **目录**的规范位置是正文最前面。
+        #
+        # 用户说「在报表正文最前面新增「报表目录」」时，模型有时给得出
+        # 位置锚点（``beforeRegionId``），有时给不出 —— 同一句话落出来的
+        # 目录一会儿在最前、一会儿在最后。目录的落位是**结构事实**，不该由
+        # 模型这句话说不说决定：没给锚点时，目录一律落在**第一个正文区域之前**
+        # （页眉页脚这类装饰区域不算正文）。
+        insert_at = len(regions)
+        for index, item in enumerate(regions):
+            if str(item.get("role") or "").upper() in {"DECORATION", "HEADER", "FOOTER"}:
+                continue
+            insert_at = index
+            break
     regions.insert(insert_at, region)
     ctx.definition.regions = regions
 
@@ -581,6 +777,19 @@ def _delete_section(
     )
 
 
+#: 组件类型的**用户可读**名称（纠正卡 / 确认文字用，不漏英文枚举）。
+_COMPONENT_TYPE_LABELS = {
+    "TEXT": "文本",
+    "METRIC_CARD": "指标卡",
+    "TABLE": "表格",
+    "CHART": "图表",
+}
+
+
+def _component_type_label(component_type: str) -> str:
+    return _COMPONENT_TYPE_LABELS.get(str(component_type or "").upper(), component_type)
+
+
 def _set_display(
     ctx: OperationContext, params: SetDisplayParams
 ) -> CapabilityOutcome:
@@ -639,8 +848,33 @@ def _set_display(
     new_component = {**component, "type": component_type}
     if component_type == "CHART":
         new_component["chartKind"] = chart_kind
+        # 图表↔表格互转：**通道 / 列不能凭空缺**（试做的载荷校验会拦
+        # 「缺 encodings / 缺列」—— 旧引擎 `_apply_change_visualization`
+        # 的同类转换自带默认通道与列，这里保持同一行为）。
+        if not new_component.get("encodings"):
+            x_field = "timestamp" if str(region.get("role") or "") == "TREND" else "deviceName"
+            new_component["encodings"] = [
+                {"channel": "X", "fieldRef": x_field},
+                {"channel": "Y", "fieldRef": "energyKwh"},
+            ]
+        new_component.pop("columns", None)
+        new_component.pop("rowNumber", None)
     else:
         new_component.pop("chartKind", None)
+        if component_type == "TABLE" and not new_component.get("columns"):
+            is_trend = str(region.get("role") or "") == "TREND"
+            new_component.setdefault(
+                "columns",
+                [
+                    {"id": "col_name", "label": "时间" if is_trend else "名称",
+                     "fieldRef": "timestamp" if is_trend else "deviceName",
+                     "format": {"kind": "TEXT"}},
+                    {"id": "col_value", "label": "数值", "fieldRef": "energyKwh",
+                     "format": {"kind": "NUMBER", "precision": 1, "unitLabel": "kWh"}},
+                ],
+            )
+            new_component.setdefault("rowNumber", True)
+        new_component.pop("encodings", None)
     region["component"] = new_component
     return CapabilityOutcome(
         ok=True,
@@ -649,7 +883,7 @@ def _set_display(
             + (
                 _chart_kind_label(chart_kind)
                 if component_type == "CHART"
-                else str(component_type)
+                else _component_type_label(component_type)
             )
             + "。"
         ),
@@ -669,7 +903,7 @@ def _set_display(
                     + (
                         _chart_kind_label(chart_kind)
                         if component_type == "CHART"
-                        else str(component_type)
+                        else _component_type_label(component_type)
                     )
                     + "。"
                 ),
@@ -1266,6 +1500,12 @@ def _set_presentation(
     **原定义原样带回**。所以这里必须先看 ``result.ok``：
     没抛异常**不等于**分组成功；业务上没成就把真实原因 / 失败说明 /
     结构化问题原样往上带，整批放弃。
+
+    **第七批顶层能力混装**：模型会把 ``SET_MAP_STYLE`` 这类**顶层能力**
+    塞进 ``operations``（展示包）。展示白名单不含它们，直接执行会整批
+    拒掉（run9 第 4 步色阶被拒的根因）。这里把混进来的顶层能力
+    **摘出来改走能力层**（executors 在同一注册表里，目标上下文相同），
+    剩下的展示操作照常进 ``apply_presentation`` —— 模型放错包也能跑通。
     """
     from app.services.report_presentation_service import (
         apply_presentation,
@@ -1280,12 +1520,39 @@ def _set_presentation(
             reason="missing_operations",
         )
 
+    # ---- 混装的第七批顶层能力先摘出来 --------------------------------
+    delegated, presentation_ops, delegated_notes = _split_toplevel_capabilities(
+        ctx, params.operations
+    )
+
+    # **整批只有顶层能力、没有展示操作**时：全部走能力层，跳过展示批次
+    # （展示服务遇到空清单会报「没有要执行的展示操作」）。
+    if delegated and not presentation_ops:
+        _run_delegated_capabilities(ctx, delegated)
+        message = "已按对应能力执行：" + "、".join(delegated_notes) + "。"
+        return CapabilityOutcome(
+            ok=True,
+            message=message,
+            detail={
+                "operations": [],
+                "changes": [],
+                "structure": [],
+                "truncation": [],
+                "subOperations": [],
+                "delegatedCapabilities": delegated_notes,
+                **_business_facts(
+                    message=message,
+                    detail={"delegatedOps": delegated_notes},
+                ),
+            },
+        )
+
     # **引用先解析**：本次修改现场里临时起的引用名（ADD_SECTION 的 ref）
     # 在这里换成真实区块 id —— 展示服务只认真实 id。引用表是**本次执行
     # 现场**的：试做与用户确认各自跑一遍、各自用自己的表。
     resolved_params = params.model_copy(
         update={
-            "operations": ctx.resolve_presentation_references(params.operations)
+            "operations": ctx.resolve_presentation_references(presentation_ops)
         }
     )
     try:
@@ -1313,6 +1580,11 @@ def _set_presentation(
     if not result.ok:
         raise _presentation_failure(ctx, result)
 
+    # 展示批次成功后，混装的顶层能力在**同一份已更新的草稿**上执行
+    # （顺序：先展示后能力；任一失败即抛 → 整批不生效由上层回滚）。
+    if delegated:
+        _run_delegated_capabilities(ctx, delegated)
+
     payload = result.definition.model_dump()
     # **先算事实再落盘**：结构投影要比对改动前后，``ctx.definition``
     # 必须还是**改动前**的样子。
@@ -1325,9 +1597,12 @@ def _set_presentation(
     for key, value in payload.items():
         setattr(ctx.definition, key, value)
     issues = [item for item in (result.issues or []) if isinstance(item, dict)]
+    message = "已应用一批展示操作。"
+    if delegated_notes:
+        message += "另有 " + "、".join(delegated_notes) + "（已按对应能力执行）。"
     return CapabilityOutcome(
         ok=True,
-        message="已应用一批展示操作。",
+        message=message,
         detail={
             # 既有键：保留原样（不删、不改名）。
             "operations": normalized,
@@ -1341,16 +1616,101 @@ def _set_presentation(
                 for position, item in enumerate(normalized)
                 if isinstance(item, dict)
             ],
+            # 混装进来、已改走能力层的第七批顶层能力（事实可核对）。
+            "delegatedCapabilities": delegated_notes,
             **_business_facts(
-                message=f"已应用 {len(normalized)} 项展示操作。",
+                message=message,
                 detail={
                     "affectedRegionIds": list(result.affectedRegionIds or []),
                     "changedCount": len(result.changeSet.changed) if result.changeSet else 0,
+                    "delegatedOps": [item["op"] for item in delegated],
                 },
                 issues=issues,
             ),
         },
     )
+
+
+#: 第七批的**顶层能力**（注册在能力层，不在展示白名单里）。
+#: 模型把它们混进 SET_PRESENTATION.params.operations 时，从这里摘出来
+#: 改走能力层执行 —— 拒绝「还不支持这个展示操作」会让用户白耗一轮澄清。
+EXTENDED_TOPLEVEL_CAPABILITY_OPS: frozenset[str] = frozenset({
+    "SET_MAP_STYLE",
+    "SET_GANTT_TASK_DISPLAY",
+    "SET_DIAGRAM_FORM",
+    "SET_PLUGIN_CONFIG",
+    "SET_INTERACTION",
+})
+
+
+def _split_toplevel_capabilities(
+    ctx: OperationContext, operations: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """把混进展示批次里的**顶层能力**摘出来。
+
+    返回 ``(委托清单, 留在展示批次的操作, 说明)``。委托项在**本函数内不执行**
+    —— 只是把它们从展示批次里分出来；真正执行在调用方解析引用之后、
+    展示批次之前（走同一个注册表里的 executor）。
+    """
+    from app.services.edit_capabilities.base import get_capability
+
+    delegated: list[dict[str, Any]] = []
+    presentation_ops: list[dict[str, Any]] = []
+    notes: list[str] = []
+    for raw in operations or []:
+        if not isinstance(raw, dict):
+            presentation_ops.append(raw)
+            continue
+        op = str(raw.get("op") or "").strip().upper()
+        if op in EXTENDED_TOPLEVEL_CAPABILITY_OPS and get_capability(op) is not None:
+            delegated.append(raw)
+            notes.append(op)
+            continue
+        presentation_ops.append(raw)
+    return delegated, presentation_ops, notes
+
+
+def _run_delegated_capabilities(
+    ctx: OperationContext, delegated: list[dict[str, Any]]
+) -> None:
+    """在**当前草稿**上执行委托的顶层能力（顺序执行，失败即抛）。
+
+    与展示批次共用同一个 ``OperationContext``：目标解析、引用表、
+    定义引用都一致 —— 能力层改的就是展示层刚改完的那份草稿。
+
+    参数校验走**同一份** ``params_schema``（``tolerate_params`` + model_validate），
+    与顶层提交路径完全一致 —— 这里不另设一套宽容口径。
+    """
+    from app.services.edit_capabilities.base import (
+        get_capability,
+        tolerate_params,
+    )
+
+    for raw in delegated:
+        op = str(raw.get("op") or "").strip().upper()
+        capability = get_capability(op)
+        if capability is None:  # 理论不可达（split 已核过）；保守起见再核一次
+            raise CapabilityError(
+                f"能力 {op!r} 没有登记。",
+                op="SET_PRESENTATION",
+                constraint="委托的能力必须已登记",
+                reason="unknown_capability",
+            )
+        raw_params = dict(raw.get("params") or {})
+        if capability.params_schema is not None:
+            params_model = capability.params_schema.model_validate(
+                tolerate_params(capability.params_schema, raw_params)
+            )
+        else:
+            params_model = None
+        outcome = capability.executor(ctx, params_model)
+        if outcome is not None and getattr(outcome, "ok", True) is not True:
+            raise CapabilityError(
+                str(getattr(outcome, "message", "") or f"{op} 执行失败。"),
+                op=op,
+                constraint="委托能力必须执行成功",
+                reason="delegated_capability_failed",
+            )
 
 
 # --------------------------------------------------------------------------
@@ -1430,6 +1790,10 @@ register(
             "**区域级格式（SET_FORMAT）写的是整块卡片的格式**："
             "指标卡 / 指标组里某个指标项的数字显示格式请用 SET_METRIC_ITEM"
             "（指标级）—— 区域级格式会连带改掉这张卡上别的指标的单位。"
+            "**矩阵 / 透视表 / 重复区里的小数位与总计开关不在区域这一层**"
+            "（它们在组件上，区域级 SET_FORMAT 改不到）："
+            "矩阵用 SET_MATRIX、透视表用 SET_PIVOT_TABLE、"
+            "重复区组内的子模板用 SET_REPEATER。"
         ),
         params_schema=SetPresentationParams,
         executor=_set_presentation,

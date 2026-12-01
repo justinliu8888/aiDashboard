@@ -65,6 +65,74 @@
     return !!value && typeof value === "object" && !Array.isArray(value);
   }
 
+  // ---------------------------------------------------------------- 条件样式
+  //
+  // 服务端会按**条件规则**给行 / 单元格下发样式（载荷里的
+  // ``payload.presentation.rows``）。这里的规矩只有一条：
+  //
+  //   **样式对象里没有的属性 = 没声明 = 前端不补默认值。**
+  //
+  // 补一个默认色等于前端自己编了个样式出来 —— 用户看到的是「服务端说好的
+  // 样子」，不是前端猜的样子。所以只写样式里**真的有**的那几项。
+
+  /** 样式键 → CSS 属性名（服务端用驼峰，这里翻成 CSS 写法）。 */
+  const STYLE_PROP_MAP = {
+    backgroundColor: "background-color",
+    textColor: "color",
+    fontWeight: "font-weight",
+    fontSize: "font-size",
+    borderRadius: "border-radius",
+    opacity: "opacity",
+  };
+
+  /**
+   * 长度值 → CSS 长度（数字按 px 算；``{value, unit}`` 按它自己的单位）。
+   *
+   * 服务端的 fontSize / borderRadius 两种写法都出现过（数字、带单位的对象），
+   * 两种都要认；认不出来就返回空串（不写这一条属性）。
+   */
+  function cssLengthValue(raw) {
+    if (raw == null) return "";
+    if (typeof raw === "number") return Number.isFinite(raw) ? `${raw}px` : "";
+    if (isObject(raw)) {
+      const value = Number(raw.value);
+      if (!Number.isFinite(value)) return "";
+      const unit = String(raw.unit == null ? "px" : raw.unit).trim();
+      return `${value}${unit || "px"}`;
+    }
+    return String(raw).trim();
+  }
+
+  /**
+   * 条件样式对象 → 内联 CSS 声明串（只含**已声明**的属性）。
+   *
+   * 没有样式对象 / 没有可写属性时返回空串 —— 调用方据此**不写 style 属性**，
+   * 保证「没声明样式」的表格与改动前长得一模一样。
+   */
+  function conditionalStyleToCssText(style) {
+    if (!isObject(style)) return "";
+    const parts = [];
+    for (const key of Object.keys(STYLE_PROP_MAP)) {
+      if (!Object.prototype.hasOwnProperty.call(style, key)) continue;
+      const raw = style[key];
+      if (raw == null) continue;
+      const prop = STYLE_PROP_MAP[key];
+      if (key === "fontSize" || key === "borderRadius") {
+        const value = cssLengthValue(raw);
+        if (value) parts.push(`${prop}:${value}`);
+        continue;
+      }
+      if (key === "opacity") {
+        const num = Number(raw);
+        if (Number.isFinite(num)) parts.push(`${prop}:${num}`);
+        continue;
+      }
+      const text = String(raw).trim();
+      if (text) parts.push(`${prop}:${text}`);
+    }
+    return parts.join(";");
+  }
+
   /** 列的表头路径：每一层一段表头文字（空层不算一层）。 */
   function normalizeHeaderPath(raw) {
     if (!Array.isArray(raw)) return [];
@@ -210,6 +278,13 @@
         ? payload.displayRows
         : null;
 
+    // 条件样式（服务端按规则算好的行 / 单元格样式）。
+    //
+    // `presentation.rows` 与**可见行集**平行（长度、顺序都一致）：服务端已经
+    // 先排序 / 筛选过行，样式是**跟着记录走**的，所以按可见行位置取就对了。
+    const presentation = isObject(payload.presentation) ? payload.presentation : {};
+    const styleRows = Array.isArray(presentation.rows) ? presentation.rows : [];
+
     const showRowNumber = payload.rowNumber !== false;
     const groupRowsBy = Array.isArray(payload.groupRowsBy)
       ? payload.groupRowsBy.filter((item) => !!item)
@@ -302,6 +377,10 @@
     let lastGroup = null;
     pageRows.forEach((row, index) => {
       const displayRow = displayRows ? displayRows[start + index] : null;
+      // 这一行对应的样式条目（与可见行集平行）。
+      const styleEntry = isObject(styleRows[start + index]) ? styleRows[start + index] : null;
+      const rowStyle = styleEntry && isObject(styleEntry.row) ? styleEntry.row : null;
+      const cellStyles = styleEntry && isObject(styleEntry.cells) ? styleEntry.cells : null;
       if (groupField) {
         const groupValue = isObject(row) ? row[groupField] : undefined;
         const groupKey = groupValue == null ? "" : String(groupValue);
@@ -317,10 +396,21 @@
         .map((column, columnIndex) => {
           const text = cellText(row, displayRow, column);
           const frozenIndex = columnIndex < frozenCount ? columnIndex : -1;
-          const style = frozenIndex >= 0 ? stickyStyle(frozenIndex) : "";
+          const sticky = frozenIndex >= 0 ? stickyStyle(frozenIndex) : "";
           const attrs = frozenIndex >= 0 ? ` data-wtb-col="${columnIndex}"` : "";
+          // 单元格样式：按**列的 fieldRef** 认领（服务端按 fieldRef 下发）。
+          const fieldRef = String((column && column.fieldRef) || "");
+          const cellStyle = cellStyles && fieldRef
+            ? conditionalStyleToCssText(cellStyles[fieldRef])
+            : "";
+          const style = [sticky, cellStyle]
+            .map((part) => part.replace(/;\s*$/, ""))
+            .filter(Boolean)
+            .join(";");
           const cls = `wtb-td${frozenIndex >= 0 ? " wtb-cell--frozen" : ""}`;
-          return `<td class="${cls}"${attrs}${style ? ` style="${style}"` : ""}>${escapeHtml(text)}</td>`;
+          const styleAttr = style ? ` style="${escapeHtml(style)}"` : "";
+          const styleMark = cellStyle ? ` data-wtb-cell-style="${escapeHtml(fieldRef)}"` : "";
+          return `<td class="${cls}"${attrs}${styleAttr}${styleMark}>${escapeHtml(text)}</td>`;
         })
         .join("");
       const indexCell = showRowNumber
@@ -328,7 +418,11 @@
             frozenCount > 0 ? ' style="position:sticky;left:0px;"' : ""
           }>${start + index + 1}</td>`
         : "";
-      bodyRows.push(`<tr class="wtb-row">${indexCell}${cells}</tr>`);
+      // 行样式：与可见行集平行（第 start + index 行）。
+      const rowStyleText = conditionalStyleToCssText(rowStyle);
+      const rowStyleAttr = rowStyleText ? ` style="${escapeHtml(rowStyleText)}"` : "";
+      const rowStyleMark = rowStyleText ? ` data-wtb-row-style="true"` : "";
+      bodyRows.push(`<tr class="wtb-row"${rowStyleAttr}${rowStyleMark}>${indexCell}${cells}</tr>`);
     });
 
     // -- 汇总（tfoot） ------------------------------------------------------
@@ -451,5 +545,6 @@
     cellText,
     columnWidthCss,
     columnWidthPx,
+    conditionalStyleToCssText,
   };
 });

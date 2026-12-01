@@ -654,11 +654,13 @@ def test_query_keeps_pending_edit_plan_and_its_state(post_chat):
 
     response = post_chat("你有未完成的草稿吗？", state=state).json()
 
-    assert response["turnKind"] == TURN_KIND_QUERY_ANSWER
+    # 20261130 第二次手动验收 03：有效候选期间底部提问被锁（走卡上
+    # 「提问」入口）；被拒轮同样不改任何业务对象。
+    assert response["error"]["code"] == "EDIT_CARD_PENDING"
     assert response["state"] == state
     after = _business_fingerprint()
     for key in before:
-        assert after[key] == before[key], f"查询改变了业务对象：{key}"
+        assert after[key] == before[key], f"被拒轮改变了业务对象：{key}"
 
 
 def test_query_only_appends_chat_messages(post_chat):
@@ -968,11 +970,10 @@ def test_direct_reply_is_still_allowed_for_explicit_generation_requests():
 
 
 def test_readonly_question_is_answered_even_when_client_state_is_stale(client):
-    """服务端挂着待确认修改计划时，客户端状态过期也要能提问。
+    """服务端挂着待确认修改计划时，客户端状态过期发普通请求也要被锁。
 
-    服务端知道「菜单在」—— 菜单是服务端事实。客户端状态过期不该
-    让只读提问被拒：只读提问没有任何可绕过的执行权限，问完原菜单
-    和计划照旧。
+    20261130 第二次手动验收 03：有效候选锁住普通聊天（拒绝在路由前）——
+    客户端状态过期的只读提问同样拿到锁提示；原候选与菜单照旧。
     """
     session_service.repository.save_pending_edit_plan(
         "sess_stale_state",
@@ -1007,8 +1008,9 @@ def test_readonly_question_is_answered_even_when_client_state_is_stale(client):
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["turnKind"] == TURN_KIND_QUERY_ANSWER
-    assert "A 机房能耗日报" in payload["reply"]
+    # 03：锁提示，不再是查询回答。
+    assert payload["error"]["code"] == "EDIT_CARD_PENDING"
+    assert "请先处理上方的修改卡" in payload["reply"]
     # 原待确认计划还在
     plan = session_service.load_pending_plan("sess_stale_state")
     assert plan is not None and plan.planId == "plan_stale"

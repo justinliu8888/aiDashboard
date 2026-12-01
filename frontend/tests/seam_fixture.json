@@ -4,14 +4,20 @@
   "sessionId": "sess_tpl_1",
   "payload": {
     "previewContext": {
-      "definitionId": "rplan_5710ef37bcbb",
+      "definitionId": "rplan_0272113c22c3",
       "definitionVersion": 1,
       "timezone": "Asia/Shanghai",
-      "anchorTime": "2026-10-29T22:37:57.105620+08:00",
-      "windowStart": "2026-10-22T00:00:00+08:00",
-      "windowEnd": "2026-10-29T00:00:00+08:00",
+      "anchorTime": "2026-11-24T23:06:49.169485+08:00",
+      "windowStart": "2026-11-17T00:00:00+08:00",
+      "windowEnd": "2026-11-24T00:00:00+08:00",
       "grainUnit": "DAY",
-      "generatorVersion": "simulated-data/1"
+      "generatorVersion": "simulated-data/1",
+      "grain": "DAY",
+      "grainStep": 1,
+      "grainAlignment": "CALENDAR",
+      "windowType": "CALENDAR",
+      "eventAnchor": "",
+      "eventAnchorSource": ""
     },
     "regions": [
       {
@@ -23,12 +29,12 @@
         "capabilityPending": true,
         "payload": {
           "label": "PUE 总览",
-          "value": 1.7,
+          "value": 1.8,
           "unit": "",
           "precision": 1,
-          "yoyPercent": 2.9,
+          "yoyPercent": 17.8,
           "comparisonAvailable": true,
-          "windowLabel": "2026-10-22 ~ 2026-10-28（7 天）",
+          "windowLabel": "2026-11-17 ~ 2026-11-23（7 天）",
           "dataSource": "simulated",
           "metrics": [
             {
@@ -36,12 +42,46 @@
               "label": "PUE",
               "kind": "pue",
               "unit": "",
-              "value": 1.7,
+              "value": 1.8,
               "precision": 1,
               "capabilityPending": true,
-              "pendingReason": "「PUE」口径待核实：当前数据源没有登记这个字段，算不出数值。"
+              "pendingReason": "「PUE」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+              "bindingKind": "catalog"
             }
-          ]
+          ],
+          "sourceMode": "simulated",
+          "format": {},
+          "window": {
+            "known": true,
+            "label": "2026-11-17 ~ 2026-11-23（7 天）",
+            "start": "2026-11-17T00:00:00+08:00",
+            "end": "2026-11-24T00:00:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "type": "CALENDAR",
+            "eventAnchor": "",
+            "eventAnchorSource": ""
+          },
+          "grain": "DAY",
+          "grainStep": 1,
+          "grainAlignment": "CALENDAR",
+          "presentation": {
+            "region": {},
+            "rows": [],
+            "series": {},
+            "points": {},
+            "rules": []
+          },
+          "visibility": {
+            "visible": true,
+            "mode": "ALWAYS",
+            "stage": "",
+            "reason": ""
+          },
+          "status": "OK",
+          "renderPolicy": {
+            "onEmpty": "SHOW_EMPTY",
+            "onFailure": "SHOW_ERROR_PLACEHOLDER"
+          }
         }
       },
       {
@@ -53,25 +93,59 @@
         "capabilityPending": true,
         "payload": {
           "label": "总电费",
-          "value": 26150.46,
+          "value": 26270.02,
           "unit": "元",
           "precision": 2,
-          "yoyPercent": 5.0,
+          "yoyPercent": 10.7,
           "comparisonAvailable": true,
-          "windowLabel": "2026-10-22 ~ 2026-10-28（7 天）",
+          "windowLabel": "2026-11-17 ~ 2026-11-23（7 天）",
           "dataSource": "simulated",
           "metrics": [
             {
               "metricKey": "metric.machine_room.energy_cost",
-              "label": "能耗成本",
+              "label": "电费",
               "kind": "cost",
               "unit": "元",
-              "value": 26150.46,
+              "value": 26270.02,
               "precision": 2,
               "capabilityPending": true,
-              "pendingReason": "「能耗成本」口径待核实：当前数据源没有登记这个字段，算不出数值。"
+              "pendingReason": "「能耗成本」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+              "bindingKind": "catalog"
             }
-          ]
+          ],
+          "sourceMode": "simulated",
+          "format": {},
+          "window": {
+            "known": true,
+            "label": "2026-11-17 ~ 2026-11-23（7 天）",
+            "start": "2026-11-17T00:00:00+08:00",
+            "end": "2026-11-24T00:00:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "type": "CALENDAR",
+            "eventAnchor": "",
+            "eventAnchorSource": ""
+          },
+          "grain": "DAY",
+          "grainStep": 1,
+          "grainAlignment": "CALENDAR",
+          "presentation": {
+            "region": {},
+            "rows": [],
+            "series": {},
+            "points": {},
+            "rules": []
+          },
+          "visibility": {
+            "visible": true,
+            "mode": "ALWAYS",
+            "stage": "",
+            "reason": ""
+          },
+          "status": "OK",
+          "renderPolicy": {
+            "onEmpty": "SHOW_EMPTY",
+            "onFailure": "SHOW_ERROR_PLACEHOLDER"
+          }
         }
       },
       {
@@ -84,58 +158,125 @@
         "payload": {
           "chartKind": "LINE",
           "grain": "DAY",
+          "grainStep": 1,
+          "grainAlignment": "CALENDAR",
           "xField": "timestamp",
           "yField": "energyKwh",
           "unit": "kWh",
           "xLabels": [
-            "10-22",
-            "10-23",
-            "10-24",
-            "10-25",
-            "10-26",
-            "10-27",
-            "10-28"
+            "11-17",
+            "11-18",
+            "11-19",
+            "11-20",
+            "11-21",
+            "11-22",
+            "11-23"
           ],
           "yValues": [
-            5489.6,
-            5418.2,
-            4984.4,
-            5460.4,
-            5521.1,
-            4932.9,
-            5551.2
+            5302.7,
+            5533.4,
+            5395.1,
+            5303.5,
+            5015.7,
+            5479.6,
+            5498.6
           ],
           "points": [
             {
-              "timestamp": "2026-10-22T00:00:00+08:00",
-              "energyKwh": 5489.6
+              "timestamp": "2026-11-17T00:00:00+08:00",
+              "energyKwh": 5302.7
             },
             {
-              "timestamp": "2026-10-23T00:00:00+08:00",
-              "energyKwh": 5418.2
+              "timestamp": "2026-11-18T00:00:00+08:00",
+              "energyKwh": 5533.4
             },
             {
-              "timestamp": "2026-10-24T00:00:00+08:00",
-              "energyKwh": 4984.4
+              "timestamp": "2026-11-19T00:00:00+08:00",
+              "energyKwh": 5395.1
             },
             {
-              "timestamp": "2026-10-25T00:00:00+08:00",
-              "energyKwh": 5460.4
+              "timestamp": "2026-11-20T00:00:00+08:00",
+              "energyKwh": 5303.5
             },
             {
-              "timestamp": "2026-10-26T00:00:00+08:00",
-              "energyKwh": 5521.1
+              "timestamp": "2026-11-21T00:00:00+08:00",
+              "energyKwh": 5015.7
             },
             {
-              "timestamp": "2026-10-27T00:00:00+08:00",
-              "energyKwh": 4932.9
+              "timestamp": "2026-11-22T00:00:00+08:00",
+              "energyKwh": 5479.6
             },
             {
-              "timestamp": "2026-10-28T00:00:00+08:00",
-              "energyKwh": 5551.2
+              "timestamp": "2026-11-23T00:00:00+08:00",
+              "energyKwh": 5498.6
             }
           ],
-          "dataSource": "simulated"
+          "dataSource": "simulated",
+          "sourceMode": "simulated",
+          "format": {},
+          "encodings": [
+            {
+              "channel": "X",
+              "fieldRef": "timestamp"
+            },
+            {
+              "channel": "Y",
+              "fieldRef": "["
+            }
+          ],
+          "axes": {},
+          "legend": true,
+          "seriesColors": {},
+          "tooltipFields": [],
+          "referenceLines": {},
+          "seriesKeys": [
+            "metric.machine_room.total_energy",
+            "timestamp",
+            "["
+          ],
+          "fieldValues": {
+            "totalAlarmCount": 5,
+            "seriousAlarmCount": 3,
+            "processingAlarmCount": 1,
+            "deviceCount": 10,
+            "runningDeviceCount": 9,
+            "totalEnergyKwh": 37528.6,
+            "totalCost": 26270.02,
+            "averagePue": 1.23,
+            "roomName": "A 机房",
+            "logicalDate": "2026-11-17"
+          },
+          "encodingXNote": "声明的横轴字段当前没有可用取值，仍按原有口径显示",
+          "encodingDriven": false,
+          "encodingNote": "声明的纵轴字段当前没有可用取值，仍按原有口径显示",
+          "window": {
+            "known": true,
+            "label": "2026-11-17 ~ 2026-11-23（7 天）",
+            "start": "2026-11-17T00:00:00+08:00",
+            "end": "2026-11-24T00:00:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "type": "CALENDAR",
+            "eventAnchor": "",
+            "eventAnchorSource": ""
+          },
+          "presentation": {
+            "region": {},
+            "rows": [],
+            "series": {},
+            "points": {},
+            "rules": []
+          },
+          "visibility": {
+            "visible": true,
+            "mode": "ALWAYS",
+            "stage": "",
+            "reason": ""
+          },
+          "status": "OK",
+          "renderPolicy": {
+            "onEmpty": "SHOW_EMPTY",
+            "onFailure": "SHOW_ERROR_PLACEHOLDER"
+          }
         }
       },
       {
@@ -151,12 +292,24 @@
               "id": "col_1",
               "label": "设备名称",
               "fieldRef": "section_4.col_1",
-              "format": null
+              "semanticKind": "generic",
+              "valueType": "device_name",
+              "deterministicScope": {
+                "scope": "region",
+                "seedKey": "region_4"
+              },
+              "format": {}
             },
             {
               "id": "col_2",
               "label": "耗电量",
               "fieldRef": "section_4.col_2",
+              "semanticKind": "energy",
+              "valueType": "energy",
+              "deterministicScope": {
+                "scope": "region",
+                "seedKey": "region_4"
+              },
               "format": {
                 "kind": "NUMBER",
                 "precision": 1,
@@ -167,50 +320,173 @@
           "rowNumber": true,
           "rows": [
             {
-              "section_4.col_1": "UPS-01 不间断",
-              "section_4.col_2": 5177.6
-            },
-            {
-              "section_4.col_1": "A-4 机架",
-              "section_4.col_2": 4113.2
-            },
-            {
-              "section_4.col_1": "PDU-02 配电",
-              "section_4.col_2": 4042.6
-            },
-            {
-              "section_4.col_1": "CRAC-02 空调",
-              "section_4.col_2": 3929.2
+              "section_4.col_1": "CRAC-01 空调",
+              "section_4.col_2": 4723.7
             },
             {
               "section_4.col_1": "A-5 机架",
-              "section_4.col_2": 3851.5
+              "section_4.col_2": 4690.3
+            },
+            {
+              "section_4.col_1": "CRAC-02 空调",
+              "section_4.col_2": 4061.6
             },
             {
               "section_4.col_1": "A-1 机架",
-              "section_4.col_2": 3801.0
-            },
-            {
-              "section_4.col_1": "A-3 机架",
-              "section_4.col_2": 3684.9
-            },
-            {
-              "section_4.col_1": "CRAC-01 空调",
-              "section_4.col_2": 3063.6
-            },
-            {
-              "section_4.col_1": "PDU-01 配电",
-              "section_4.col_2": 2949.5
+              "section_4.col_2": 3948.8
             },
             {
               "section_4.col_1": "A-2 机架",
-              "section_4.col_2": 2744.7
+              "section_4.col_2": 3781.4
+            },
+            {
+              "section_4.col_1": "PDU-01 配电",
+              "section_4.col_2": 3603.0
+            },
+            {
+              "section_4.col_1": "UPS-01 不间断",
+              "section_4.col_2": 3228.4
+            },
+            {
+              "section_4.col_1": "A-4 机架",
+              "section_4.col_2": 3218.9
+            },
+            {
+              "section_4.col_1": "PDU-02 配电",
+              "section_4.col_2": 3136.7
+            },
+            {
+              "section_4.col_1": "A-3 机架",
+              "section_4.col_2": 3135.8
             }
           ],
-          "dataSource": "simulated"
+          "dataSource": "simulated",
+          "sourceMode": "simulated",
+          "format": {},
+          "displayRows": [
+            {
+              "section_4.col_1": "CRAC-01 空调",
+              "section_4.col_2": "4723.7 kWh"
+            },
+            {
+              "section_4.col_1": "A-5 机架",
+              "section_4.col_2": "4690.3 kWh"
+            },
+            {
+              "section_4.col_1": "CRAC-02 空调",
+              "section_4.col_2": "4061.6 kWh"
+            },
+            {
+              "section_4.col_1": "A-1 机架",
+              "section_4.col_2": "3948.8 kWh"
+            },
+            {
+              "section_4.col_1": "A-2 机架",
+              "section_4.col_2": "3781.4 kWh"
+            },
+            {
+              "section_4.col_1": "PDU-01 配电",
+              "section_4.col_2": "3603.0 kWh"
+            },
+            {
+              "section_4.col_1": "UPS-01 不间断",
+              "section_4.col_2": "3228.4 kWh"
+            },
+            {
+              "section_4.col_1": "A-4 机架",
+              "section_4.col_2": "3218.9 kWh"
+            },
+            {
+              "section_4.col_1": "PDU-02 配电",
+              "section_4.col_2": "3136.7 kWh"
+            },
+            {
+              "section_4.col_1": "A-3 机架",
+              "section_4.col_2": "3135.8 kWh"
+            }
+          ],
+          "visibleRows": [
+            {
+              "section_4.col_1": "CRAC-01 空调",
+              "section_4.col_2": 4723.7
+            },
+            {
+              "section_4.col_1": "A-5 机架",
+              "section_4.col_2": 4690.3
+            },
+            {
+              "section_4.col_1": "CRAC-02 空调",
+              "section_4.col_2": 4061.6
+            },
+            {
+              "section_4.col_1": "A-1 机架",
+              "section_4.col_2": 3948.8
+            },
+            {
+              "section_4.col_1": "A-2 机架",
+              "section_4.col_2": 3781.4
+            },
+            {
+              "section_4.col_1": "PDU-01 配电",
+              "section_4.col_2": 3603.0
+            },
+            {
+              "section_4.col_1": "UPS-01 不间断",
+              "section_4.col_2": 3228.4
+            },
+            {
+              "section_4.col_1": "A-4 机架",
+              "section_4.col_2": 3218.9
+            },
+            {
+              "section_4.col_1": "PDU-02 配电",
+              "section_4.col_2": 3136.7
+            },
+            {
+              "section_4.col_1": "A-3 机架",
+              "section_4.col_2": 3135.8
+            }
+          ],
+          "groupRowsBy": [],
+          "pageSize": null,
+          "frozenColumnCount": 0,
+          "summaries": [],
+          "notes": [],
+          "window": {
+            "known": true,
+            "label": "2026-11-17 ~ 2026-11-23（7 天）",
+            "start": "2026-11-17T00:00:00+08:00",
+            "end": "2026-11-24T00:00:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "type": "CALENDAR",
+            "eventAnchor": "",
+            "eventAnchorSource": ""
+          },
+          "grain": "DAY",
+          "grainStep": 1,
+          "grainAlignment": "CALENDAR",
+          "presentation": {
+            "region": {},
+            "rows": [],
+            "series": {},
+            "points": {},
+            "rules": []
+          },
+          "visibility": {
+            "visible": true,
+            "mode": "ALWAYS",
+            "stage": "",
+            "reason": ""
+          },
+          "status": "OK",
+          "renderPolicy": {
+            "onEmpty": "SHOW_EMPTY",
+            "onFailure": "SHOW_ERROR_PLACEHOLDER"
+          }
         }
       }
-    ]
+    ],
+    "reportStatus": "COMPLETE"
   },
   "definition": {
     "schemaVersion": "1.0",
@@ -224,17 +500,18 @@
         "energy",
         "daily"
       ],
+      "sourceMode": "simulated",
       "templateBinding": {
-        "templateId": "rtpl_dd364c11546e",
+        "templateId": "rtpl_42412ce5420a",
         "templateRevision": 1,
-        "planId": "rplan_5710ef37bcbb",
+        "planId": "rplan_0272113c22c3",
         "planRevision": 1,
-        "definitionId": "rplan_5710ef37bcbb",
+        "definitionId": "rplan_0272113c22c3",
         "definitionVersion": 1
       },
       "pendingNotes": [
-        "「PUE 总览」「PUE」口径待核实：当前数据源没有登记这个字段，算不出数值。",
-        "「总电费」「能耗成本」口径待核实：当前数据源没有登记这个字段，算不出数值。"
+        "「PUE 总览」「PUE」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+        "「总电费」「能耗成本」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。"
       ]
     },
     "parameters": {},
@@ -396,17 +673,20 @@
         "templateBinding": {
           "sectionId": "section_1",
           "dataStatus": "placeholder",
-          "placeholderReason": "「PUE」口径待核实：当前数据源没有登记这个字段，算不出数值。",
+          "placeholderReason": "「PUE」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
           "dataSourceLabel": null,
           "metricRefs": [
             "metric.machine_room.pue"
           ],
+          "sourceMode": "simulated",
           "pendingReason": null,
           "previewSpec": {
             "role": "SUMMARY",
             "kind": "pue",
             "unit": "",
+            "sourceMode": "simulated",
             "capabilityPending": true,
+            "clarification": null,
             "columns": [],
             "metrics": [
               {
@@ -415,10 +695,17 @@
                 "kind": "pue",
                 "unit": "",
                 "capabilityPending": true,
-                "pendingReason": "「PUE」口径待核实：当前数据源没有登记这个字段，算不出数值。"
+                "pendingReason": "「PUE」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+                "bindingKind": "catalog",
+                "simulatedId": null,
+                "deterministicScope": {
+                  "scope": "metric_family",
+                  "seedKey": "pue"
+                }
               }
             ]
-          }
+          },
+          "notes": []
         }
       },
       {
@@ -472,29 +759,39 @@
         "templateBinding": {
           "sectionId": "section_2",
           "dataStatus": "placeholder",
-          "placeholderReason": "「能耗成本」口径待核实：当前数据源没有登记这个字段，算不出数值。",
+          "placeholderReason": "「能耗成本」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
           "dataSourceLabel": null,
           "metricRefs": [
             "metric.machine_room.energy_cost"
           ],
+          "sourceMode": "simulated",
           "pendingReason": null,
           "previewSpec": {
             "role": "SUMMARY",
             "kind": "cost",
             "unit": "元",
+            "sourceMode": "simulated",
             "capabilityPending": true,
+            "clarification": null,
             "columns": [],
             "metrics": [
               {
                 "metricKey": "metric.machine_room.energy_cost",
-                "label": "能耗成本",
+                "label": "电费",
                 "kind": "cost",
                 "unit": "元",
                 "capabilityPending": true,
-                "pendingReason": "「能耗成本」口径待核实：当前数据源没有登记这个字段，算不出数值。"
+                "pendingReason": "「能耗成本」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+                "bindingKind": "catalog",
+                "simulatedId": null,
+                "deterministicScope": {
+                  "scope": "metric_family",
+                  "seedKey": "energy"
+                }
               }
             ]
-          }
+          },
+          "notes": []
         }
       },
       {
@@ -590,7 +887,7 @@
             },
             {
               "channel": "Y",
-              "fieldRef": "energyKwh"
+              "fieldRef": "["
             }
           ]
         },
@@ -602,12 +899,15 @@
           "metricRefs": [
             "metric.machine_room.total_energy"
           ],
+          "sourceMode": "simulated",
           "pendingReason": "本区域数值为模拟业务数据，接入真实数据后自动替换。",
           "previewSpec": {
             "role": "TREND",
             "kind": "energy",
             "unit": "kWh",
+            "sourceMode": "simulated",
             "capabilityPending": false,
+            "clarification": null,
             "columns": [],
             "metrics": [
               {
@@ -616,10 +916,17 @@
                 "kind": "energy",
                 "unit": "kWh",
                 "capabilityPending": false,
-                "pendingReason": null
+                "pendingReason": null,
+                "bindingKind": "catalog",
+                "simulatedId": null,
+                "deterministicScope": {
+                  "scope": "metric_family",
+                  "seedKey": "energy"
+                }
               }
             ]
-          }
+          },
+          "notes": []
         }
       },
       {
@@ -765,17 +1072,26 @@
           "metricRefs": [
             "metric.machine_room.device_energy"
           ],
+          "sourceMode": "simulated",
           "pendingReason": "本区域数值为模拟业务数据，接入真实数据后自动替换。",
           "previewSpec": {
             "role": "DETAIL",
             "kind": "energy",
             "unit": "kWh",
+            "sourceMode": "simulated",
             "capabilityPending": false,
+            "clarification": null,
             "columns": [
               {
                 "id": "col_1",
                 "label": "设备名称",
-                "fieldRef": "section_4.col_1"
+                "fieldRef": "section_4.col_1",
+                "semanticKind": "generic",
+                "valueType": "device_name",
+                "deterministicScope": {
+                  "scope": "region",
+                  "seedKey": "region_4"
+                }
               },
               {
                 "id": "col_2",
@@ -785,6 +1101,12 @@
                   "kind": "NUMBER",
                   "precision": 1,
                   "unitLabel": "kWh"
+                },
+                "semanticKind": "energy",
+                "valueType": "energy",
+                "deterministicScope": {
+                  "scope": "region",
+                  "seedKey": "region_4"
                 }
               }
             ],
@@ -795,10 +1117,17 @@
                 "kind": "energy",
                 "unit": "kWh",
                 "capabilityPending": false,
-                "pendingReason": null
+                "pendingReason": null,
+                "bindingKind": "catalog",
+                "simulatedId": null,
+                "deterministicScope": {
+                  "scope": "metric_family",
+                  "seedKey": "energy"
+                }
               }
             ]
-          }
+          },
+          "notes": []
         }
       }
     ],
@@ -846,26 +1175,28 @@
     "metadata": {
       "name": "A 机房能耗日报",
       "description": "A 机房能耗日报 由 AI 生成的首版草稿",
-      "revision": 1,
+      "revision": 0,
       "status": "DRAFT",
       "tags": [
         "machine_room",
         "energy",
         "daily"
       ],
+      "sourceMode": "simulated",
       "templateBinding": {
-        "templateId": "rtpl_dd364c11546e",
+        "templateId": "rtpl_42412ce5420a",
         "templateRevision": 1,
-        "planId": "rplan_5710ef37bcbb",
+        "planId": "rplan_0272113c22c3",
         "planRevision": 1,
-        "definitionId": "rplan_5710ef37bcbb",
+        "definitionId": "rplan_0272113c22c3",
         "definitionVersion": 1
       },
       "pendingNotes": [
-        "「PUE 总览」「PUE」口径待核实：当前数据源没有登记这个字段，算不出数值。",
-        "「总电费」「能耗成本」口径待核实：当前数据源没有登记这个字段，算不出数值。"
+        "「PUE 总览」「PUE」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+        "「总电费」「能耗成本」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。"
       ],
-      "definitionId": "def_f0ea1285"
+      "definitionId": "def_66884c81",
+      "savedRevision": 1
     },
     "parameters": {},
     "policyBinding": {
@@ -1026,17 +1357,20 @@
         "templateBinding": {
           "sectionId": "section_1",
           "dataStatus": "placeholder",
-          "placeholderReason": "「PUE」口径待核实：当前数据源没有登记这个字段，算不出数值。",
+          "placeholderReason": "「PUE」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
           "dataSourceLabel": null,
           "metricRefs": [
             "metric.machine_room.pue"
           ],
+          "sourceMode": "simulated",
           "pendingReason": null,
           "previewSpec": {
             "role": "SUMMARY",
             "kind": "pue",
             "unit": "",
+            "sourceMode": "simulated",
             "capabilityPending": true,
+            "clarification": null,
             "columns": [],
             "metrics": [
               {
@@ -1045,10 +1379,17 @@
                 "kind": "pue",
                 "unit": "",
                 "capabilityPending": true,
-                "pendingReason": "「PUE」口径待核实：当前数据源没有登记这个字段，算不出数值。"
+                "pendingReason": "「PUE」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+                "bindingKind": "catalog",
+                "simulatedId": null,
+                "deterministicScope": {
+                  "scope": "metric_family",
+                  "seedKey": "pue"
+                }
               }
             ]
-          }
+          },
+          "notes": []
         }
       },
       {
@@ -1102,29 +1443,39 @@
         "templateBinding": {
           "sectionId": "section_2",
           "dataStatus": "placeholder",
-          "placeholderReason": "「能耗成本」口径待核实：当前数据源没有登记这个字段，算不出数值。",
+          "placeholderReason": "「能耗成本」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
           "dataSourceLabel": null,
           "metricRefs": [
             "metric.machine_room.energy_cost"
           ],
+          "sourceMode": "simulated",
           "pendingReason": null,
           "previewSpec": {
             "role": "SUMMARY",
             "kind": "cost",
             "unit": "元",
+            "sourceMode": "simulated",
             "capabilityPending": true,
+            "clarification": null,
             "columns": [],
             "metrics": [
               {
                 "metricKey": "metric.machine_room.energy_cost",
-                "label": "能耗成本",
+                "label": "电费",
                 "kind": "cost",
                 "unit": "元",
                 "capabilityPending": true,
-                "pendingReason": "「能耗成本」口径待核实：当前数据源没有登记这个字段，算不出数值。"
+                "pendingReason": "「能耗成本」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+                "bindingKind": "catalog",
+                "simulatedId": null,
+                "deterministicScope": {
+                  "scope": "metric_family",
+                  "seedKey": "energy"
+                }
               }
             ]
-          }
+          },
+          "notes": []
         }
       },
       {
@@ -1220,7 +1571,7 @@
             },
             {
               "channel": "Y",
-              "fieldRef": "energyKwh"
+              "fieldRef": "["
             }
           ]
         },
@@ -1232,12 +1583,15 @@
           "metricRefs": [
             "metric.machine_room.total_energy"
           ],
+          "sourceMode": "simulated",
           "pendingReason": "本区域数值为模拟业务数据，接入真实数据后自动替换。",
           "previewSpec": {
             "role": "TREND",
             "kind": "energy",
             "unit": "kWh",
+            "sourceMode": "simulated",
             "capabilityPending": false,
+            "clarification": null,
             "columns": [],
             "metrics": [
               {
@@ -1246,10 +1600,17 @@
                 "kind": "energy",
                 "unit": "kWh",
                 "capabilityPending": false,
-                "pendingReason": null
+                "pendingReason": null,
+                "bindingKind": "catalog",
+                "simulatedId": null,
+                "deterministicScope": {
+                  "scope": "metric_family",
+                  "seedKey": "energy"
+                }
               }
             ]
-          }
+          },
+          "notes": []
         }
       },
       {
@@ -1395,17 +1756,26 @@
           "metricRefs": [
             "metric.machine_room.device_energy"
           ],
+          "sourceMode": "simulated",
           "pendingReason": "本区域数值为模拟业务数据，接入真实数据后自动替换。",
           "previewSpec": {
             "role": "DETAIL",
             "kind": "energy",
             "unit": "kWh",
+            "sourceMode": "simulated",
             "capabilityPending": false,
+            "clarification": null,
             "columns": [
               {
                 "id": "col_1",
                 "label": "设备名称",
-                "fieldRef": "section_4.col_1"
+                "fieldRef": "section_4.col_1",
+                "semanticKind": "generic",
+                "valueType": "device_name",
+                "deterministicScope": {
+                  "scope": "region",
+                  "seedKey": "region_4"
+                }
               },
               {
                 "id": "col_2",
@@ -1415,6 +1785,12 @@
                   "kind": "NUMBER",
                   "precision": 1,
                   "unitLabel": "kWh"
+                },
+                "semanticKind": "energy",
+                "valueType": "energy",
+                "deterministicScope": {
+                  "scope": "region",
+                  "seedKey": "region_4"
                 }
               }
             ],
@@ -1425,10 +1801,17 @@
                 "kind": "energy",
                 "unit": "kWh",
                 "capabilityPending": false,
-                "pendingReason": null
+                "pendingReason": null,
+                "bindingKind": "catalog",
+                "simulatedId": null,
+                "deterministicScope": {
+                  "scope": "metric_family",
+                  "seedKey": "energy"
+                }
               }
             ]
-          }
+          },
+          "notes": []
         }
       }
     ],
@@ -1472,7 +1855,7 @@
     }
   },
   "plan": {
-    "id": "rplan_5710ef37bcbb",
+    "id": "rplan_0272113c22c3",
     "revision": 1,
     "topic": "A 机房能耗日报",
     "requirements": {
@@ -1495,7 +1878,14 @@
         "displayIntent": null,
         "explicitComponentType": null,
         "selectionReason": "沿用模型给出的指标卡。",
-        "columns": []
+        "columns": [],
+        "description": null,
+        "fieldBindings": null,
+        "hidden": null,
+        "parameters": null,
+        "conditionalStyles": null,
+        "comparisons": null,
+        "interaction": null
       },
       {
         "id": "section_2",
@@ -1507,7 +1897,14 @@
         "displayIntent": null,
         "explicitComponentType": null,
         "selectionReason": "沿用模型给出的指标卡。",
-        "columns": []
+        "columns": [],
+        "description": null,
+        "fieldBindings": null,
+        "hidden": null,
+        "parameters": null,
+        "conditionalStyles": null,
+        "comparisons": null,
+        "interaction": null
       },
       {
         "id": "section_3",
@@ -1519,7 +1916,14 @@
         "displayIntent": null,
         "explicitComponentType": null,
         "selectionReason": "沿用模型给出的折线图。",
-        "columns": []
+        "columns": [],
+        "description": null,
+        "fieldBindings": null,
+        "hidden": null,
+        "parameters": null,
+        "conditionalStyles": null,
+        "comparisons": null,
+        "interaction": null
       },
       {
         "id": "section_4",
@@ -1536,7 +1940,9 @@
             "id": "col_1",
             "label": "设备名称",
             "fieldRef": "section_4.col_1",
-            "format": null
+            "format": null,
+            "semanticKind": null,
+            "valueType": null
           },
           {
             "id": "col_2",
@@ -1546,9 +1952,18 @@
               "kind": "NUMBER",
               "precision": 1,
               "unitLabel": "kWh"
-            }
+            },
+            "semanticKind": null,
+            "valueType": null
           }
-        ]
+        ],
+        "description": null,
+        "fieldBindings": null,
+        "hidden": null,
+        "parameters": null,
+        "conditionalStyles": null,
+        "comparisons": null,
+        "interaction": null
       }
     ],
     "assumptions": [
@@ -1560,19 +1975,52 @@
       "粒度：未指定时间粒度，按 DAY 处理。"
     ],
     "suggestions": [],
-    "referenceTemplates": []
+    "referenceTemplates": [],
+    "ruleVersion": "1.1.0",
+    "selectionEvidence": [
+      {
+        "sectionId": "section_1",
+        "ruleId": "DR-FALLBACK-MODEL",
+        "componentType": "metric_card",
+        "detail": "模型候选=metric_card"
+      },
+      {
+        "sectionId": "section_2",
+        "ruleId": "DR-FALLBACK-MODEL",
+        "componentType": "metric_card",
+        "detail": "模型候选=metric_card"
+      },
+      {
+        "sectionId": "section_3",
+        "ruleId": "DR-FALLBACK-MODEL",
+        "componentType": "line_chart",
+        "detail": "模型候选=line_chart"
+      },
+      {
+        "sectionId": "section_4",
+        "ruleId": "DR-FALLBACK-MODEL",
+        "componentType": "table",
+        "detail": "模型候选=table"
+      }
+    ]
   },
-  "stageApproveCarriesPayload": false,
+  "stageApproveCarriesPayload": true,
   "stageRestorePayload": {
     "previewContext": {
-      "definitionId": "rplan_5710ef37bcbb",
+      "definitionId": "rplan_0272113c22c3",
       "definitionVersion": 1,
       "timezone": "Asia/Shanghai",
-      "anchorTime": "2026-10-29T22:37:57.105620+08:00",
-      "windowStart": "2026-10-22T00:00:00+08:00",
-      "windowEnd": "2026-10-29T00:00:00+08:00",
+      "anchorTime": "2026-11-24T23:06:49.169485+08:00",
+      "windowStart": "2026-11-17T00:00:00+08:00",
+      "windowEnd": "2026-11-24T00:00:00+08:00",
       "grainUnit": "DAY",
-      "generatorVersion": "simulated-data/1"
+      "generatorVersion": "simulated-data/1",
+      "grain": "DAY",
+      "grainStep": 1,
+      "grainAlignment": "CALENDAR",
+      "windowType": "CALENDAR",
+      "eventAnchor": "",
+      "eventAnchorSource": ""
     },
     "regions": [
       {
@@ -1584,12 +2032,12 @@
         "capabilityPending": true,
         "payload": {
           "label": "PUE 总览",
-          "value": 1.7,
+          "value": 1.8,
           "unit": "",
           "precision": 1,
-          "yoyPercent": 2.9,
+          "yoyPercent": 17.8,
           "comparisonAvailable": true,
-          "windowLabel": "2026-10-22 ~ 2026-10-28（7 天）",
+          "windowLabel": "2026-11-17 ~ 2026-11-23（7 天）",
           "dataSource": "simulated",
           "metrics": [
             {
@@ -1597,12 +2045,46 @@
               "label": "PUE",
               "kind": "pue",
               "unit": "",
-              "value": 1.7,
+              "value": 1.8,
               "precision": 1,
               "capabilityPending": true,
-              "pendingReason": "「PUE」口径待核实：当前数据源没有登记这个字段，算不出数值。"
+              "pendingReason": "「PUE」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+              "bindingKind": "catalog"
             }
-          ]
+          ],
+          "sourceMode": "simulated",
+          "format": {},
+          "window": {
+            "known": true,
+            "label": "2026-11-17 ~ 2026-11-23（7 天）",
+            "start": "2026-11-17T00:00:00+08:00",
+            "end": "2026-11-24T00:00:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "type": "CALENDAR",
+            "eventAnchor": "",
+            "eventAnchorSource": ""
+          },
+          "grain": "DAY",
+          "grainStep": 1,
+          "grainAlignment": "CALENDAR",
+          "presentation": {
+            "region": {},
+            "rows": [],
+            "series": {},
+            "points": {},
+            "rules": []
+          },
+          "visibility": {
+            "visible": true,
+            "mode": "ALWAYS",
+            "stage": "",
+            "reason": ""
+          },
+          "status": "OK",
+          "renderPolicy": {
+            "onEmpty": "SHOW_EMPTY",
+            "onFailure": "SHOW_ERROR_PLACEHOLDER"
+          }
         }
       },
       {
@@ -1614,25 +2096,59 @@
         "capabilityPending": true,
         "payload": {
           "label": "总电费",
-          "value": 26150.46,
+          "value": 26270.02,
           "unit": "元",
           "precision": 2,
-          "yoyPercent": 5.0,
+          "yoyPercent": 10.7,
           "comparisonAvailable": true,
-          "windowLabel": "2026-10-22 ~ 2026-10-28（7 天）",
+          "windowLabel": "2026-11-17 ~ 2026-11-23（7 天）",
           "dataSource": "simulated",
           "metrics": [
             {
               "metricKey": "metric.machine_room.energy_cost",
-              "label": "能耗成本",
+              "label": "电费",
               "kind": "cost",
               "unit": "元",
-              "value": 26150.46,
+              "value": 26270.02,
               "precision": 2,
               "capabilityPending": true,
-              "pendingReason": "「能耗成本」口径待核实：当前数据源没有登记这个字段，算不出数值。"
+              "pendingReason": "「能耗成本」口径待核实：真实数据接通时需要先确认这个指标的口径；当前这一块按模拟示例出数（已标注为模拟），不影响先看版式。",
+              "bindingKind": "catalog"
             }
-          ]
+          ],
+          "sourceMode": "simulated",
+          "format": {},
+          "window": {
+            "known": true,
+            "label": "2026-11-17 ~ 2026-11-23（7 天）",
+            "start": "2026-11-17T00:00:00+08:00",
+            "end": "2026-11-24T00:00:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "type": "CALENDAR",
+            "eventAnchor": "",
+            "eventAnchorSource": ""
+          },
+          "grain": "DAY",
+          "grainStep": 1,
+          "grainAlignment": "CALENDAR",
+          "presentation": {
+            "region": {},
+            "rows": [],
+            "series": {},
+            "points": {},
+            "rules": []
+          },
+          "visibility": {
+            "visible": true,
+            "mode": "ALWAYS",
+            "stage": "",
+            "reason": ""
+          },
+          "status": "OK",
+          "renderPolicy": {
+            "onEmpty": "SHOW_EMPTY",
+            "onFailure": "SHOW_ERROR_PLACEHOLDER"
+          }
         }
       },
       {
@@ -1645,58 +2161,125 @@
         "payload": {
           "chartKind": "LINE",
           "grain": "DAY",
+          "grainStep": 1,
+          "grainAlignment": "CALENDAR",
           "xField": "timestamp",
           "yField": "energyKwh",
           "unit": "kWh",
           "xLabels": [
-            "10-22",
-            "10-23",
-            "10-24",
-            "10-25",
-            "10-26",
-            "10-27",
-            "10-28"
+            "11-17",
+            "11-18",
+            "11-19",
+            "11-20",
+            "11-21",
+            "11-22",
+            "11-23"
           ],
           "yValues": [
-            5489.6,
-            5418.2,
-            4984.4,
-            5460.4,
-            5521.1,
-            4932.9,
-            5551.2
+            5302.7,
+            5533.4,
+            5395.1,
+            5303.5,
+            5015.7,
+            5479.6,
+            5498.6
           ],
           "points": [
             {
-              "timestamp": "2026-10-22T00:00:00+08:00",
-              "energyKwh": 5489.6
+              "timestamp": "2026-11-17T00:00:00+08:00",
+              "energyKwh": 5302.7
             },
             {
-              "timestamp": "2026-10-23T00:00:00+08:00",
-              "energyKwh": 5418.2
+              "timestamp": "2026-11-18T00:00:00+08:00",
+              "energyKwh": 5533.4
             },
             {
-              "timestamp": "2026-10-24T00:00:00+08:00",
-              "energyKwh": 4984.4
+              "timestamp": "2026-11-19T00:00:00+08:00",
+              "energyKwh": 5395.1
             },
             {
-              "timestamp": "2026-10-25T00:00:00+08:00",
-              "energyKwh": 5460.4
+              "timestamp": "2026-11-20T00:00:00+08:00",
+              "energyKwh": 5303.5
             },
             {
-              "timestamp": "2026-10-26T00:00:00+08:00",
-              "energyKwh": 5521.1
+              "timestamp": "2026-11-21T00:00:00+08:00",
+              "energyKwh": 5015.7
             },
             {
-              "timestamp": "2026-10-27T00:00:00+08:00",
-              "energyKwh": 4932.9
+              "timestamp": "2026-11-22T00:00:00+08:00",
+              "energyKwh": 5479.6
             },
             {
-              "timestamp": "2026-10-28T00:00:00+08:00",
-              "energyKwh": 5551.2
+              "timestamp": "2026-11-23T00:00:00+08:00",
+              "energyKwh": 5498.6
             }
           ],
-          "dataSource": "simulated"
+          "dataSource": "simulated",
+          "sourceMode": "simulated",
+          "format": {},
+          "encodings": [
+            {
+              "channel": "X",
+              "fieldRef": "timestamp"
+            },
+            {
+              "channel": "Y",
+              "fieldRef": "["
+            }
+          ],
+          "axes": {},
+          "legend": true,
+          "seriesColors": {},
+          "tooltipFields": [],
+          "referenceLines": {},
+          "seriesKeys": [
+            "metric.machine_room.total_energy",
+            "timestamp",
+            "["
+          ],
+          "fieldValues": {
+            "totalAlarmCount": 5,
+            "seriousAlarmCount": 3,
+            "processingAlarmCount": 1,
+            "deviceCount": 10,
+            "runningDeviceCount": 9,
+            "totalEnergyKwh": 37528.6,
+            "totalCost": 26270.02,
+            "averagePue": 1.23,
+            "roomName": "A 机房",
+            "logicalDate": "2026-11-17"
+          },
+          "encodingXNote": "声明的横轴字段当前没有可用取值，仍按原有口径显示",
+          "encodingDriven": false,
+          "encodingNote": "声明的纵轴字段当前没有可用取值，仍按原有口径显示",
+          "window": {
+            "known": true,
+            "label": "2026-11-17 ~ 2026-11-23（7 天）",
+            "start": "2026-11-17T00:00:00+08:00",
+            "end": "2026-11-24T00:00:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "type": "CALENDAR",
+            "eventAnchor": "",
+            "eventAnchorSource": ""
+          },
+          "presentation": {
+            "region": {},
+            "rows": [],
+            "series": {},
+            "points": {},
+            "rules": []
+          },
+          "visibility": {
+            "visible": true,
+            "mode": "ALWAYS",
+            "stage": "",
+            "reason": ""
+          },
+          "status": "OK",
+          "renderPolicy": {
+            "onEmpty": "SHOW_EMPTY",
+            "onFailure": "SHOW_ERROR_PLACEHOLDER"
+          }
         }
       },
       {
@@ -1712,12 +2295,24 @@
               "id": "col_1",
               "label": "设备名称",
               "fieldRef": "section_4.col_1",
-              "format": null
+              "semanticKind": "generic",
+              "valueType": "device_name",
+              "deterministicScope": {
+                "scope": "region",
+                "seedKey": "region_4"
+              },
+              "format": {}
             },
             {
               "id": "col_2",
               "label": "耗电量",
               "fieldRef": "section_4.col_2",
+              "semanticKind": "energy",
+              "valueType": "energy",
+              "deterministicScope": {
+                "scope": "region",
+                "seedKey": "region_4"
+              },
               "format": {
                 "kind": "NUMBER",
                 "precision": 1,
@@ -1728,49 +2323,172 @@
           "rowNumber": true,
           "rows": [
             {
-              "section_4.col_1": "UPS-01 不间断",
-              "section_4.col_2": 5177.6
-            },
-            {
-              "section_4.col_1": "A-4 机架",
-              "section_4.col_2": 4113.2
-            },
-            {
-              "section_4.col_1": "PDU-02 配电",
-              "section_4.col_2": 4042.6
-            },
-            {
-              "section_4.col_1": "CRAC-02 空调",
-              "section_4.col_2": 3929.2
+              "section_4.col_1": "CRAC-01 空调",
+              "section_4.col_2": 4723.7
             },
             {
               "section_4.col_1": "A-5 机架",
-              "section_4.col_2": 3851.5
+              "section_4.col_2": 4690.3
+            },
+            {
+              "section_4.col_1": "CRAC-02 空调",
+              "section_4.col_2": 4061.6
             },
             {
               "section_4.col_1": "A-1 机架",
-              "section_4.col_2": 3801.0
-            },
-            {
-              "section_4.col_1": "A-3 机架",
-              "section_4.col_2": 3684.9
-            },
-            {
-              "section_4.col_1": "CRAC-01 空调",
-              "section_4.col_2": 3063.6
-            },
-            {
-              "section_4.col_1": "PDU-01 配电",
-              "section_4.col_2": 2949.5
+              "section_4.col_2": 3948.8
             },
             {
               "section_4.col_1": "A-2 机架",
-              "section_4.col_2": 2744.7
+              "section_4.col_2": 3781.4
+            },
+            {
+              "section_4.col_1": "PDU-01 配电",
+              "section_4.col_2": 3603.0
+            },
+            {
+              "section_4.col_1": "UPS-01 不间断",
+              "section_4.col_2": 3228.4
+            },
+            {
+              "section_4.col_1": "A-4 机架",
+              "section_4.col_2": 3218.9
+            },
+            {
+              "section_4.col_1": "PDU-02 配电",
+              "section_4.col_2": 3136.7
+            },
+            {
+              "section_4.col_1": "A-3 机架",
+              "section_4.col_2": 3135.8
             }
           ],
-          "dataSource": "simulated"
+          "dataSource": "simulated",
+          "sourceMode": "simulated",
+          "format": {},
+          "displayRows": [
+            {
+              "section_4.col_1": "CRAC-01 空调",
+              "section_4.col_2": "4723.7 kWh"
+            },
+            {
+              "section_4.col_1": "A-5 机架",
+              "section_4.col_2": "4690.3 kWh"
+            },
+            {
+              "section_4.col_1": "CRAC-02 空调",
+              "section_4.col_2": "4061.6 kWh"
+            },
+            {
+              "section_4.col_1": "A-1 机架",
+              "section_4.col_2": "3948.8 kWh"
+            },
+            {
+              "section_4.col_1": "A-2 机架",
+              "section_4.col_2": "3781.4 kWh"
+            },
+            {
+              "section_4.col_1": "PDU-01 配电",
+              "section_4.col_2": "3603.0 kWh"
+            },
+            {
+              "section_4.col_1": "UPS-01 不间断",
+              "section_4.col_2": "3228.4 kWh"
+            },
+            {
+              "section_4.col_1": "A-4 机架",
+              "section_4.col_2": "3218.9 kWh"
+            },
+            {
+              "section_4.col_1": "PDU-02 配电",
+              "section_4.col_2": "3136.7 kWh"
+            },
+            {
+              "section_4.col_1": "A-3 机架",
+              "section_4.col_2": "3135.8 kWh"
+            }
+          ],
+          "visibleRows": [
+            {
+              "section_4.col_1": "CRAC-01 空调",
+              "section_4.col_2": 4723.7
+            },
+            {
+              "section_4.col_1": "A-5 机架",
+              "section_4.col_2": 4690.3
+            },
+            {
+              "section_4.col_1": "CRAC-02 空调",
+              "section_4.col_2": 4061.6
+            },
+            {
+              "section_4.col_1": "A-1 机架",
+              "section_4.col_2": 3948.8
+            },
+            {
+              "section_4.col_1": "A-2 机架",
+              "section_4.col_2": 3781.4
+            },
+            {
+              "section_4.col_1": "PDU-01 配电",
+              "section_4.col_2": 3603.0
+            },
+            {
+              "section_4.col_1": "UPS-01 不间断",
+              "section_4.col_2": 3228.4
+            },
+            {
+              "section_4.col_1": "A-4 机架",
+              "section_4.col_2": 3218.9
+            },
+            {
+              "section_4.col_1": "PDU-02 配电",
+              "section_4.col_2": 3136.7
+            },
+            {
+              "section_4.col_1": "A-3 机架",
+              "section_4.col_2": 3135.8
+            }
+          ],
+          "groupRowsBy": [],
+          "pageSize": null,
+          "frozenColumnCount": 0,
+          "summaries": [],
+          "notes": [],
+          "window": {
+            "known": true,
+            "label": "2026-11-17 ~ 2026-11-23（7 天）",
+            "start": "2026-11-17T00:00:00+08:00",
+            "end": "2026-11-24T00:00:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "type": "CALENDAR",
+            "eventAnchor": "",
+            "eventAnchorSource": ""
+          },
+          "grain": "DAY",
+          "grainStep": 1,
+          "grainAlignment": "CALENDAR",
+          "presentation": {
+            "region": {},
+            "rows": [],
+            "series": {},
+            "points": {},
+            "rules": []
+          },
+          "visibility": {
+            "visible": true,
+            "mode": "ALWAYS",
+            "stage": "",
+            "reason": ""
+          },
+          "status": "OK",
+          "renderPolicy": {
+            "onEmpty": "SHOW_EMPTY",
+            "onFailure": "SHOW_ERROR_PLACEHOLDER"
+          }
         }
       }
-    ]
+    ],
+    "reportStatus": "COMPLETE"
   }
 }

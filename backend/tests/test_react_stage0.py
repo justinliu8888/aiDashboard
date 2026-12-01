@@ -66,9 +66,10 @@ def test_react_budget_is_far_below_agentscope_default():
     """AgentScope 默认 50 步，报表场景用不了那么多。"""
     settings = get_settings()
     assert settings.react_max_iters <= 10
-    # 编辑预算 20261105 起默认 8（契约 0003 §4：统一预算，不再按
-    # 有无 editItem 分叉）。上限仍然远低于 AgentScope 默认的 50。
-    assert settings.react_max_iters_edit <= 8
+    # 编辑预算：20261105 起统一为 8（契约 0003 §4），20261123 重构随
+    # 统一编辑循环（候选/排队/纠正同一预算）上调到 16。
+    # 上限仍然远低于 AgentScope 默认的 50。
+    assert settings.react_max_iters_edit <= 16
 
 
 # ---------- 输入补全 ----------

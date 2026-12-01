@@ -54,6 +54,36 @@
     pie_chart: "饼图",
     table: "表格",
     text: "文字块",
+    // 第四批（20261112）：八类新组件。
+    // 键是**小写** —— 方案侧的 componentType 就是小写（与载荷里的
+    // 大写 METRIC_CARD 不是同一套取值域，两处各自维护）。
+    image: "图片",
+    legend: "图例",
+    divider: "分隔线",
+    spacer: "留白",
+    repeater: "重复区",
+    timeline: "时间线",
+    matrix: "矩阵",
+    pivot_table: "透视表",
+    // 第五批（20261116）：参数面板。
+    parameter_panel: "参数面板",
+    // 第七批（20261123）：十种剩余图型 + 四类新组件。
+    // 中文名与后端 ``plan_component_catalog`` 保持一致（那边是方案提示词的
+    // 唯一出处）；两处不一致会让方案卡上出现「未知组件类型」。
+    stacked_area_chart: "堆叠面积图",
+    scatter_chart: "散点图",
+    bubble_chart: "气泡图",
+    histogram_chart: "直方图",
+    boxplot_chart: "箱线图",
+    heatmap_chart: "热力图",
+    radar_chart: "雷达图",
+    gauge_chart: "仪表盘",
+    waterfall_chart: "瀑布图",
+    combo_chart: "组合图",
+    map: "地图",
+    gantt: "甘特图",
+    diagram: "关系图",
+    plugin: "注册插件",
   };
 
   /**
@@ -998,6 +1028,18 @@
     // 已确认的方案收起来，右侧的草稿才是主角。
     if (view.designPhase === PHASE_DRAFT_READY) {
       body.appendChild(renderConfirmedPlanDetails(doc, view));
+      return body;
+    }
+
+    // 已重置阶段（PLAN_NEEDED）但还带着旧方案：这是**历史方案**，
+    // 只供查看，不再画「请选择方案操作」动作区 —— 重新开始之后旧菜单
+    // 挂在屏上点不开就是这条（20261123 重构 05 §2 复现问题 4）。
+    // 用户的新需求从底部输入框直接发。
+    if (view.designPhase === PHASE_PLAN_NEEDED) {
+      body.appendChild(renderPlanMarkdown(doc, view));
+      body.appendChild(
+        makeText(doc, "div", STYLE.hint, "这份方案已重置，仅供查看。在下方输入新的报表需求即可生成新方案。")
+      );
       return body;
     }
 

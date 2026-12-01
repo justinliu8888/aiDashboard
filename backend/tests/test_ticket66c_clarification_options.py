@@ -196,6 +196,7 @@ def test_choosing_a_rule_caliber_option_closes_the_clarification(
     """选一个规则口径 → 直接出待接受的候选，**不再追问**。"""
     monkeypatch.setattr(agent_service, "_agent", _SlugOptionAgent())
 
+    # 01 保留「澄清处理」职责：口径选择是对规则澄清的回答，仍由规则层收口。
     first = _post(post_chat, definition, "新增一个电脑耗电率指标")
     value = _options(first)[0]["value"]
     # 菜单项的显示名也是规则层那一份（不是「value 对、label 错」的半吊子状态）。
@@ -206,7 +207,7 @@ def test_choosing_a_rule_caliber_option_closes_the_clarification(
 
     pending = (body.get("domainObjects") or {}).get("pendingEditPlan")
     assert pending is not None
-    candidate = pending["operations"][0]["operation"]["metricCandidate"]
+    candidate = pending["operations"][0]["params"]["addMetrics"][0]["metricCandidate"] if pending["operations"][0]["op"] == "ADD_METRICS" else pending["operations"][0]["params"].get("metricCandidate")
     # 用户拍板的那个口径**真的解开了**：候选不再是「含义不清」。
     assert candidate["status"] == "out_of_catalog"
     assert candidate["unit"] == "kWh"
@@ -284,7 +285,7 @@ def test_script_path_clarification_is_unchanged(post_chat, definition):
 
     pending = (body.get("domainObjects") or {}).get("pendingEditPlan")
     assert pending is not None
-    candidate = pending["operations"][0]["operation"]["metricCandidate"]
+    candidate = pending["operations"][0]["params"]["addMetrics"][0]["metricCandidate"] if pending["operations"][0]["op"] == "ADD_METRICS" else pending["operations"][0]["params"].get("metricCandidate")
     assert candidate["status"] == "out_of_catalog"
 
 

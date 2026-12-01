@@ -159,10 +159,22 @@ def test_restricted_step_accepts_correct_step_ref(post_chat, definition):
     assert accepted["error"] is None
     plan = accepted["domainObjects"]["pendingEditPlan"]
     assert plan is not None
-    # 摘要说清新值、排列方式与保留项。
-    assert "单列连续排布" in plan["summary"]
-    assert " PX" in plan["summary"]
-    assert "保留标题" in plan["summary"]
+    # 20261123 重构：候选级摘要只点名目标，紧凑细节在 operations 参数里
+    # （前端按参数渲染候选卡）。
+    assert plan.get("targetLabel") == "整页（全部正文卡片）"
+    sub_ops = plan["operations"][0]["params"]["operations"]
+    page_ops = [item for item in sub_ops if item.get("op") == "SET_PAGE"]
+    assert page_ops, sub_ops
+    arrangement = page_ops[0]["params"]["arrangement"]
+    # 单列连续排布、8 PX 间距。
+    assert arrangement["columns"] == 1 and arrangement["mode"] == "FLOW"
+    assert arrangement["direction"] == "VERTICAL"
+    assert arrangement["gap"]["unit"] == "PX"
+    # 标题保留：标题卡片只是重新排布，没有被删掉。
+    placements = [item for item in sub_ops if item.get("op") == "SET_PLACEMENT"]
+    assert any(
+        item["params"].get("regionId") == "region_report_title" for item in placements
+    ), sub_ops
     # 候选产生后，这一步被候选菜单接管。
     stored = session_service.load_pending_choice("conv_test")
     assert stored["question"]["id"] == "pending_edit_plan_confirm"

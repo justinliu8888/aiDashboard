@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from app.schemas.agent import AgentState
@@ -26,11 +27,13 @@ from app.tools.schemas import EditPlanPayload
 from app.tools.submission import record_submission
 
 
+logger = logging.getLogger(__name__)
+
 NAME = "submit_edit_plan"
-#: 说明的**静态**部分（流程与两种提交方式）。
+#: 说明的**静态**部分（流程与提交方式）。
 _DESCRIPTION_BASE = (
-    "提交对当前草稿的编辑计划，这是本轮的最终结论。两种提交方式："
-    "（1）**能力格式**（推荐）：operations 里每一项形如 "
+    "提交对当前草稿的编辑计划，这是本轮的最终结论。**只收 operations 清单**："
+    "每一项形如 "
     '{"op": "<能力名>", "target": {"regionId" 或 "ref"}, "params": {...}},'
     "服务端会先在草稿副本上**整批试做**；"
     "新增区块时在 params.ref 里起一个引用名，后续步骤用 target.ref 指它；"
@@ -38,9 +41,9 @@ _DESCRIPTION_BASE = (
     "外加字段路径、收到的类型、要求的类型、该填在哪、最小结构示例），"
     "请按反馈改好 operations 后**再次调用本工具**，不要换别的出口；"
     "试做通过才形成待确认候选。"
-    "（2）单步格式：target 指明改哪个区块（regionId），operation 指明怎么改。"
-    "**能力名、参数、支持范围、分类维度与源码位置见本轮下发的能力总目录**"
-    "（编辑说明末尾），不要凭记忆猜能力名或参数。"
+    "**提交前必须先用 browse_edit_capabilities 展开分支、读要用的操作的"
+    "参数契约** —— 没展开过的操作会被拒收；旧格式（intent/operation）"
+    "已停止受理，混入旧步骤整批拒绝。"
     "needsClarification 为 true 时说明还缺参数并给出 clarificationQuestion。"
     "用户表达含糊（比如'改好看点'）时，把候选解释放进 options 让用户选，"
     "不要自己替用户决定。"
@@ -104,6 +107,108 @@ APPLICABLE_STATES = EDIT_PLAN_STATES
 CONCLUSION_STATES = (AgentState.USER_EDITING_TEMPLATE.value,)
 
 
+def _current_user_message() -> str:
+    """用户**这一轮**的原话（工具上下文里带着它）。
+
+    模型不一定传 ``originalRequest``，但服务端本来就知道用户说了什么 ——
+    「用户要的那件事」只能拿**这一轮的原话**去核对。
+    """
+    ctx = current_tool_context()
+    if ctx is None:
+        return ""
+    return str((ctx.extra or {}).get("userMessage") or "")
+
+
+def _check_intent(
+    steps: list[dict[str, Any]], user_text: str
+) -> list[dict[str, Any]]:
+    """核对「用户要的那件事」有没有被**必填参数**承载。
+
+    规则只有一份（``edit_capabilities.intent_requirements``）：这里与试做层
+    用的是同一张表，不各写一份关键词清单。
+    """
+    from app.services.edit_capabilities.intent_requirements import (
+        check_intent_requirements,
+    )
+
+    # 提交层**不知道当前状态**：只核对「参数必须在场」的要求
+    #（arrangement / newName）。精度类要求由试做层核对 ——
+    # 它才知道「已经是两位小数」这件事（「保持两位小数」不该被拦）。
+    return check_intent_requirements(steps, user_text, kinds=("presence",))
+
+
+def _legacy_operation_has_content(payload: EditPlanPayload) -> bool:
+    """旧格式的 ``operation`` 里**有没有任何可执行的内容**。
+
+    实测（第三批主链第 17 步f）：模型提交了
+    ``{"intent": "CHANGE_VISUALIZATION", "operation": {}, "operations": []}``
+    —— 既没有能力格式的操作项，旧格式的 ``operation`` 也是空的。这种载荷
+    **没有任何要改的东西**：把它当成「旧格式」收下，候选卡照样画出来，
+    用户点「接受修改」才炸成一句「该区域的数据形态不支持此展示方式」
+    （现场实证第 17 步f），用户和模型都看不出到底缺什么。
+
+    这里在**提交**这一层就明确拒绝，并把「要改什么」说清楚，让模型在
+    同一轮里改好再来一次 —— 候选卡不该画一个接受就会炸的方案。
+    """
+    operation = getattr(payload, "operation", None)
+    if operation is None:
+        return False
+    data = (
+        operation.model_dump(mode="json")
+        if hasattr(operation, "model_dump")
+        else dict(operation)
+    )
+    for value in data.values():
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            if value:
+                return True
+            continue
+        if isinstance(value, (int, float)):
+            if value:
+                return True
+            continue
+        if isinstance(value, str):
+            if value.strip():
+                return True
+            continue
+        if isinstance(value, (list, dict)):
+            if value:
+                return True
+    return False
+
+
+#: ``params`` 里**目标形状**的键（模型把操作目标写进 params 时的那些）。
+_TARGET_SHAPED_KEYS = ("regionId", "ref", "region", "id", "target", "targetRef")
+
+
+def _looks_like_target(value: Any) -> bool:
+    """这个值是不是**目标**（而不是别的参数）。
+
+    判据：是一个对象，且至少有一个目标键。
+    """
+    if not isinstance(value, dict) or not value:
+        return False
+    return any(key in value for key in _TARGET_SHAPED_KEYS)
+
+
+def _capability_declares_target(op: str) -> bool:
+    """这项能力**自己**有没有 ``target`` 参数。
+
+    有 → ``params.target`` 是它自己的参数，不能挪走；
+    没有 → ``params.target`` 只可能是模型把**操作目标**写错了地方。
+    """
+    from app.services.edit_capabilities.base import get_capability
+
+    capability = get_capability(op)
+    schema = getattr(capability, "params_schema", None) if capability else None
+    fields = getattr(schema, "model_fields", None)
+    if not isinstance(fields, dict):
+        return False
+    return "target" in fields
+
+
 def _capability_steps(payload: EditPlanPayload) -> list[dict[str, Any]]:
     """从载荷里取出能力格式的操作项（``op`` 非空的那些）。"""
     steps: list[dict[str, Any]] = []
@@ -112,20 +217,214 @@ def _capability_steps(payload: EditPlanPayload) -> list[dict[str, Any]]:
         if not op:
             continue
         target = getattr(step, "target", None)
+        # 目标归一化由 ``EditOperationTarget`` 的别名键校验器做
+        # （``{"target": "region_x"}`` → ``regionId``），这里取归一后的值。
+        if isinstance(target, dict):
+            target_dict = {
+                "regionId": str(target.get("regionId") or ""),
+                "ref": str(target.get("ref") or ""),
+            }
+        elif target is not None:
+            target_dict = {
+                "regionId": str(getattr(target, "regionId", "") or ""),
+                "ref": str(getattr(target, "ref", "") or ""),
+            }
+        else:
+            target_dict = {"regionId": "", "ref": ""}
+        params = dict(getattr(step, "params", {}) or {})
+        # **操作目标写错位置**（现场实证，第三批主链第 7 步）：
+        # 模型把 ``{"regionId": "...", "confidence": 0.86}`` 放进
+        # ``params.target``（甚至 ``params.rule.target``），而顶层
+        # ``target`` 空着。
+        #
+        # 后果不是「目标缺失」这么轻：目标被当成**样式作用范围**去校验，
+        # 报一句「作用范围 {...} 不合法」，模型完全看不懂自己写错了什么。
+        #
+        # 这里做**无损**归一：目标形状的对象提到**操作目标**这一层，
+        # 原处删掉。只有当这项能力**自己没有** ``target`` 参数时才挪 ——
+        # 有的话那是它自己的参数，挪走就是改语义。
+        if (
+            not target_dict.get("regionId")
+            and not target_dict.get("ref")
+            and _looks_like_target(params.get("target"))
+            and not _capability_declares_target(op)
+        ):
+            hoisted = dict(params.pop("target"))
+            region_id = str(
+                hoisted.get("regionId")
+                or hoisted.get("region")
+                or hoisted.get("id")
+                or ""
+            ).strip()
+            if not region_id and isinstance(hoisted.get("target"), (str, dict)):
+                nested = hoisted.get("target")
+                region_id = (
+                    str(nested).strip()
+                    if isinstance(nested, str)
+                    else str((nested or {}).get("regionId") or "").strip()
+                )
+            ref = str(hoisted.get("ref") or hoisted.get("targetRef") or "").strip()
+            if region_id:
+                target_dict = {"regionId": region_id, "ref": ref}
+            elif ref:
+                target_dict = {"regionId": "", "ref": ref}
         steps.append(
             {
                 "op": op,
-                "target": {
-                    "regionId": str(getattr(target, "regionId", "") or ""),
-                    "ref": str(getattr(target, "ref", "") or ""),
-                }
-                if target is not None
-                else {},
-                "params": dict(getattr(step, "params", {}) or {}),
+                "target": target_dict,
+                "params": params,
                 "summary": str(getattr(step, "summary", "") or ""),
             }
         )
     return steps
+
+
+def _apply_filled_targets(
+    payload_operations: list[dict[str, Any]] | None,
+    capability_steps: list[dict[str, Any]],
+) -> None:
+    """把**补好的目标**写回载荷里的操作项（就地改）。
+
+    **为什么必须写回**：这份载荷会原样变成**候选**（``editPlan`` /
+    ``operations``），而用户点「接受修改」时服务端重放的就是它。
+    试做用的是补过目标的清单，候选里存的却是没补的 —— 两者不一致，
+    就会出现「试做通过、接受时报『这一步没有给出目标』」（缺陷 D8）。
+
+    对齐按**能力步骤**的次序：载荷里可能混着旧格式的步骤（没有 ``op``），
+    试做只执行能力步骤，所以不能直接按下标一一对应。
+    """
+    if not payload_operations:
+        return
+    cursor = 0
+    for raw_op in payload_operations:
+        if not isinstance(raw_op, dict):
+            continue
+        if not str(raw_op.get("op") or "").strip():
+            continue
+        if cursor >= len(capability_steps):
+            break
+        filled = capability_steps[cursor] or {}
+        cursor += 1
+        target = filled.get("target")
+        if not isinstance(target, dict):
+            continue
+        region_id = str(target.get("regionId") or "").strip()
+        ref = str(target.get("ref") or "").strip()
+        if not region_id and not ref:
+            continue
+        current = raw_op.get("target")
+        current_region = ""
+        current_ref = ""
+        if isinstance(current, dict):
+            current_region = str(current.get("regionId") or "").strip()
+            current_ref = str(current.get("ref") or "").strip()
+        if current_region or current_ref:
+            # 载荷里本来就写对了目标 → 不动（不覆盖模型写的）。
+            continue
+        raw_op["target"] = {"regionId": region_id, "ref": ref}
+
+
+def _check_browsed_branches(validated) -> str | None:
+    """核对提交的操作都属于**本轮已展开**的分支（20261123 重构 04工具.md）。
+
+    模型必须先用 ``browse_edit_capabilities`` 展开分支、看懂用法与参数，
+    才能提交对应操作。这条核对防止模型从记忆里塞回完整目录时代写过的
+    操作名（提示词瘦身之后它手里没有目录了）。
+
+    - 顶层操作：必须**看过它的参数契约**（叶子级展开记录）。
+    - ``SET_PRESENTATION`` 的子操作：看过分支清单（``SET_PRESENTATION:<子操作>``）
+      或叶子契约（子操作名本身）都算 —— 子操作的参数随分支展开下发。
+    """
+    from app.tools.browse_edit_capabilities_tool import browsed_operations
+
+    browsed = set(browsed_operations())
+    if not browsed:
+        return (
+            "还没有展开能力树：先调用 browse_edit_capabilities 查看操作分组，"
+            "选中分支、看具体操作的参数契约，再用 submit_edit_plan 提交。"
+        )
+    missing: list[str] = []
+    wrapper_browsed = "SET_PRESENTATION" in browsed
+    for step in validated.operations or []:
+        op = str(getattr(step, "op", "") or "").strip().upper()
+        if not op:
+            continue
+        if op == "SET_PRESENTATION":
+            if not wrapper_browsed:
+                missing.append(op)
+            params = getattr(step, "params", {}) or {}
+            for sub in (params.get("operations") or []):
+                sub_op = str((sub or {}).get("op") or "").strip().upper()
+                if sub_op and sub_op not in browsed and f"SET_PRESENTATION:{sub_op}" not in browsed:
+                    missing.append(f"SET_PRESENTATION/{sub_op}")
+            continue
+        if op not in browsed:
+            missing.append(op)
+    if not missing:
+        return None
+    return (
+        "以下操作还没有通过 browse_edit_capabilities 展开（看不到它们的参数契约，"
+        "不能提交）：" + "、".join(sorted(set(missing)))
+        + "。先展开对应分支、读具体操作的参数说明，再提交。"
+    )
+
+
+#: 变化路径 → 人话（步骤摘要只说「改了哪张卡片的什么」）。
+_STEP_CHANGE_LABELS: tuple[tuple[str, str], ...] = (
+    ("/layout/placement", "位置与尺寸"),
+    ("/style", "样式"),
+    ("/component", "展示方式"),
+    ("/format", "数值格式"),
+    ("/name", "名称"),
+)
+
+#: 没有变化路径可读的操作 → 按操作类型 + 区块名给一句人话。
+_STEP_OP_LABELS: dict[str, str] = {
+    "ADD_SECTION": "新增区块「{title}」",
+    "DELETE_SECTION": "删除区块「{title}」",
+    "RENAME_SECTION": "改区块「{title}」的名称",
+    "SET_PRESENTATION": "调整「{title}」",
+}
+
+
+#: 图表类型的中文说法（新增图表的步骤摘要带一句类型）。
+_STEP_CHART_KIND_CN: dict[str, str] = {
+    "PIE": "饼图",
+    "DONUT": "环形图",
+    "BAR": "柱状图",
+    "STACKED_BAR": "堆叠柱状图",
+    "LINE": "折线图",
+    "AREA": "面积图",
+}
+
+
+def _step_summary_of(resolved: dict[str, Any]) -> str:
+    """一步试做结果 → 一句**用户可读**的话（不带回执与内部 ID）。"""
+    title = str((resolved or {}).get("title") or "").strip()
+    aspects: list[str] = []
+    for change in (resolved or {}).get("changes") or []:
+        if not isinstance(change, dict):
+            continue
+        path = str(change.get("path") or "")
+        for marker, label in _STEP_CHANGE_LABELS:
+            if marker in path and label not in aspects:
+                aspects.append(label)
+    if not aspects:
+        op = str((resolved or {}).get("op") or "").strip().upper()
+        template = _STEP_OP_LABELS.get(op)
+        if template and title:
+            summary = template.format(title=title)
+            if op == "ADD_SECTION":
+                kind = _STEP_CHART_KIND_CN.get(
+                    str((resolved or {}).get("chartKind") or "").upper(), ""
+                )
+                if kind:
+                    summary += f"（{kind}）"
+            return summary
+        return ""
+    if not title:
+        return "调整" + "、".join(aspects)
+    return f"调整「{title}」的" + "、".join(aspects)
 
 
 def _fill_step_summaries(
@@ -133,13 +432,10 @@ def _fill_step_summaries(
 ) -> None:
     """给每一步补一句**人能读懂**的话（就地改）。
 
-    能力格式的步骤没有模型自述的 summary，前端候选卡就退化成显示
-    ``intent``（能力格式下是 ``UNKNOWN``）—— 用户看到的是三条 ``UNKNOWN``。
-    这里用**试做解析出来的结果**补上：新增了哪一块、删了哪一块、
-    展示方式改成什么，都是核验过的事实，不是模型打算做的事。
-
-    对齐按**能力步骤的次序**：清单里可能混着旧格式的步骤（没有 ``op``），
-    试做只执行能力步骤，所以不能直接按下标一一对应。
+    **不再搬运执行回执**（20261130 第二次手动验收 02）：回执里的
+    「已应用一批展示操作」、内部 ID 与字段名只进 Debug Trace。步骤摘要
+    按**试做解析出的前后变化**写「改了哪张卡片的什么」；候选级的
+    ``changeSummary`` 才是逐条「从什么改成什么」的确认文案。
     """
     cursor = 0
     for step in operations:
@@ -147,10 +443,11 @@ def _fill_step_summaries(
             continue
         if cursor >= len(resolved_operations):
             break
-        message = str((resolved_operations[cursor] or {}).get("message") or "").strip()
+        resolved = resolved_operations[cursor] or {}
         cursor += 1
-        if message:
-            step["summary"] = message
+        summary = _step_summary_of(resolved if isinstance(resolved, dict) else {})
+        if summary:
+            step["summary"] = summary
 
 
 def _trace_submit(
@@ -264,6 +561,13 @@ _TARGET_REQUIRED_OPS = frozenset({
     "SET_CATEGORY_DATA",
     "SET_PRESENTATION",
     "SET_DATA_BINDING",
+    # 第三批：条件样式 / 条件显示 / 展示策略 / 质量展示项。
+    "SET_CONDITIONAL_STYLE",
+    "REMOVE_CONDITIONAL_STYLE",
+    "CLEAR_CONDITIONAL_STYLES",
+    "SET_VISIBILITY",
+    "SET_RENDER_POLICY",
+    "SET_DATA_QUALITY_FIELDS",
     "DELETE_SECTION",
     "DELETE_METRIC",
     "RENAME_SECTION",
@@ -409,24 +713,147 @@ def run(
         return {"accepted": False, "error": f"载荷不合法：{exc}"}
 
     capability_steps = _capability_steps(validated)
+    legacy_step_count = sum(
+        1
+        for step in (validated.operations or [])
+        if not str(getattr(step, "op", "") or "").strip()
+    )
+
+    # ---- 格式统一（20261123 重构 05 §3）----
+    #
+    # 新任务**只收** ``operations``（op + target + params）：
+    # * 混入旧步骤（一部分有 op、一部分没有）→ **整批拒绝**；
+    # * 纯旧格式（intent/operation，没有 op）→ 拒绝并指路；
+    #   共享主题保存由服务端规则流程单独处理，模型不再提交它。
+    if capability_steps and legacy_step_count:
+        message = (
+            f"这份清单里混了 {legacy_step_count} 个旧格式步骤（没有 op 字段）。"
+            "operations 里**每一步都必须是 {op, target, params}**；"
+            "把旧步骤改写成对应的能力操作后，重新提交完整清单。"
+        )
+        _trace_submit(
+            stage="submit",
+            name=NAME,
+            params={"format": "mixed", "steps": len(capability_steps),
+                    "legacySteps": legacy_step_count},
+            result={"accepted": False, "reason": "mixed_format_rejected"},
+            status="error",
+            error_category="format_rejected",
+            phase="plan",
+            checks=_checks("not_run"),
+        )
+        return {"accepted": False, "error": message}
     if not capability_steps:
-        # 旧格式：单步 / 既有组合计划，行为不变。
+        if _legacy_operation_has_content(validated) or str(
+            getattr(validated, "intent", "") or ""
+        ).strip() not in {"", "UNKNOWN"}:
+            message = (
+                "旧格式（intent/operation）已停止受理：请改用 operations 清单，"
+                "每步 {op, target, params}。要浏览可用操作用 "
+                "browse_edit_capabilities。共享主题保存由服务端流程单独确认，"
+                "不要在这里提交。"
+            )
+            _trace_submit(
+                stage="submit",
+                name=NAME,
+                params={"format": "legacy", "intent": str(validated.intent or "")},
+                result={"accepted": False, "reason": "legacy_format_rejected"},
+                status="error",
+                error_category="format_rejected",
+                phase="plan",
+                checks=_checks("not_run"),
+            )
+            return {"accepted": False, "error": message}
+        # **空计划**：既没有能力格式的操作项，也没有任何要改的内容。
+        #
+        # 收下它没有好处：候选卡照样画出来，用户点「确认修改」才炸成一句
+        # 领域内看不懂的话（现场实证：第三批主链第 17 步f）。
+        #
+        # 这里**当场拒绝并说清楚要什么**，模型在**同一轮**里改好再来一次。
+        #
+        # **两种情况不算「什么都没说」**（照旧收下）：
+        # * ``needsClarification=true`` —— 只是追问；
+        # * 给了 ``options`` —— 让用户选（选项本身就是待办内容）。
+        if not validated.needsClarification and not (validated.options or []):
+            message = (
+                "这次提交没有给出任何要改的内容：operations 为空。请先用 "
+                "browse_edit_capabilities 找到要用的操作，再在 operations 里"
+                "给出至少一项（op + target + params）；如果只是想追问，请把 "
+                "needsClarification 设为 true 并写清 clarificationQuestion；"
+                "如果是想让用户选，请给出 options。"
+            )
+            _trace_submit(
+                stage="submit",
+                name=NAME,
+                params={"format": "capability", "intent": str(validated.intent or "")},
+                result={"accepted": False, "reason": "empty_plan"},
+                status="error",
+                error_category="empty_plan",
+                phase="plan",
+                checks=_checks("not_run"),
+            )
+            return {"accepted": False, "error": message}
+        # 只是追问 / 让用户选：原样收下（不产生可执行清单）。
         record_submission(NAME, validated.model_dump(mode="json"))
         _trace_submit(
             stage="submit",
             name=NAME,
-            params={"format": "legacy", "intent": str(validated.intent or "")},
+            params={"format": "clarification", "intent": str(validated.intent or "")},
             result={"accepted": True, "trial": False},
             phase="plan",
         )
         return {"accepted": True, "tool": NAME}
 
+    # ---- 分支核对：操作必须属于本轮已展开的分支 ----
+    branch_error = _check_browsed_branches(validated)
+    if branch_error is not None:
+        _trace_submit(
+            stage="submit",
+            name=NAME,
+            params={"format": "capability", "steps": len(capability_steps)},
+            result={"accepted": False, "reason": "branch_not_browsed"},
+            status="error",
+            error_category="branch_not_browsed",
+            phase="plan",
+            checks=_checks("fail"),
+        )
+        return {"accepted": False, "error": branch_error}
+
+    # ---- 前置核对：用户要的那件事有没有被**必填参数**承载 ----
+    trigger_text = _current_user_message() or str(originalRequest or "")
+    intent_errors = _check_intent(capability_steps, trigger_text)
+    if intent_errors:
+        _trace_submit(
+            stage="submit",
+            name=NAME,
+            params={"format": "capability", "steps": len(capability_steps)},
+            result={"accepted": False, "reason": "intent_param_missing"},
+            status="error",
+            error_category="intent_param_missing",
+            phase="plan",
+            checks=_checks("fail"),
+        )
+        return {
+            "accepted": False,
+            "error": " ".join(
+                str(item.get("message") or "") for item in intent_errors
+            ),
+            "errors": intent_errors,
+            "hint": (
+                "按上面的具体错误改正 operations，然后再次调用 submit_edit_plan。"
+                "草稿与正式数据都没有变化。"
+            ),
+        }
+
+
     # ---- 能力格式：先整批试做 ----
     from app.services.edit_item_service import (
+        DraftReadError,
         load_authoritative_definition,
         load_edit_item,
         load_preview_context,
         new_item,
+        read_bound_draft,
         save_edit_item,
     )
     from app.services.edit_trial_service import run_trial, summarize_facts
@@ -439,11 +866,32 @@ def run(
             subject_ref=ctx.subject_ref,
             subject_id=ctx.subject_id,
         )
-        definition, source = load_authoritative_definition(
-            fallback=ctx.definition
+    try:
+        # **统一读取**（会话绑定草稿时以工作区为权威）：试做、目标补全、
+        # 候选全部基于这一份；绑定但读不到 → 明确失败，不落任何东西。
+        bound = read_bound_draft()
+        definition, source = (
+            (bound.definition, "workspace") if bound is not None
+            else load_authoritative_definition(
+                fallback=ctx.definition if ctx is not None else None
+            )
         )
-    else:
-        definition, source = load_authoritative_definition()
+    except DraftReadError as exc:
+        _trace_submit(
+            stage="submit",
+            name=NAME,
+            params={"format": "capability", "steps": len(capability_steps)},
+            result={"accepted": False, "draftId": exc.draft_id},
+            status="error",
+            error_category="draft_unreadable",
+            phase="plan",
+            checks=_checks("not_run"),
+        )
+        return {
+            "accepted": False,
+            "error": str(exc),
+            "hint": "草稿读不到时不能继续修改；请先恢复或重新生成报表草稿。",
+        }
     if definition is None:
         _trace_submit(
             stage="submit",
@@ -478,8 +926,31 @@ def run(
         # 事项已存在但**原话还空着** → 补上。
         # 只在空值时补：补充同一事项时不得覆盖原要求。
         item["originalRequest"] = original_text
+    # **试做的草稿身份**（统一读取，验收：版本与候选确认共用链路）：
+    # 试做实际用的 draftId / 工作区版本 / 内容指纹，在试做**之前**记进
+    # 事项，随已校验的操作清单一路带到候选登记 / 纠正 / 接受 —— 之后
+    # **不再重读**工作区来盖版本（旧代码在试做后才读当前版本写进候选，
+    # 会给基于旧草稿的计划盖上新版本）。试做之后工作区若变了，接受时
+    # 按冲突处理，不重绑到最新版本。
+    item["draftIdentity"] = (
+        {
+            "draftId": bound.draft_id,
+            "workspaceRevision": int(bound.revision),
+            "basisFingerprint": bound.basis_fingerprint,
+        }
+        if bound is not None
+        else None
+    )
     # 这一件事的操作清单：**每次提交都以本次为准**（追加 / 更正 / 撤销
     # 都是「给一份新的完整清单」）。
+    #
+    # **在补目标之后**才写：这份清单就是**用户点「接受修改」时要重放的
+    # 那一份**，写进去的必须和试做用的那一份**完全一致**。
+    #
+    # 现场实证（第三批主链第 7 步 / 缺陷 D8）：补目标只补到了试做用的
+    # 临时清单，候选里存的仍是**空目标** —— 试做通过、候选卡画出来，
+    # 用户一点「接受修改」，服务端重放那份空目标的清单，报一句
+    # 「这一步没有给出目标」，整条链断在最后一步。
     item["operations"] = capability_steps
     # **真实存在的 id 立刻绑定**（``new_item`` / ``load_edit_item`` 给的）：
     # 不提前造候选 id，也不从别的请求借。
@@ -488,12 +959,18 @@ def run(
     capability_steps = _fill_missing_targets(
         capability_steps, definition=definition, user_message=original_text
     )
+    # 补完的目标**回写**到这一件事的清单（上面写的是补之前的版本）。
+    item["operations"] = capability_steps
 
     trial = run_trial(
         definition=definition,
         operations=capability_steps,
         scope=scope,
         preview_context=load_preview_context(definition),
+        original_request=original_text,
+        # **用户这一轮的原话**：核对「用户要的那件事」有没有被必填参数
+        # 承载（组内横向排列、复制件新名字…）。拿不到就用事项的原要求。
+        user_message=user_message or original_text,
     )
     if not trial.ok:
         # 试做失败：**不写提交槽**，错误退回同一个 ReAct 循环。
@@ -528,6 +1005,8 @@ def run(
                 "itemId": item_id,
                 "planId": plan_id,
                 "note": "副本上的局部变化，整批未通过、未正式生效",
+                # 失败原因**原文**进追踪：不记就查不出模型到底写错了什么。
+                "trialErrors": list(trial.errors or []),
             },
         )
         return {
@@ -594,6 +1073,9 @@ def run(
     if primary:
         payload["target"] = {**(payload.get("target") or {}), "regionId": primary}
     _fill_step_summaries(payload.get("operations") or [], trial.resolved_operations)
+    # 试做用的目标**回写**到载荷：候选（= 用户接受时重放的那份）必须
+    # 和试做用的那一份**完全一致**（缺陷 D8）。
+    _apply_filled_targets(payload.get("operations"), capability_steps)
     record_submission(NAME, payload)
     # 提交**结构合法**（过了载荷校验 + 试做校验），这一轮真的写进了提交槽。
     _trace_submit(

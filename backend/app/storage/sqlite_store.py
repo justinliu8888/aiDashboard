@@ -80,6 +80,9 @@ CREATE TABLE IF NOT EXISTS draft_objects (
     saved_revision  INTEGER,
     undo_cursor     INTEGER NOT NULL DEFAULT 0,
     theme_id        TEXT,
+    -- 第五批：**运行参数**（本次查看所用的参数值）。
+    -- 与模板默认值分开存：改它不动定义、不进撤销历史。
+    runtime_parameters TEXT,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
@@ -261,6 +264,15 @@ class SqliteSessionRepository:
         # 草稿工作区的 5 张表：本次改动之前建的老库里没有。
         # _SCHEMA 全是 CREATE TABLE IF NOT EXISTS，重跑一遍脚本即可补齐，
         # 不动既有表结构，也不批量改历史数据。
+        # 第五批：运行参数落在草稿对象上（老库要补一列）。
+        draft_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(draft_objects)")
+        }
+        if draft_columns and "runtime_parameters" not in draft_columns:
+            conn.execute("ALTER TABLE draft_objects ADD COLUMN runtime_parameters TEXT")
+            logger.info("[session_store] 已迁移 draft_objects.runtime_parameters 列")
+
         tables = {
             row["name"]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")

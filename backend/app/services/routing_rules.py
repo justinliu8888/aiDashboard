@@ -1024,6 +1024,18 @@ _SIZE_COMMAND_PATTERN = re.compile(
     r"|(?:宽|窄)(?:一点|一些|点儿|点|些)"
 )
 
+#: 「把对象**范围收窄**」里的「收窄 / 缩小」说的是**数据范围**，
+#: 不是卡片宽度。
+#:
+#: 尺寸快路不能把它抢走：实测「把「重点设备」的对象范围收窄为「A-4 机架」」
+#: 被认成「把卡片调窄」，于是回了一句「已经占满当前可用宽度（12 列）」的
+#: 澄清 —— 用户要的是**收窄对象范围**（P02），得到的却是排版问题。
+#:
+#: 判据是**紧挨动词的那个词**：说的是「范围」就是数据范围。
+_SCOPE_NARROWING_PATTERN = re.compile(
+    r"范围\s*(?:收窄|缩小|收小|放大|扩大)"
+)
+
 #: 「支持调宽吗」「能不能调宽」这类**咨询**。
 #:
 #: 咨询与命令用的是同一批词，靠**句子的问法**分开：咨询里出现
@@ -1078,6 +1090,10 @@ def has_operation_command(message: str) -> bool:
         return False
     if detect_page_compact_request(text):
         return True
+    if _SCOPE_NARROWING_PATTERN.search(text):
+        # 「对象范围收窄」是**明确的下指令**（P02 的范围收窄），
+        # 只是它改的不是尺寸 —— 别把它当尺寸命令，也别当成没有指令。
+        return True
     return (any(word in text for word in _OPERATION_VERBS)
             or bool(_APPEARANCE_COMMAND_PATTERN.search(text))
             or detect_size_command(text))
@@ -1097,6 +1113,10 @@ def detect_size_command(message: str) -> bool:
     """
     text = (message or "").strip()
     if not text:
+        return False
+    if _SCOPE_NARROWING_PATTERN.search(text):
+        # 「对象范围收窄」是**数据范围**的改动（P02），不是尺寸改动。
+        # 把它当成「把卡片调窄」，用户要的范围收窄就被换成了排版澄清。
         return False
     if _SIZE_QUESTION_PATTERN.search(text):
         return False

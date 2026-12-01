@@ -233,7 +233,7 @@ function renderCard(api, region, defRegion) {
 function loadCardApi() {
   return loadApi(
     [
-      "renderRegionCard",
+      "renderRegionScopeLine", "renderRegionCard",
       "renderRegionPayloadBody",
       "readCapabilityNotes",
       "readPrimaryMetric",

@@ -30,9 +30,11 @@ from app.schemas.agent import (
     AGENT_PROTOCOL_VERSION,
     DESIGN_ACTION_CONFIRM_PLAN,
     DESIGN_ACTION_CONFIRM_TEMPLATE,
+    DESIGN_ACTION_RESTART,
     LOCK_SCOPE_INPUT_AND_MENU,
     LOCK_SCOPE_MENU_ONLY,
     LOCK_SCOPE_NONE,
+    LOCKED_INPUT_MENU_QUESTION_ID,
     STEP_KIND_EDIT_REQUEST,
     STEP_KIND_MENU,
     STEP_REF_MISMATCH_CODE,
@@ -72,6 +74,7 @@ from app.services.context_engine import (
     context_engine,
 )
 from app.services.definition_save_service import definition_save_service
+from app.services.draft_workspace import draft_workspace
 from app.services.preview_service import preview_service
 # 边界口径改用共用层（app.schemas.fact），不再从 recorded_progress_service
 # 转述模型自己写的 limitations —— 那仍取决于模型有没有声明边界。
@@ -92,12 +95,18 @@ from app.services.query_answer_service import (
 from app.services.request_timeline import log_timeline_step
 from app.services.session_context import bind_session_key, current_session_key
 from app.services.session_fact_service import session_fact_service
-from app.services.session_service import CLARIFICATION_KEY_UPDATED, session_service
+from app.services.session_service import (
+    CLARIFICATION_KEY_UPDATED,
+    normalize_plan_number as session_service_normalize_plan_number,
+    session_service,
+)
 from app.services.edit_reference_resolver import resolve_visible_reference
 from app.services.edit_time_resolver import extract_change_value, resolve_time_expression
 from app.services.metric_mock_service import list_metrics
 from app.services.out_of_catalog_candidate import ambiguous_caliber_menu
 from app.services.scope_service import filter_visible
+from app.services.execution_guard import execution_current
+from app.services.legacy_operations_translation import translate_edit_plan
 from app.services.template_edit_engine import EditResult, template_edit_engine
 from app.tools.context import ToolScope
 from app.services.template_preview_flow import template_preview_flow
@@ -313,6 +322,36 @@ def _source_display_label(source_ref: str | None) -> str:
 def _sanitize_internal_ids(text: str) -> str:
     """把用户可见文字里的**内部标识**换成业务说法。"""
     return sanitize_internal_ids(text)
+
+
+def _plan_targets_report_only(plan: Any) -> bool:
+    """这份计划是不是**只改报表默认**（不针对任何一张卡片）。
+
+    报表默认级的改动（默认对象范围 / 默认统计窗口 / 默认粒度 / 默认过滤 /
+    质量策略 / 计算策略）**不针对卡片**：句子里点到的卡片只是「保持原样」
+    的参照，不是动作目标。
+
+    实测（第五批主链 run6，第 9 步）：「把报表默认统计窗口改为最近 3 个
+    完整自然日……；「耗电趋势」保持自己的 7 日窗口和日粒度」—— 计划改的是
+    报表默认，模型却把目标写成了某张卡片，服务端按「名字对不上」把它
+    变成「你要改的是哪一张卡片？」的澄清，**用户要的那件事一步都没做**。
+
+    所以：**全部步骤都是报表默认级**时，不按「名字对不上」拦。
+    """
+    steps = [
+        step
+        for step in (getattr(plan, "operations", None) or [])
+        if str(getattr(step, "op", "") or "").strip()
+    ]
+    if not steps:
+        return False
+    for step in steps:
+        params = getattr(step, "params", None)
+        params = params if isinstance(params, dict) else {}
+        scope = str(params.get("scope") or "").strip().upper()
+        if scope != "REPORT":
+            return False
+    return True
 
 
 def _display_form_label(region: dict[str, Any]) -> str:
@@ -563,6 +602,53 @@ class AgentService:
             return None
         draft_id = (snapshot or {}).get("draftId")
         return str(draft_id) if draft_id else None
+
+    def _saved_draft_scene(self, session_key: str) -> dict[str, Any] | None:
+        """当前会话绑着的草稿，是不是一份**已经保存过**的草稿。
+
+        现场实证（说明书第 20 步c，第 5 次主链 ``mainchain-final6``）：
+        第 20 步a 选「同意」把草稿存下来之后，会话状态落到 ``ANALYZING``，
+        设计流程随之复位；紧接着用户提「恢复「在线率提醒」规则：……」，这一轮
+        本该是**改现有草稿**，却被发到「生成报表」那条链上 —— 模型交了
+        「修改方案」，服务端回一张框架阶段的「请对修改方案做出选择」，
+        **没有可接受、可撤销的候选**（接受 / 撤回 / 撤销 / 重做一个都没有）。
+
+        根因有两条：
+
+        1. 设计流程复位那一段把 ``request.snapshots`` 清空了 —— 这一轮连
+           「当前草稿是什么」都不知道；
+        2. 编辑类工具只在 ``USER_EDITING_TEMPLATE`` / ``WAITING_USER_CONFIRM``
+           可用（``EDIT_PLAN_STATES``），``ANALYZING`` 下模型根本调不到
+           ``submit_edit_plan``，只能交「修改方案」。
+
+        **「已经保存过」是这里的关键判据**：正在生成的那条流程里草稿还没保存
+        （``savedRevision`` 为空），不能劫持；保存之后再提修改要求，说的就是
+        对这份草稿的修改。
+
+        返回草稿的现场（定义 / 策略 / 版本号），不是已保存草稿时返回 ``None``。
+        """
+        try:
+            snapshot = session_service.load_snapshot(session_key) or {}
+        except Exception:  # noqa: BLE001 - 现场读不到就不改节点
+            return None
+        draft_id = str(snapshot.get("draftId") or "")
+        definition = snapshot.get("definition")
+        if not draft_id or not isinstance(definition, dict) or not definition:
+            return None
+        try:
+            workspace = draft_workspace.load_draft(draft_id)
+        except Exception:  # noqa: BLE001 - 草稿读不到就不改节点
+            return None
+        if workspace is None or workspace.savedRevision is None:
+            # 没保存过 = 还在「生成」那条流程里，不归编辑节点管。
+            return None
+        return {
+            "draftId": draft_id,
+            "definition": definition,
+            "policy": snapshot.get("policy"),
+            "lastReportRun": snapshot.get("lastReportRun"),
+            "revision": (definition.get("metadata") or {}).get("revision"),
+        }
 
     def _edit_request_step_question(self, draft_id: str | None = None) -> AgentQuestion:
         """**受限修改输入**这一步的权威菜单对象。
@@ -948,8 +1034,14 @@ class AgentService:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 return
+            data = dict(round_summary)
+            # 五步工作摘要随轮次一起推（验收 07-手动验收v1）：流式阶段
+            # 默认摘要区就能随轮更新，final 再收口一次。
+            steps = payload.get("workflowSteps")
+            if steps is not None:
+                data["workflowSteps"] = steps
             trace_tasks.append(
-                loop.create_task(_emit(emit, "trace_round", dict(round_summary)))
+                loop.create_task(_emit(emit, "trace_round", data))
             )
 
         unsubscribe_trace = edit_trace_service.subscribe(_on_trace_round)
@@ -1046,7 +1138,10 @@ class AgentService:
         #    这正是反馈 F02-01 的现场：「回复出来后 Dropdown 又没有了；
         #    自由输入仍被锁定」。
         session_key = current_session_key() or request.conversationId
-        pending_raw = session_service.load_pending_choice(session_key)
+        staged, staged_choice = session_service.staged_pending_choice(session_key)
+        pending_raw = (
+            staged_choice if staged else session_service.load_pending_choice(session_key)
+        )
         if pending_raw:
             question = _question_from_pending(pending_raw.get("question") or {})
             if question is not None and self._is_actionable_question(question):
@@ -1124,21 +1219,15 @@ class AgentService:
 
         只给服务端真的会执行的那一张：
 
-        - 编辑态 / 待确认态 + 有草稿 → 「同意 / 修改 / 重新开始」
-          （三个选项在 :meth:`_try_handle_template_edit` 与待决入口都有既有分支）；
         - READY → 「继续修改 / 发布 / 导出 PDF」。
-
-        没有草稿、或状态不在这两类里 → **不给**。凭空造的选项点了会落空，
-        那比「这一轮没有菜单」更糟：用户会以为点不动是页面坏了。
+        - 编辑态 / 待确认态（20261123 重构 05 §1）→ **不再补**「同意 / 修改 /
+          重新开始」菜单：草稿出来就能直接聊，修改要求从输入框直接提；
+          待确认候选自带确认卡。补一张旧下拉只会把「直接打字」变成
+          「先选一个」。
         """
         if request.snapshots.reportDefinition is None:
             return None
         state = response.state
-        if state in (
-            AgentState.USER_EDITING_TEMPLATE,
-            AgentState.WAITING_USER_CONFIRM,
-        ):
-            return self._editing_confirm_questions()[0]
         if state == AgentState.READY:
             return self._ready_questions()[0]
         return None
@@ -1218,6 +1307,15 @@ class AgentService:
 
         session_key = bind_session_key(request)
         design_state = report_design_service.load_state(request)
+        # 顶部「重新生成」（20261123 重构 05 §1）：按钮明确带 RESTART 动作，
+        # 服务端复位到 PLAN_NEEDED —— 作废候选/排队/旧菜单，保留旧草稿与
+        # 历史。复位在候选/步骤核对之前：它本来就是要清掉这些现场。
+        if (
+            design_state is not None
+            and (request.context.designAction or "").strip().upper()
+            == DESIGN_ACTION_RESTART
+        ):
+            return report_design_service.restart_design(request, state=design_state)
         if design_state is not None:
             record = session_service.repository.get_session(session_key)
             snapshot = (record.snapshot if record else None) or {}
@@ -1261,6 +1359,76 @@ class AgentService:
                 request.snapshots = AgentRequestSnapshots()
                 if request.message == ADVANCE_MESSAGE:
                     return report_design_service.keep_state_response(request, design_state)
+        # ---------- 第三批：已保存草稿上的「改现有草稿」 ----------
+        #
+        # 见 ``_saved_draft_scene`` 的现场说明：草稿**保存之后**用户再提修改
+        # 要求，这一轮必须按**模板编辑**节点处理。
+        #
+        # 这里先把草稿的现场装回请求 —— 上面那段「模板已确认」的分支把
+        # ``request.snapshots`` 清空了，不装回来，这一轮连「当前草稿是什么」
+        # 都不知道（模型只能凭会话里的话猜）。
+        #
+        # **只填客户端没带回来的那份**：客户端带了就以客户端的为准。
+        saved_draft_scene = self._saved_draft_scene(session_key)
+        if saved_draft_scene is not None and request.snapshots.reportDefinition is None:
+            scene_definition = saved_draft_scene.get("definition") or {}
+            scene_policy = saved_draft_scene.get("policy")
+            try:
+                report_definition = ReportDefinitionDraft(**scene_definition)
+            except Exception:  # noqa: BLE001 - 定义装不回来就不装
+                report_definition = None
+                logger.warning(
+                    "[agent.chat] step=saved_draft_definition_invalid sessionId=%s",
+                    session_key,
+                )
+            try:
+                report_policy = (
+                    ReportPolicyDraft(**scene_policy)
+                    if isinstance(scene_policy, dict) and scene_policy
+                    else None
+                )
+            except Exception:  # noqa: BLE001 - 策略装不回来不影响定义
+                report_policy = None
+            if report_definition is not None:
+                request.snapshots = AgentRequestSnapshots(
+                    reportDefinition=report_definition,
+                    reportPolicy=report_policy,
+                    lastReportRun=saved_draft_scene.get("lastReportRun"),
+                )
+                request.context.reportDefinitionId = saved_draft_scene.get("draftId")
+                request.context.baseDefinitionRevision = saved_draft_scene.get("revision")
+        # ---------- 统一读取草稿（验收：版本与候选确认共用链路）----------
+        #
+        # 会话**绑定草稿**时，本轮执行的「当前草稿」以**工作区的一次一致性
+        # 读取**为准：draftId、当前编辑版本、当前生效的原始定义同源 ——
+        # 定位、规则解析、工具查询、试做、候选登记全用这一份。客户端带回
+        # 的快照与会话快照都可能带着**另一个口径**的版本号（页面展示戳
+        # metadata.revision vs 工作区编辑版本），混着比会把同一份草稿
+        # 误判成「变了」（实测 trace_da494a1de54043cd：候选带 1、试做读 0）。
+        #
+        # 绑定但读不到 → 明确失败，**不**拿旧快照继续写。
+        from app.services.edit_item_service import (
+            DraftReadError,
+            read_bound_draft,
+        )
+
+        try:
+            bound = read_bound_draft(session_key)
+        except DraftReadError as exc:
+            return self._edit_notice(
+                request,
+                f"{exc}本轮修改没有执行。",
+                code=DraftReadError.code,
+            )
+        if bound is not None:
+            request.snapshots = AgentRequestSnapshots(
+                reportDefinition=bound.definition,
+                reportPolicy=request.snapshots.reportPolicy,
+                lastReportRun=request.snapshots.lastReportRun,
+            )
+            # **版本口径统一**：baseDefinitionRevision 从这里开始就是
+            # 工作区编辑版本（并发检查用它），不再是快照里的展示戳。
+            request.context.baseDefinitionRevision = bound.revision
         # 恢复上一轮路由层收集到的槽位：本轮路由在它基础上继续补全，
         # 不会重新问用户已经答过的问题。
         loaded_collected = session_service.load_collected_info(session_key)
@@ -1274,7 +1442,23 @@ class AgentService:
         if pending_raw:
             try:
                 pending_state = AgentState(pending_raw["state"])
-                pending = (pending_state, _question_from_pending(pending_raw["question"]))
+                pending_question = _question_from_pending(pending_raw["question"])
+                # 旧「请选择下一步操作」菜单在草稿就绪会话上已经作废
+                # （20261123 重构 05 §1：统一编辑状态）。恢复仍卡在旧下拉的
+                # 可编辑草稿时，清掉这把旧锁 —— 有效的修改确认卡按原候选恢复。
+                if (
+                    pending_question is not None
+                    and pending_question.id == LOCKED_INPUT_MENU_QUESTION_ID
+                    and (session_service.load_snapshot(session_key) or {}).get("designPhase")
+                    == DESIGN_PHASE_DRAFT_READY
+                ):
+                    try:
+                        session_service.save_pending_choice(session_key, None)
+                    except Exception:  # noqa: BLE001 — 清锁尽力而为
+                        pass
+                    pending_question = None
+                if pending_question is not None:
+                    pending = (pending_state, pending_question)
             except (KeyError, ValueError):
                 # 待确认菜单的原文（题干 / 选项）可能带用户原话与模型文本，
                 # 整包不进日志（#61 AC#1）：只留容器类型这个派生信息。
@@ -1310,6 +1494,55 @@ class AgentService:
                     placeholder=self._pending_plan_appends_metrics(pending_plan)
                 )
             pending = (AgentState.USER_EDITING_TEMPLATE, pending_question)
+        if (
+            pending is not None
+            and pending_plan is None
+            and pending[1].id == EDIT_CHOICE_ID
+        ):
+            # **残留的不一致现场**：确认卡菜单在、候选计划已经不在了
+            # （被清掉 / 被别的执行替换）。按**无待决**处理 —— 新的修改
+            # 走正常编辑流程；选择锁**原样保留**（只读轮不改状态，
+            # 契约 test_readonly_query_contract），下面的候选分支不会再
+            # 对空计划取字段。
+            pending = None
+
+        # ---------- 排队要求的处理标记（20261123 重构）----------
+        self._consume_queued_request(request, session_key)
+        if request.collectedInfo.pop("_queueResendOnly", None):
+            # 同一排队请求的重发：原样返回上次处理摘要（幂等，验收 R03）。
+            return self._edit_notice(
+                request,
+                str(request.collectedInfo.get("_queueResend") or "这条排队修改已经处理过了。"),
+                ui_actions=["template_editing", "queue_resend_acknowledged"],
+            )
+
+        # ---------- 确认卡上的两行纠正（20261123 重构 05 §修改确认卡）----------
+        correction_target = str(getattr(request.context, "correctionTarget", "") or "").strip()
+        correction_change = str(getattr(request.context, "correctionChange", "") or "").strip()
+        if pending_plan is None and bool(getattr(request.context, "cardAsk", False)):
+            # 过期卡的提问：候选已经不在待确认状态 —— 不回答、不改任何东西。
+            return self._edit_notice(
+                request,
+                "这张修改卡已经不在待确认状态（已确认、取消或被替换），"
+                "提问不生效。请看页面上最新的状态。",
+                code="EDIT_PLAN_NOT_CURRENT",
+            )
+        if pending_plan is not None and (correction_target or correction_change):
+            # **卡身份先核对**（验收 R05）：纠正必须对着当前那张卡；
+            # 旧卡的纠正不改当前候选（旧卡自己已失效）。
+            submitted_plan_id = str(getattr(request.context, "pendingPlanId", "") or "").strip()
+            if submitted_plan_id and submitted_plan_id != pending_plan.planId:
+                return self._edit_notice(
+                    request,
+                    "这张卡对应的修改已经不是当前待确认的那份（旧卡操作不生效），"
+                    "草稿没有变化。请看页面上最新的确认卡。",
+                    code="EDIT_PLAN_NOT_CURRENT",
+                )
+            return await self._handle_candidate_correction(
+                request, session_key, pending_plan,
+                correction_target=correction_target,
+                correction_change=correction_change,
+            )
 
         # ---------- 权威步骤核对（本次新增） ----------
         #
@@ -1406,30 +1639,34 @@ class AgentService:
                 and request.message.strip()
                 and request.message not in allowed_values
                 and request.message not in EDIT_COMMAND_VALUES
-                and not routing_rules.is_readonly_question(request.message)
                 and question.id == EDIT_CHOICE_ID
             ):
-                # **同一修改事项**的补充 / 纠正（能力格式的已检查候选）。
-                #
-                # 「两张都使用饼图」「第二张换成柱状图」说的是**前面那件事**，
-                # 不是另起一件事，更不是回到旧列表改标题。
-                #
-                # 服务端把当前操作清单与这句话一起交给**同一个** ReAct Agent，
-                # 让它在清单上改，再整批试做：新候选顶上来，旧候选立即失效。
-                if self._pending_capability_item(session_key):
-                    return await self._continue_capability_item(
-                        request, session_key, request.message,
-                    )
-                corrected_plan = self._resolve_pending_edit_correction(
-                    request, session_key, request.message,
+                # 按钮提示优先（「就这样吧」「保存草稿」这类：提示点卡/按钮，
+                # 不入队、不产生候选）。
+                button_prompt = self._button_request_prompt(
+                    request, request.message, session_key=session_key,
                 )
-                if corrected_plan is not None:
-                    return self._handle_pending_edit_choice(
-                        request, session_key, corrected_plan=corrected_plan,
+                if button_prompt is not None:
+                    return button_prompt
+                # ---- 有效候选锁住普通聊天（20261130 第二次手动验收 03）----
+                #
+                # 待确认期间**不再接新修改、不再排队**：底部普通聊天（含
+                # API 直发的只读提问）一律先处理上方的修改卡。提问走卡上的
+                # 「提问」入口（context.cardAsk + 候选 ID），纠正走两行纠正
+                # 字段（前面已分发），确认 / 取消走菜单选项（allowed_values）。
+                # 拒绝发生在咨询 / 修改路由**之前**，候选状态和队列保持原样。
+                if bool(getattr(request.context, "cardAsk", False)):
+                    return await self._handle_candidate_question(
+                        request, session_key, pending_plan
                     )
-                # 纠正**解不开**（说不清要改成什么样）→ 照旧按「必须从菜单里
-                # 选」处理，但**留在同一张卡片里**继续追问。
-                pending_guard = (pending_state, question)
+                if request.message == EDIT_PLACEHOLDER:
+                    # 「先占位，只显示名称」= 对当前候选的一句纠正（历史入口），
+                    # 按卡内纠正处理，不当成新需求拒掉。
+                    return self._handle_pending_edit_choice(request, session_key)
+                from_queue = bool(request.collectedInfo.pop("_fromQueue", None))
+                return self._candidate_lock_notice(
+                    request, session_key, pending_plan, from_queue=from_queue
+                )
             if request.state != pending_state:
                 # 客户端状态与服务端的待确认状态不符（客户端过期 / 不同步）。
                 #
@@ -1692,6 +1929,30 @@ class AgentService:
         # 一次，口径就会漂。
         rule_holder: dict[str, Any] = {}
         if pending_guard is None:
+            # ---- 跨轮方案选择（20261130 第二次手动验收 05）----
+            #
+            # 位置在**有效候选与既有交互锁校验之后、通用修改推断之前**：
+            # 「好 用方案2」在这里按上一轮实际给出的编号选项解析 ——
+            # 编号不存在 / 有歧义 / 选项已失效时当场追问，草稿保持原样；
+            # 唯一命中则保留用户原话，把选项完整含义交给编辑子 Agent
+            # （collectedInfo.pendingEditRequest），沿用统一的试做与确认链。
+            # 不能让模型从截断到 120 字的历史里猜编号。
+            plan_selection = self._resolve_plan_option_selection(request, session_key)
+            if isinstance(plan_selection, AgentResponse):
+                return plan_selection
+            if isinstance(plan_selection, dict):
+                request.collectedInfo["pendingEditRequest"] = str(
+                    plan_selection.get("text") or ""
+                )
+                request.collectedInfo["selectedPlanOption"] = {
+                    "number": plan_selection.get("number"),
+                    "sourceMessageId": str(plan_selection.get("sourceMessageId") or ""),
+                }
+                logger.info(
+                    "[agent.chat] step=plan_option_selected conversationId=%s number=%s",
+                    request.conversationId,
+                    plan_selection.get("number"),
+                )
             intent = self._classify_intent(request)
             classified_intent = intent
             logger.info(
@@ -1818,6 +2079,38 @@ class AgentService:
         )
 
         state_before_apply = request.state.value
+        # ---------- 第三批：已保存草稿上的「改现有草稿」按模板编辑处理 ----------
+        #
+        # 现场实证（说明书第 20 步c，第 5 次主链 ``mainchain-final6``）：
+        # 第 20 步a 选「同意」把草稿存下来之后，会话状态落到 ANALYZING、
+        # 设计流程随之复位；紧接着用户提「恢复「在线率提醒」规则：……」，这一轮
+        # 本该是**改现有草稿**，却被发到「生成报表」那条链上 —— 模型交了
+        # 「修改方案」，服务端回一张框架阶段的「请对修改方案做出选择」，
+        # **没有可接受、可撤销的候选**。
+        #
+        # 判据（三条都要成立）：
+        #   1. 会话绑着的草稿**已经保存过**（见 ``_saved_draft_scene``）；
+        #   2. 路由层把这一轮判成「修改当前草稿」（MODIFY / isTemplateEdit）；
+        #   3. 当前状态不是编辑态（本来就在编辑态的不用管）。
+        #
+        # 满足时这一轮按**模板编辑**节点处理：编辑类工具（submit_edit_plan）
+        # 与编辑态提示词都到位，出来的就是「接受修改 / 撤回上一步 / 继续修改」
+        # 那张候选卡 —— 一次接受 = 一个撤销单位。
+        saved_draft_edit_turn = (
+            saved_draft_scene is not None
+            and request.state not in {
+                AgentState.USER_EDITING_TEMPLATE,
+                AgentState.WAITING_USER_CONFIRM,
+            }
+            and (route.isTemplateEdit or route.userIntent is UserIntent.MODIFY)
+        )
+        if saved_draft_edit_turn:
+            logger.info(
+                "[agent.chat] step=saved_draft_edit_turn conversationId=%s intent=%s draftId=%s",
+                request.conversationId,
+                route.userIntent.value,
+                saved_draft_scene.get("draftId"),
+            )
         # 设计流（#19）：这一轮归设计流程管。
         #
         # 「提问不改设计版本」是硬要求，所以这里要把**提问**和**修改**分开：
@@ -1827,7 +2120,11 @@ class AgentService:
         #     「问当前对话 / 当前产品的事」）→ 问路由层，用与旧流程
         #     同一套判定，避免一句元问题平白多出一版方案；
         #   - 其余 → 设计轮（新建或修改）。
-        if design_turn:
+        #
+        # **已保存草稿上的修改让路**：设计流程管的是「先出文字方案、再生成」，
+        # 不是「改这份已经存在的草稿」—— 改错了地方用户就在已保存的草稿上
+        # 改不了东西了。
+        if design_turn and not saved_draft_edit_turn:
             if request.message == ADVANCE_MESSAGE:
                 # 设计流程不走旧的自动推进。
                 # __advance__ 是旧状态机的内部控制消息，在设计流程里必须
@@ -1956,6 +2253,11 @@ class AgentService:
             return notice
 
         handle = getattr(self._agent, "ahandle", None)
+        if saved_draft_edit_turn:
+            # 放在**路由应用之后**：路由可能把状态跳回 ANALYZING
+            # （JUMP_STATE），那会把这一轮重新推回「生成报表」那条链。
+            # 这里改回编辑态，模型这一轮拿到的就是编辑类工具与编辑态提示词。
+            request.state = AgentState.USER_EDITING_TEMPLATE
         agent_started = perf_counter()
         log_timeline_step("business_agent_start")
         await _emit(
@@ -2116,7 +2418,13 @@ class AgentService:
 
     @staticmethod
     def _pending_edit_question(*, placeholder: bool = False) -> AgentQuestion:
-        # 补充只更新提案，不能作为批准选项；必须另选「接受修改」。
+        # 补充只更新提案，不能作为批准选项；必须点卡上的「确认修改」。
+        #
+        # **有效候选锁住普通聊天**（20261130 第二次手动验收 03）：底部输入
+        # 与发送在服务端按当前有效候选拒绝（edit_card_pending）——提问走
+        # 卡上的「提问」入口，纠正走两行纠正字段，都在卡内完成。这张
+        # 问题对象只承载确认 / 取消 / 继续调整三个选项与服务端步骤身份；
+        # 输入锁由前端按服务端返回的有效候选状态渲染。
         options = [
             QuestionOption(value=value, label=value)
             for value in (EDIT_ACCEPT, EDIT_CANCEL, EDIT_ADJUST)
@@ -2126,7 +2434,7 @@ class AgentService:
             prompt="确认这次修改：",
             expects="SINGLE_CHOICE",
             selectionOnly=True,
-            lockScope=LOCK_SCOPE_INPUT_AND_MENU,
+            lockScope=LOCK_SCOPE_NONE,
             allowsOther=True,
             otherLabel="其他",
             otherPlaceholder="也可以直接在这里写要怎么改，比如「先占位，只显示名称」",
@@ -2140,6 +2448,58 @@ class AgentService:
         if not isinstance(raw, dict):
             return False
         return str(raw.get("intent") or "") == EditIntent.ADD_METRIC.value
+
+    def _bound_draft_identity(self) -> dict[str, Any] | None:
+        """统一读取的草稿身份（draftId / workspaceRevision / basisFingerprint）。
+
+        会话没绑定草稿时返回 ``None`` —— 调用方走既有兼容口径。
+        """
+        try:
+            from app.services.edit_item_service import read_bound_draft
+
+            bound = read_bound_draft(current_session_key())
+        except Exception:  # noqa: BLE001 — 读不到就按未绑定处理
+            return None
+        if bound is None:
+            return None
+        return {
+            "draftId": bound.draft_id,
+            "workspaceRevision": int(bound.revision),
+            "basisFingerprint": bound.basis_fingerprint,
+        }
+
+    def _candidate_draft_revision(self, definition: ReportDefinitionDraft) -> int:
+        """候选的 ``draftRevision``：**工作区编辑版本**优先。
+
+        定义里的 ``metadata.revision`` 是页面展示戳，与工作区编辑版本是
+        两个口径 —— 混用会把「同一份草稿」误判成变了
+        （实测 trace_da494a1de54043cd）。
+        """
+        identity = self._bound_draft_identity()
+        if identity is not None:
+            return int(identity["workspaceRevision"])
+        return self._draft_revision(definition)
+
+    def _apply_candidate_identity(self, candidate: dict[str, Any]) -> None:
+        """把试做的草稿身份随候选带上的（登记 / 纠正 / 接受都核对它）。"""
+        identity = self._bound_draft_identity()
+        if identity is not None:
+            candidate["draftId"] = identity["draftId"]
+            candidate["workspaceRevision"] = identity["workspaceRevision"]
+            candidate["basisFingerprint"] = identity["basisFingerprint"]
+
+    @staticmethod
+    def _definition_fingerprint(definition: Any) -> str:
+        """定义的**内容指纹**（排除版本号）：候选绑定核对用。
+
+        排除 ``metadata.revision``：基线落库时会盖工作区版本号，
+        内容没变的话指纹不变 —— 版本对不上但内容一致时不误伤。
+        算法只有一份，在 ``edit_item_service.definition_fingerprint``
+        （统一读取链共用）。
+        """
+        from app.services.edit_item_service import definition_fingerprint
+
+        return definition_fingerprint(definition)
 
     @staticmethod
     def _draft_revision(definition: ReportDefinitionDraft) -> int:
@@ -2250,6 +2610,39 @@ class AgentService:
             request, question, choices=choices, intent=intent, region_id=region_id,
             question_id=question_id,
         )
+
+    @staticmethod
+    def _is_continuation_phrase(message: str) -> bool:
+        """这句是不是**承接上一次修改**的比较级说法（「再大一点」）。
+
+        收窄匹配：没有点名对象、没有新的改动动词、只是对上一次修改
+        「更大 / 更小 / 更高 / 更低」的量级调整。宽泛的「改一下」不算
+        （那是一次新的要求，按既有澄清纪律走）。
+        """
+        text = str(message or "").strip()
+        if not text or len(text) > 12:
+            return False
+        if any(word in text for word in ("改成", "改为", "换成", "删除", "删掉", "新增", "追加", "改名")):
+            return False
+        return bool(re.fullmatch(r"(再|稍微|略)?(调)?(大|小|高|低|深|浅)(一)?(点|些|点点)?[的吧呀哦啊嘛]?", text))
+
+    def _anchor_continuation_target(
+        self, request: AgentRequest, definition: ReportDefinitionDraft
+    ) -> str | None:
+        """取**可承接**的上一次修改目标（20261123 重构 02 §2/§3）。
+
+        核对：读得到最近一次成功修改的卡片、它仍存在于**当前草稿**里。
+        不看卡片可不可见 —— 标题字号这类修改对隐藏卡片同样成立。
+        任何一条不满足就返回 None（照旧走澄清），不猜。
+        """
+        session_key = current_session_key() or request.conversationId
+        history_region_id = self._history_region_id(request)
+        if not history_region_id:
+            return None
+        for region in definition.regions or []:
+            if str(region.get("id") or "") == str(history_region_id):
+                return history_region_id
+        return None
 
     @staticmethod
     def _explicit_region_choice(request: AgentRequest, definition: Any) -> str:
@@ -2615,6 +3008,21 @@ class AgentService:
         session_key = current_session_key() or request.conversationId
         raw = (response.debug or {}).get("pendingEditPlan")
         if raw is not None:
+            # **统一读取**：候选登记核对的草稿现场 = 试做的同一份工作区
+            # 读取。绑定但读不到 → 明确失败，草稿一字不动。
+            from app.services.edit_item_service import (
+                DraftReadError,
+                read_bound_draft,
+            )
+
+            try:
+                bound = read_bound_draft(session_key)
+            except DraftReadError as exc:
+                notice = self._edit_notice(
+                    request, f"{exc}本轮修改没有执行。", code=DraftReadError.code
+                )
+                self._attach_edit_step(session_key, notice)
+                return notice
             try:
                 candidate = PendingEditPlan.model_validate({
                     **raw,
@@ -2622,18 +3030,31 @@ class AgentService:
                     "subjectRef": request.context.subjectRef,
                     "subjectId": request.context.subjectId,
                 })
-                draft = request.snapshots.reportDefinition
+                if bound is not None:
+                    # **工作区即权威**：版本核对只对**工作区编辑版本** ——
+                    # 快照/客户端带的 ``metadata.revision`` 是页面展示戳，
+                    # 与工作区版本是两个口径（实测 trace_da494a1de54043cd：
+                    # 候选带 1、快照停 0，被误判「草稿变了」）。
+                    draft = bound.definition
+                    current_revision = bound.revision
+                    stored = None
+                else:
+                    # 未绑定草稿的老会话：既有兼容口径（快照定义 + 它的
+                    # metadata.revision），一个字不改。
+                    draft = request.snapshots.reportDefinition
+                    current_revision = self._draft_revision(draft)
+                    record = session_service.repository.get_session(session_key)
+                    stored = (record.snapshot or {}).get("definition") if record else None
                 plan = EditPlan.model_validate(raw["editPlan"])
                 # 能力格式的计划：intent 是 UNKNOWN（它不是某一种旧意图），
                 # 目标由「这一件事的主目标」给出 —— 按能力格式的口径校验。
                 capability_plan = getattr(plan, "is_capability_plan", False)
-                record = session_service.repository.get_session(session_key)
-                stored = (record.snapshot or {}).get("definition") if record else None
                 if (
                     draft is None
-                    or candidate.draftRevision != self._draft_revision(draft)
+                    or candidate.draftRevision != current_revision
                     or (
-                        isinstance(stored, dict)
+                        bound is None
+                        and isinstance(stored, dict)
                         and candidate.draftRevision != self._draft_revision(
                             ReportDefinitionDraft.model_validate(stored)
                         )
@@ -2668,8 +3089,12 @@ class AgentService:
                     # （能力格式的 ``target.ref``），不碰任何已有卡片 ——
                     # 「单独增加一个总告警数指标」就是这一类，句子里出现的
                     # 「总告警数」是**要新建的指标**，不是要改的卡片（反馈 F02-05）。
-                    if candidate.targetRegionId and not self._target_is_named_in_message(
-                        candidate.targetRegionId, draft, reference_text
+                    if (
+                        candidate.targetRegionId
+                        and not self._target_is_named_in_message(
+                            candidate.targetRegionId, draft, reference_text
+                        )
+                        and not _plan_targets_report_only(plan)
                     ):
                         # 目标对不上：**不要**只回一句笼统失败（反馈 F02-03）。
                         # 给一张「改哪一张」的 Dropdown：选项值 = 当前草稿的
@@ -2699,6 +3124,63 @@ class AgentService:
             is_continuation = bool(
                 request.collectedInfo.get("editItemContinuation")
             )
+            if not execution_current(request.messageId):
+                # 本轮已被新执行（续跑）取代：候选、现场一个字节都不写。
+                return self._edit_notice(
+                    request,
+                    "这一轮已经被新的执行接手，这次的结果没有写入；"
+                    "请看当前页面上的待确认卡。",
+                    code="EXECUTION_SUPERSEDED",
+                )
+            # **绑定权威草稿**（验收 R01 + 版本/候选共用链路）：候选记录它
+            # 属于哪份草稿对象、基于工作区的哪个版本、哪份内容指纹生成 ——
+            # 这些值**来自试做时刻**（随已校验的操作清单传递），这里只核对
+            # 「试做之后工作区没变」，**不再重读**工作区来盖新版本。
+            candidate_draft_id = self._current_draft_id(session_key)
+            candidate_workspace_revision = None
+            candidate_ws_definition = None
+            recorded_ws_revision = candidate.workspaceRevision
+            if bound is not None:
+                candidate_draft_id = bound.draft_id
+                candidate_workspace_revision = bound.revision
+                candidate_ws_definition = bound.definition.model_dump(mode="json")
+                recorded_ws_value = (
+                    int(recorded_ws_revision) if recorded_ws_revision is not None else None
+                )
+                if (
+                    recorded_ws_value is not None
+                    and recorded_ws_value != candidate_workspace_revision
+                ):
+                    # 试做之后工作区变了（并发提交 / 撤销 / 重做 / 换草稿）：
+                    # 旧结果按**冲突**处理 —— 即使内容被撤销回相同，也尊重
+                    # 已变化的版本，不把旧计划重绑到最新版本上。
+                    notice = self._edit_notice(
+                        request,
+                        "试做之后草稿又变化了（版本 "
+                        f"{recorded_ws_value} → {candidate_workspace_revision}），"
+                        "这次候选没有登记；请看当前页面上的最新草稿，"
+                        "把要改的地方再说一次。",
+                        code="DRAFT_REVISION_CONFLICT",
+                    )
+                    self._attach_edit_step(session_key, notice)
+                    return notice
+            elif candidate_draft_id:
+                ws_state = draft_workspace.load_draft(candidate_draft_id)
+                if ws_state is not None:
+                    candidate_workspace_revision = ws_state.revision
+                    candidate_ws_definition = ws_state.definition
+            candidate.draftId = candidate_draft_id or ""
+            candidate.workspaceRevision = candidate_workspace_revision
+            # **内容指纹**：候选基于哪份定义生成（排除版本号）。绑定草稿时
+            # 用**统一读取**的那份（与试做同一份）；未绑定的首轮候选沿用
+            # 请求快照的定义作为基线内容指纹。指纹对基线盖号免疫，
+            # 接受时精确检测「别的窗口改过内容」。
+            basis_definition = candidate_ws_definition or draft
+            candidate.basisFingerprint = (
+                self._definition_fingerprint(basis_definition)
+                if basis_definition is not None
+                else ""
+            )
             if is_continuation:
                 active = session_service.save_pending_plan(session_key, candidate)
             else:
@@ -2706,8 +3188,31 @@ class AgentService:
                     session_key, candidate
                 )
             if active.planId != candidate.planId:
-                response.reply = "上一份修改计划仍待确认，请先处理该计划。"
+                # 已有一张待确认卡（20261123 重构 01：当前会话一次只有一张）：
+                # 这条新要求**排队**，等当前卡确认或取消后接着处理。
+                queued = session_service.enqueue_edit_request(
+                    session_key,
+                    text=str(
+                        request.collectedInfo.get("pendingEditRequest")
+                        or request.message or ""
+                    ),
+                    draft_id=self._current_draft_id(session_key) or "",
+                    message_id=str(request.messageId or ""),
+                )
+                response.reply = (
+                    "已有一份待确认的修改。这条要求我先记下"
+                    f"（第 {len(session_service.list_queued_requests(session_key))} 条排队），"
+                    "当前卡确认或取消后接着处理。"
+                )
                 response.debug["editingTargetRegionId"] = active.targetRegionId or None
+                response = self._attach_queue_info(response, session_key)
+                request.collectedInfo.pop("pendingEditRequest", None)
+                request.collectedInfo.pop("pendingEditTimeAnchor", None)
+                request.collectedInfo.pop("editItemContinuation", None)
+                response.uiActions = list(response.uiActions or []) + [
+                    "queued_edits_pending"
+                ]
+                return response
             # 这里**不**清澄清计数（契约表 §7.2、规格第 19 条）：
             # 候选计划落库不是新任务，随后的**局部调整**不重置额度。
             # 换一件事（额度键变了）才由 record_clarification 自然重开。
@@ -2721,6 +3226,23 @@ class AgentService:
             request.collectedInfo.pop("pendingEditRequest", None)
             request.collectedInfo.pop("pendingEditTimeAnchor", None)
             request.collectedInfo.pop("editItemContinuation", None)
+            # **候选登记事实进追踪**（验收 08）：规则路径的候选在这里落库，
+            # 不经过 ReAct 的 submit_edit_plan 工具 —— 不记这条事件，
+            # 五步摘要的「处理结果」就会对一张真实待确认的卡写「未生成」。
+            try:
+                edit_trace_service.record(
+                    edit_trace_service.STAGE_CANDIDATE,
+                    name="candidate_registered",
+                    candidateRegistered=True,
+                    planId=str(active.planId or ""),
+                    phase=edit_trace_service.PHASE_CANDIDATE,
+                    params={
+                        "targetRegionId": str(active.targetRegionId or ""),
+                        "draftRevision": int(active.draftRevision or 0),
+                    },
+                )
+            except Exception:  # noqa: BLE001 — 记录失败不影响候选落库
+                pass
             response.domainObjects.pendingEditPlan = PendingEditPlan(
                 planId=active.planId,
                 draftRevision=active.draftRevision,
@@ -2728,6 +3250,14 @@ class AgentService:
                 operations=active.operations,
                 summary=active.summary,
                 createdAt=active.createdAt,
+                # 统一确认卡字段随候选透传（20261123 重构 05）。
+                targetLabel=(active.model_extra or {}).get("targetLabel", ""),
+                changeSummary=(active.model_extra or {}).get("changeSummary", ""),
+                planFormat=(active.model_extra or {}).get("planFormat", ""),
+                # **草稿身份**随响应公开（版本与候选确认共用链路）。
+                draftId=active.draftId,
+                workspaceRevision=active.workspaceRevision,
+                basisFingerprint=active.basisFingerprint,
             )
             response.questions = [self._pending_edit_question(
                 placeholder=plan.intent == EditIntent.ADD_METRIC,
@@ -2754,26 +3284,17 @@ class AgentService:
             return response
 
         if response.error is not None:
-            # 技术失败：这一步**不结束**。把受限输入那张卡带回响应，
-            # 用户还能在同一张输入里重试；普通聊天继续锁着。
-            self._attach_edit_step(session_key, response)
-            # **失败后必须还有入口**：这一步的步骤身份在提交时被消费掉了，
-            # ``_attach_edit_step`` 拿不到旧卡 —— 响应里就只剩一个锁着的
-            # 灰输入框，用户看不到任何可操作的东西（验收 08-05）。
-            # 这里**重建**一张受限输入卡：草稿没变、没替用户接受任何东西，
-            # 用户可以直接再说一次要改什么。
-            if not any(
-                question.stepKind == STEP_KIND_EDIT_REQUEST
+            # 技术失败（验收 R 修正，20261125）：**不再重建受限输入卡**。
+            # 旧路径失败后重新挂一张 input_and_menu 的步骤卡 —— 聊天与
+            # 顶部按钮全被锁死（实测：试做失败后「重新生成」点不动），
+            # 与「草稿出来就能直接聊」冲突。新契约：失败回复说清原因，
+            # 聊天保持可用，用户直接再说一次要改什么；顶部按钮照常可点。
+            # 本轮开始前的候选现场照旧由路由层恢复（可重试）。
+            response.questions = [
+                question
                 for question in (response.questions or [])
-            ):
-                step = self._edit_request_step_question(
-                    self._current_draft_id(session_key)
-                )
-                response.questions = [*(response.questions or []), step]
-                response.uiActions = list(response.uiActions or []) + [
-                    "template_editing",
-                    "ask_template_edit_detail",
-                ]
+                if question.stepKind != STEP_KIND_EDIT_REQUEST
+            ]
             return response
         is_clarification = (
             (response.debug or {}).get("editOutcome") == "clarification"
@@ -2867,6 +3388,457 @@ class AgentService:
         self._attach_edit_step(session_key, response)
         return response
 
+    def _button_request_prompt(
+        self, request: AgentRequest, message: str, *, session_key: str
+    ) -> AgentResponse | None:
+        """聊天里的按钮请求与「就这样吧」：只提示入口，不代替操作。
+
+        20261123 重构 05 §1：保存、重新开始由顶部按钮触发，聊天收到这两个
+        请求时提示按钮位置；「就这样吧」提示点击当前确认卡；继续校验提示
+        暂未开放。这类轮次**不改业务状态**、不动待确认候选。
+        """
+        text = str(message or "").strip()
+        if not text:
+            return None
+        compact = text.replace(" ", "").replace("。", "").replace("！", "")
+        pending_plan = None
+        try:
+            pending_plan = session_service.load_pending_plan(session_key)
+        except Exception:  # noqa: BLE001 — 读不到当没有
+            pending_plan = None
+        has_candidate = pending_plan is not None
+        # 保存草稿
+        if compact in {"保存草稿", "保存", "保存一下", "保存报表"} or (
+            compact.startswith("保存") and "草稿" in compact
+        ):
+            return self._button_hint_response(
+                request,
+                "请点击报表上方的「保存草稿」按钮，由你确认后才会保存。"
+                "聊天里说保存不会直接保存，草稿内容也没有变化。",
+                ui_actions=["template_editing", "prompt_save_button"],
+            )
+        # 重新开始 / 重新生成
+        if compact in {"重新开始", "重新生成", "重做", "从头再来"}:
+            return self._button_hint_response(
+                request,
+                "请点击报表上方的「重新生成」按钮：它会作废当前的待确认修改"
+                "和排队的要求，回到可以输入新需求的状态。"
+                "已生成的草稿和历史会保留。",
+                ui_actions=["template_editing", "prompt_regenerate_button"],
+            )
+        # 继续校验（占位）
+        if "校验" in compact and any(
+            word in compact for word in ("继续", "进入", "开始", "下一步", "发起")
+        ):
+            return self._button_hint_response(
+                request,
+                "「进入后续校验」功能暂未开放：目前草稿确认后还不能发起校验"
+                "与预览。你可以继续用对话修改草稿。",
+                ui_actions=["template_editing", "prompt_validation_unavailable"],
+            )
+        # 就这样吧 → 提示点确认卡
+        if has_candidate and compact in {
+            "就这样吧", "就这么吧", "就这样", "可以了", "行", "好的",
+            "确认", "确认吧", "行就这样吧", "就这样",
+        }:
+            return self._button_hint_response(
+                request,
+                "好的 —— 请点击上方修改确认卡里的「确认修改」，"
+                "我才会把这份改动应用到右侧草稿。聊天里说确认不会代替你点击。",
+                ui_actions=["template_editing", "pending_edit_plan"],
+            )
+        return None
+
+    def _button_hint_response(
+        self, request: AgentRequest, message: str, *, ui_actions: list[str]
+    ) -> AgentResponse:
+        record = session_service.repository.get_session(
+            current_session_key() or request.conversationId
+        )
+        state = AgentState(record.state) if record else None
+        stored_snapshot = record.snapshot or {} if record else {}
+        stored_draft = stored_snapshot.get("definition")
+        return AgentResponse(
+            conversationId=request.conversationId,
+            state=state or AgentState.USER_EDITING_TEMPLATE,
+            reply=message,
+            designSessionId=request.context.designSessionId,
+            domainObjects=AgentResponseDomainObjects(
+                reportDefinitionDraft=(
+                    ReportDefinitionDraft.model_validate(stored_draft)
+                    if isinstance(stored_draft, dict)
+                    else request.snapshots.reportDefinition
+                ),
+            ),
+            uiActions=list(ui_actions),
+            turnKind=TURN_KIND_QUERY_ANSWER,
+        )
+
+    # ---------- 排队修改要求（20261123 重构 01）----------
+
+    #: 「好用方案2」「好 用方案2」「方案 3」「就用方案一」这类**短**编号
+    #: 选择。前缀词可连用（「好」「用」分开说很常见）；整句匹配（不超过
+    #: 20 字）：长句里出现「方案2」不是编号选择。
+    _PLAN_SELECT_PATTERN = re.compile(
+        r"^(?:(?:好的?|好呀|好啊|行|可以|嗯+|对|是的?|ok|OK|就要|就要用|用|选用|选|按|就按|同意|我选|我要)"
+        r"[，,、。！!～~\s]*)*"
+        r"方案\s*([0-9０-９]+|[一二三四五六七八九十]+)"
+        r"[。！!～~\s]*$"
+    )
+
+    def _resolve_plan_option_selection(
+        self, request: AgentRequest, session_key: str
+    ) -> AgentResponse | dict[str, Any] | None:
+        """解析「好 用方案2」这类**跨轮编号选择**（05 整改 1 / 2）。
+
+        返回：
+        - ``None``：这句不是编号选择（交给通用流程）；
+        - ``AgentResponse``：编号不存在 / 有歧义 / 选项已失效 —— 当场追问，
+          草稿保持原样，不生成候选；
+        - ``dict``：唯一命中 —— 带编号、完整含义与相关草稿对象。
+        """
+        message = str(request.message or "").strip()
+        if not message or len(message) > 20:
+            return None
+        match = self._PLAN_SELECT_PATTERN.match(message)
+        if match is None:
+            return None
+        if (
+            request.snapshots.reportDefinition is None
+            and not self._current_draft_id(session_key)
+        ):
+            return None
+        number = session_service_normalize_plan_number(match.group(1))
+        if number is None:
+            return None
+        options_doc = session_service.load_plan_options(session_key)
+        if options_doc is None:
+            # 没有可用方案：不是编号选择场景，交给通用流程。
+            return None
+        # **有效性**：草稿内容（指纹优先，版本兜底）与选项给出时不一致
+        # = 选项已失效 —— 追问，不拿旧选项硬编。
+        stale = False
+        identity = self._bound_draft_identity()
+        recorded_fingerprint = str(options_doc.get("basisFingerprint") or "")
+        recorded_revision = options_doc.get("workspaceRevision")
+        if identity is not None:
+            if (
+                recorded_fingerprint
+                and str(identity.get("basisFingerprint") or "") != recorded_fingerprint
+            ):
+                stale = True
+            elif (
+                not recorded_fingerprint
+                and recorded_revision is not None
+                and int(recorded_revision) != int(identity.get("workspaceRevision") or 0)
+            ):
+                stale = True
+        options = [
+            dict(item) for item in (options_doc.get("options") or [])
+            if isinstance(item, dict)
+        ]
+        valid_numbers = sorted({
+            int(item.get("number") or 0) for item in options
+            if int(item.get("number") or 0) > 0
+        })
+        if stale:
+            return self._plan_option_followup(
+                request,
+                "之前给出的那组方案已经随草稿变化失效了，不能再按编号直接选。"
+                "请重新说明想怎么改，我会先出新的待确认候选。",
+                options=None,
+            )
+        matching = [
+            item for item in options
+            if int(item.get("number") or 0) == number
+        ]
+        if not matching:
+            listing = "、".join(f"方案{n}" for n in valid_numbers) or "没有可用方案"
+            return self._plan_option_followup(
+                request,
+                f"上一轮给出的编号是{listing}，没有「方案{number}」。"
+                "请告诉我要用哪一个方案，或者直接说想怎么改。",
+                options=[
+                    item for item in options
+                    if int(item.get("number") or 0) > 0
+                ] or None,
+            )
+        if len(matching) > 1:
+            # 编号重复（理论不应发生）：按歧义处理，追问。
+            return self._plan_option_followup(
+                request,
+                f"「方案{number}」对上了不止一项，请说明你指的是哪一个。",
+                options=matching,
+            )
+        selected = matching[0]
+        selected["sourceMessageId"] = str(options_doc.get("sourceMessageId") or "")
+        return selected
+
+    def _plan_option_followup(
+        self, request: AgentRequest, reply: str,
+        *, options: list[dict[str, Any]] | None,
+    ) -> AgentResponse:
+        """编号选择解不开时的**当场追问**（05）：草稿保持原样，不出候选。
+
+        带上一轮仍然有效的选项作为可点选项（值就是可解析的「用方案N」），
+        让用户一次点选就能回到解析链。
+        """
+        questions: list[AgentQuestion] = []
+        if options:
+            questions = [
+                AgentQuestion(
+                    id="plan_option_clarification",
+                    prompt="请选择要用的方案：",
+                    expects="SINGLE_CHOICE",
+                    selectionOnly=False,
+                    lockScope=LOCK_SCOPE_NONE,
+                    options=[
+                        QuestionOption(
+                            value=f"用方案{int(item.get('number') or 0)}",
+                            label=(
+                                f"方案{int(item.get('number') or 0)}："
+                                f"{str(item.get('text') or '')[:60]}"
+                            ),
+                        )
+                        for item in options
+                        if int(item.get("number") or 0) > 0
+                    ],
+                )
+            ]
+        response = self._edit_notice(
+            request, reply,
+            ui_actions=["plan_option_clarification"],
+            questions=questions,
+        )
+        return response
+
+    def _candidate_lock_notice(
+        self,
+        request: AgentRequest,
+        session_key: str,
+        pending_plan: PendingEditPlan,
+        *,
+        from_queue: bool = False,
+    ) -> AgentResponse:
+        """有效候选待确认时，**拒绝**底部普通聊天（20261130 第二次手动验收 03）。
+
+        - 拒绝发生在咨询 / 修改路由**之前**：不入队、不产生候选、不改草稿；
+        - 队列保持原样（旧队列不再自动接续，确认 / 取消后由用户手动发下一条）；
+        - 原卡随响应带回：页面据此保持这张卡和输入锁。
+        """
+        target_label = str((pending_plan.model_extra or {}).get("targetLabel") or "").strip()
+        card_desc = target_label or "待确认的修改"
+        reply = (
+            "请先处理上方的修改卡：当前有一份待确认的修改"
+            f"（{card_desc}）。确认、取消、纠正和提问都在那张卡上；"
+            "处理完这张卡就能继续在这里输入。"
+        )
+        if from_queue:
+            reply = (
+                "这条是之前排队的要求；现在排队的要求不再自动执行，"
+                "请先处理上方的修改卡，之后再手动发送。" + "\n" + reply
+            )
+        response = self._edit_notice(
+            request,
+            reply,
+            code="EDIT_CARD_PENDING",
+            ui_actions=["pending_edit_plan", "edit_card_pending"],
+        )
+        response.domainObjects.pendingEditPlan = PendingEditPlan(
+            planId=pending_plan.planId, draftRevision=pending_plan.draftRevision,
+            targetRegionId=pending_plan.targetRegionId, operations=pending_plan.operations,
+            summary=pending_plan.summary, createdAt=pending_plan.createdAt,
+            targetLabel=(pending_plan.model_extra or {}).get("targetLabel", ""),
+            changeSummary=(pending_plan.model_extra or {}).get("changeSummary", ""),
+            draftId=pending_plan.draftId,
+            workspaceRevision=pending_plan.workspaceRevision,
+            basisFingerprint=pending_plan.basisFingerprint,
+        )
+        return response
+
+    async def _handle_candidate_question(
+        self,
+        request: AgentRequest,
+        session_key: str,
+        pending_plan: PendingEditPlan,
+    ) -> AgentResponse:
+        """确认卡上的「提问」：按**这份候选**和当前草稿回答（03 整改 2）。
+
+        - 卡身份先核对：旧卡的提问不回答当前候选（旧卡已失效）；
+        - 只依据**已核验的试做事实**与当前草稿回答 —— 走只读查询链
+          （queryMode），草稿、候选内容与待确认状态保持原样；
+        - 答复关联回同一张卡（``cardAskPlanId``），候选继续等待确认。
+        """
+        submitted_plan_id = str(getattr(request.context, "pendingPlanId", "") or "").strip()
+        if submitted_plan_id and submitted_plan_id != str(pending_plan.planId):
+            return self._edit_notice(
+                request,
+                "这张卡对应的修改已经不是当前待确认的那份（旧卡提问不生效），"
+                "草稿没有变化。请看页面上最新的确认卡。",
+                code="EDIT_PLAN_NOT_CURRENT",
+            )
+        # **版本核对**：候选基于的草稿已经变化（别的窗口确认 / 撤销）时，
+        # 这张卡已过期 —— 不再按旧候选回答，也不改任何东西。
+        try:
+            from app.services.edit_item_service import read_bound_draft
+
+            bound = read_bound_draft(session_key)
+        except Exception:  # noqa: BLE001 — 读不到就按未绑定口径
+            bound = None
+        if (
+            bound is not None
+            and pending_plan.workspaceRevision is not None
+            and int(pending_plan.workspaceRevision) != int(bound.revision)
+        ):
+            return self._edit_notice(
+                request,
+                "这份候选基于的草稿已经是旧版本"
+                f"（版本 {int(pending_plan.workspaceRevision)} → 当前 {int(bound.revision)}），"
+                "这张卡已过期，提问不生效；请看页面上最新的确认卡。",
+                code="STALE_EDIT_PLAN",
+            )
+        question_text = request.message.strip()
+        change_summary = str(
+            (pending_plan.model_extra or {}).get("changeSummary")
+            or pending_plan.summary or ""
+        )
+        target_label = str(
+            (pending_plan.model_extra or {}).get("targetLabel") or ""
+        ).strip() or pending_plan.targetRegionId
+        step_lines = []
+        for index, step in enumerate(pending_plan.operations or []):
+            if not isinstance(step, dict):
+                continue
+            op = str(step.get("op") or "").strip()
+            summary = str(step.get("summary") or "").strip()
+            step_lines.append(f"  {index + 1}. {op or '（操作）'}：{summary or '（无补充说明）'}")
+        prompt = "\n".join(
+            [
+                "【候选提问】用户正在看一张待确认的修改卡，就**这份候选**提问。"
+                "回答只依据下面这些已核验的事实与当前草稿；不要提出新的修改、"
+                "不要提交任何操作清单、不要说修改已经生效（它还在等用户确认）。",
+                f"候选「改哪儿」：{target_label}",
+                f"候选「怎么改」（已按副本试做核验）：{change_summary}",
+                "操作步骤：",
+                *step_lines,
+                f"用户的问题：{question_text}",
+            ]
+        )
+        query_request = request.model_copy(deep=True)
+        query_request.message = prompt
+        query_request.queryMode = True
+        handler = getattr(self._agent, "ahandle", None)
+        try:
+            if handler is not None:
+                answer_response = await handler(query_request)
+            else:
+                answer_response = self._agent.handle(query_request)
+        except Exception as exc:  # noqa: BLE001 — 提问失败也要保住原卡
+            logger.exception(
+                "[agent.chat] step=candidate_question_failed conversationId=%s errorType=%s",
+                request.conversationId,
+                type(exc).__name__,
+            )
+            answer_response = None
+        answer = str((answer_response.reply if answer_response else "") or "").strip()
+        if not answer:
+            # 模型没答上来：把已核验的事实直接给用户，不让提问落空。
+            answer = (
+                f"按这份候选：{change_summary}"
+                f"（目标：{target_label}）。它还在等待你确认，确认前草稿不会变化。"
+            )
+        response = self._edit_notice(
+            request,
+            answer,
+            ui_actions=["pending_edit_plan", "candidate_answer"],
+        )
+        # 答复关联回**同一张卡**：候选原样带回（内容与待确认状态不变），
+        # 卡操作入口照旧（确认 / 取消 / 纠正 / 提问）。
+        response.domainObjects.pendingEditPlan = PendingEditPlan(
+            planId=pending_plan.planId, draftRevision=pending_plan.draftRevision,
+            targetRegionId=pending_plan.targetRegionId, operations=pending_plan.operations,
+            summary=pending_plan.summary, createdAt=pending_plan.createdAt,
+            targetLabel=(pending_plan.model_extra or {}).get("targetLabel", ""),
+            changeSummary=(pending_plan.model_extra or {}).get("changeSummary", ""),
+            draftId=pending_plan.draftId,
+            workspaceRevision=pending_plan.workspaceRevision,
+            basisFingerprint=pending_plan.basisFingerprint,
+        )
+        response.questions = [self._pending_edit_question()]
+        debug = dict(response.debug or {})
+        debug["cardAskPlanId"] = str(pending_plan.planId)
+        debug["candidateQuestion"] = question_text
+        if answer_response is not None and (answer_response.debug or {}):
+            # 事实与边界留在 Debug Trace（02）：不进卡片正文。
+            debug["candidateAnswerDebug"] = {
+                key: value
+                for key, value in (answer_response.debug or {}).items()
+                if key in ("verifiedFacts", "limitations", "factStatus")
+            }
+        response.debug = debug
+        return response
+
+    def _attach_queue_info(
+        self, response: AgentResponse, session_key: str
+    ) -> AgentResponse:
+        """把排队中的修改要求随响应带给前端（**只报清单，不再催接续**）。
+
+        20261130 第二次手动验收 03：待确认期间不排队、旧队列不自动执行 ——
+        排队项只作为历史信息随响应可见；接续由用户在底部手动发送。
+
+        幂等：同一响应上重复调用只追加一次标记（实测 T03：guard 分支与
+        收尾路径各调一次会把 uiActions 弄重）。"""
+        queued = session_service.list_queued_requests(session_key)
+        if not queued:
+            return response
+        if "queued_edits_pending" in (response.uiActions or []) and (
+            response.debug or {}
+        ).get("queuedEditRequests"):
+            return response
+        debug = dict(response.debug or {})
+        debug["queuedEditRequests"] = queued
+        response.debug = debug
+        response.uiActions = list(response.uiActions or []) + ["queued_edits_pending"]
+        return response
+
+    def _consume_queued_request(
+        self, request: AgentRequest, session_key: str
+    ) -> None:
+        """处理**队头**的排队要求：领取（不删除）并把原文变成本轮消息。
+
+        验收 R03 语义：
+        - 请求 id 不是队头 → 标记丢弃，按普通消息走（过期/乱序不处理）；
+        - **领取制**：队头标记 ``claimedBy``/``claimedByMessageId``，
+          处理结果持久化后由路由事务消费队头 —— 取走后失败原请求可续接；
+        - **同请求重发幂等**：队头已被同一 (requestId, messageId) 领取且
+          已有处理摘要 → 恢复上次的消息文本，不重复处理（不产生第二份候选）。
+        """
+        queued_id = str(getattr(request.context, "queuedRequestId", "") or "").strip()
+        if not queued_id:
+            return
+        mid = str(request.messageId or "").strip()
+        claimed = session_service.claim_queued_request(
+            session_key, queued_id, message_id=mid
+        )
+        if claimed is None:
+            # 不是队头（已被处理或顺序变了）：丢弃这个标记，按普通消息走。
+            request.context.queuedRequestId = None
+            return
+        text = str(claimed.get("text") or "").strip()
+        if claimed.get("alreadyProcessed"):
+            # 重发已处理过的请求：返回原结果（上次处理摘要），不再执行。
+            request.context.queuedRequestId = None
+            request.message = ""
+            request.collectedInfo["_queueResend"] = str(
+                claimed.get("lastReply") or "这条排队修改已经处理过了。"
+            )
+            request.collectedInfo["_queueResendOnly"] = True
+            return
+        if text:
+            request.message = text
+            request.collectedInfo["_fromQueue"] = True
+            request.collectedInfo["_fromQueueId"] = queued_id
+
     def _edit_notice(
         self, request: AgentRequest, message: str, *, code: str | None = None,
         questions: list[AgentQuestion] | None = None,
@@ -2956,11 +3928,18 @@ class AgentService:
 
     def _apply_capability_candidate(
         self, plan: EditPlan, definition: ReportDefinitionDraft, scope: Any,
+        *,
+        operations: list[dict[str, Any]] | None = None,
+        target_region_id: str | None = None,
     ) -> EditResult:
-        """整批执行**服务端保存的已检查操作清单**（能力格式）。
+        """整批执行**服务端保存的已检查操作清单**（能力格式 / operations）。
 
         不重新让模型规划：执行的就是用户看到并确认的那份清单。
         整批成功才生效；任一步失败 → 整批不生效，原草稿原样。
+
+        ``operations`` 直接给出要重放的清单（operations 格式候选；
+        20261123 重构）；不传则从能力格式的 ``plan.operations`` 提取
+        （存量候选的过渡路径）。
 
         **接受是独立请求**：这里记的是「接受阶段」与「副本执行」的事实，
         **不是**新的 ReAct 轮次（不带轮次号、不伪装成模型又跑了一遍）。
@@ -2976,27 +3955,28 @@ class AgentService:
                 item_id=str(item.get("itemId") or ""),
                 plan_id=str(item.get("candidatePlanId") or ""),
             )
+        if operations is None:
+            operations = [
+                {
+                    "op": step.op,
+                    "target": step.target.model_dump(mode="json"),
+                    "params": dict(step.params or {}),
+                    "summary": step.summary,
+                }
+                for step in plan.operations
+                if str(step.op or "").strip()
+            ]
         edit_trace_service.record(
             edit_trace_service.STAGE_ACCEPTANCE,
             name="accept_started",
-            params={"operationCount": len(plan.operations or [])},
+            params={"operationCount": len(operations or [])},
             result={"accepted": True},
             phase=edit_trace_service.PHASE_ACCEPTED,
         )
 
-        operations = [
-            {
-                "op": step.op,
-                "target": step.target.model_dump(mode="json"),
-                "params": dict(step.params or {}),
-                "summary": step.summary,
-            }
-            for step in plan.operations
-            if str(step.op or "").strip()
-        ]
         trial = run_trial(
             definition=definition,
-            operations=operations,
+            operations=operations or [],
             scope=scope,
             preview_context=load_preview_context(definition),
         )
@@ -3053,9 +4033,17 @@ class AgentService:
                 "effect": edit_trace_service.EFFECT_NOT_RUN,
             },
         )
-        summary = summarize_facts(facts)
+        # 确认落库成功后的**完成口吻**（02）：「已把三个指标排成一行」
+        # 只能出现在保存成功之后 —— 候选阶段一律用「将把…」。
+        summary = summarize_facts(facts, confirmed=True)
+        # 定义级改动（报表默认 / 参数）**也算**实际改动 —— 它们不在卡片里，
+        # 但报表的口径确实变了（第五批主链 run5 实测：默认范围真的改了，
+        # 对话却说「没有实际改动，草稿保持原样」）。
         actually_changed = bool(
-            facts.get("added") or facts.get("removed") or facts.get("modified")
+            facts.get("added")
+            or facts.get("removed")
+            or facts.get("modified")
+            or facts.get("definitionChanges")
         )
         # 「已生效」与「没有改变区块内容」不能同时出现 ——
         # 没有实际差异时说「已核对，没有实际改动」，草稿保持原样（验收 08-01）。
@@ -3147,6 +4135,18 @@ class AgentService:
             return self._edit_notice(
                 request, "这份修改计划已失效，草稿没有变化；请重新提出修改。"
             )
+        # **候选绑定核对**（20261123 重构 05）：卡片操作带它对应的 planId；
+        # 与当前待确认的那份对不上 = 点的是旧卡 → 明确拒绝，一个字节不写。
+        submitted_plan_id = str(
+            getattr(request.context, "pendingPlanId", "") or ""
+        ).strip()
+        if submitted_plan_id and submitted_plan_id != str(pending.planId):
+            return self._edit_notice(
+                request,
+                "这张卡对应的修改已经不是当前待确认的那份（旧卡点击不生效），"
+                "草稿没有变化。请看页面上最新的确认卡。",
+                code="EDIT_PLAN_NOT_CURRENT",
+            )
         if not correction and request.message == EDIT_PLACEHOLDER:
             # 卡片上的「先占位」选项 = 一句纠正，走同一条纠正通路。
             correction = EDIT_PLACEHOLDER
@@ -3160,17 +4160,22 @@ class AgentService:
                 # 已结束的那份清单（否则下一次提交会接着旧清单走）。
                 # 只清事项本身，**不删聊天、不删撤销历史**。
                 self._clear_finished_edit_item(session_key)
+                # 取消后聊天**直接可用**（20261123 重构：草稿出来就能直接聊
+                # ，不再发受限输入步骤卡把普通聊天锁住）。有排队的修改要求
+                # 时接着处理下一条。
                 response = self._edit_notice(
-                    request, "已撤回这次待确认修改，草稿没有变化。"
+                    request,
+                    "已撤回这次待确认修改，草稿没有变化。"
+                    "可以直接输入新的修改要求。",
+                    ui_actions=["template_editing"],
                 )
-                # 这次操作到此结束 → 显式释放临时卡片目标。必须给确定的
-                # 释放语义：缺字段＝「这一轮不更新目标」，目标会留在
-                # 下一轮请求里。
                 response.debug = {
                     **(response.debug or {}),
                     "editingTargetRegionId": None,
+                    # 候选已关闭（03）：前端据此清掉当前候选标识、解锁底部输入。
+                    "editCardClosed": True,
                 }
-                return response
+                return self._attach_queue_info(response, session_key)
             # 「继续调整」（规格第 58 条）：旧计划不再可接受，模板本身不变，
             # 回到**统一对话** —— 用户可以接着问、接着提反馈、接着改。
             #
@@ -3179,12 +4184,23 @@ class AgentService:
             return self._edit_notice(
                 request,
                 "草稿没有变化。请告诉我这份修改计划需要怎样调整。",
-                questions=self._editing_prompt_questions(),
-                ui_actions=["template_editing", "ask_template_edit_detail"],
+                ui_actions=["template_editing"],
             )
 
         record = session_service.repository.get_session(session_key)
         stored = (record.snapshot or {}).get("definition") if record else None
+        # **权威工作区优先**（验收 R01；统一读取）：会话绑定了草稿对象时，
+        # 接受路径的基准定义与版本取自工作区**一次一致性读取**（生效内容
+        # 按 undo_cursor 取，撤销 / 重做之后照样读得到；别的窗口可能已
+        # 提交新版本，快照可能滞后）。
+        workspace_state = None
+        active_read = None
+        accept_draft_id = session_service.load_draft_id(session_key)
+        if accept_draft_id:
+            workspace_state = draft_workspace.load_draft(accept_draft_id)
+            active_read = draft_workspace.read_active_draft(accept_draft_id)
+            if active_read is not None and isinstance(active_read.definition, dict):
+                stored = active_read.definition
         # 本轮要带回来的示意载荷按**同一份方案**生成（方案只对**历史定义**
         # 缺 previewSpec 时的只读适配有用；这里传它是为了跟读会话那条路
         # 完全同源）。
@@ -3196,6 +4212,35 @@ class AgentService:
             if not isinstance(stored, dict):
                 raise ValueError("服务端没有保存原草稿")
             definition = ReportDefinitionDraft.model_validate(stored)
+            # **候选绑定核对**（验收 R01）：候选记录了所属草稿与生成时的
+            # 工作区版本。绑定对不上 / 版本落后 → 明确拒绝（旧卡不能覆盖
+            # 别的窗口已提交的新版本）。
+            candidate_draft_id = str(pending.draftId or "")
+            basis_fingerprint = str(pending.basisFingerprint or "")
+            recorded_ws_revision = pending.workspaceRevision
+            if active_read is not None:
+                # **候选登记记录的工作区版本**与当前一致吗（出卡之后草稿
+                # 有没有被并发提交 / 撤销 / 重做 / 换掉）？即使内容被撤销
+                # 回相同，也尊重**已变化的版本** —— 旧计划按冲突处理。
+                if candidate_draft_id and candidate_draft_id != accept_draft_id:
+                    raise ValueError("这份候选属于另一份草稿")
+                if (
+                    recorded_ws_revision is not None
+                    and int(recorded_ws_revision) != int(active_read.revision)
+                ):
+                    raise ValueError(
+                        "草稿版本已变化"
+                        f"（候选基于版本 {int(recorded_ws_revision)}，"
+                        f"当前是 {int(active_read.revision)}），"
+                        "这份候选按冲突处理；请基于当前草稿重新提交修改"
+                    )
+                if basis_fingerprint and (
+                    basis_fingerprint != self._definition_fingerprint(stored)
+                ):
+                    raise ValueError(
+                        "草稿已被其他窗口更新，这份候选基于旧内容；"
+                        "请刷新后重新核对修改目标"
+                    )
             scope_matches = all(
                 (pending.model_extra or {}).get(key) == getattr(request.context, attr)
                 for key, attr in (
@@ -3206,18 +4251,47 @@ class AgentService:
             )
             if not scope_matches:
                 raise ValueError("修改范围与生成计划时不一致")
+            ws_bound = workspace_state is not None and bool(basis_fingerprint)
             incoming = request.snapshots.reportDefinition
             if (
-                incoming is None
-                or self._draft_revision(incoming) != self._draft_revision(definition)
-                or session_service.is_pending_plan_stale(
-                    session_key, self._draft_revision(definition)
+                not ws_bound
+                and (
+                    incoming is None
+                    or self._draft_revision(incoming) != self._draft_revision(definition)
+                    or session_service.is_pending_plan_stale(
+                        session_key, self._draft_revision(definition)
+                    )
                 )
             ):
+                # 无工作区绑定的存量候选：保留既有的客户端快照核对。
+                # 有工作区绑定的候选：绑定核对（上面）已经确认版本一致，
+                # 客户端快照不再参与 —— 它可能还是旧版（刷新前的页面），
+                # 权威版本以工作区为准（验收 R01）。
                 raise ValueError("草稿已变化，需要重新核对修改目标")
-            plan = EditPlan.model_validate((pending.model_extra or {})["editPlan"])
-            if plan.target.regionId != pending.targetRegionId:
-                raise ValueError("修改目标与待确认计划不一致")
+            plan_format = str((pending.model_extra or {}).get("planFormat") or "")
+            if plan_format == "operations":
+                # 统一 operations 候选：权威计划就是 **pending.operations**，
+                # 纠正（目标/改法）已经原地改过这份清单 —— 旧 editPlan 的
+                # target 还指着纠正前的卡，拿它核对会误报 STALE（验收 R05）。
+                # 这里核对候选自身的目标一致性即可。
+                primary_targets = [
+                    str((step.get("target") or {}).get("regionId") or "")
+                    for step in pending.operations
+                    if isinstance(step, dict)
+                ]
+                if (
+                    pending.targetRegionId
+                    and pending.targetRegionId not in primary_targets
+                    and len(primary_targets) == 1
+                    and primary_targets[0]
+                ):
+                    raise ValueError("修改目标与待确认计划不一致")
+                plan = EditPlan.model_validate((pending.model_extra or {})["editPlan"])
+                plan.target.regionId = pending.targetRegionId
+            else:
+                plan = EditPlan.model_validate((pending.model_extra or {})["editPlan"])
+                if plan.target.regionId != pending.targetRegionId:
+                    raise ValueError("修改目标与待确认计划不一致")
             if corrected_plan is not None:
                 # 「其他」里的纠正：落到**同一份计划**上（同一个待办）。
                 plan = corrected_plan
@@ -3274,6 +4348,10 @@ class AgentService:
                 planId=updated.planId, draftRevision=updated.draftRevision,
                 targetRegionId=updated.targetRegionId, operations=updated.operations,
                 summary=updated.summary, createdAt=updated.createdAt,
+                # **草稿身份**随响应公开（纠正后的同一份候选）。
+                draftId=updated.draftId,
+                workspaceRevision=updated.workspaceRevision,
+                basisFingerprint=updated.basisFingerprint,
             )
             return self._remember_choice(response)
         if request.message != EDIT_ACCEPT:
@@ -3306,9 +4384,39 @@ class AgentService:
                 plan.operation.themeOperations = theme_ops
                 plan.needsClarification = False
                 plan.clarificationQuestion = ""
+        plan_format = str((pending.model_extra or {}).get("planFormat") or "")
+        # **生效组合核对**（20261123 重构迁移补齐）：operations 候选同样
+        # 记录了所依据的 baseCombination —— 接受前与当前权威定义比对，
+        # 组合变了（另一条链路切了输入）就拒绝，旧组合原样保留。
+        # 旧格式候选由 `template_edit_engine.apply` 内部核对，这里只补
+        # operations 路径。
+        if plan_format == "operations":
+            from app.services.effective_combination import combination_matches, combination_of_definition
+
+            base_combination = pending.baseCombination
+            if isinstance(base_combination, dict) and base_combination:
+                if not combination_matches(base_combination, combination_of_definition(stored)):
+                    session_service.stage_pending_plan_consumption(session_key, pending.planId)
+                    session_service.stage_pending_choice(session_key, None)
+                    return self._remember_choice(
+                        self._edit_notice(
+                            request,
+                            "这份修改所依据的数据来源或输入已经变化，"
+                            "本次没有修改草稿；请重新核对目标后再次提出。",
+                            code="STALE_EDIT_PLAN",
+                        )
+                    )
         try:
-            if getattr(plan, "is_capability_plan", False):
-                # 能力格式：执行**服务端保存的已检查操作清单**，
+            if plan_format == "operations":
+                # 统一 operations 候选（20261123 重构）：执行**服务端保存的
+                # 已试做清单**（重放 pending.operations），整批成功才生效。
+                result = self._apply_capability_candidate(
+                    plan, definition, scope,
+                    operations=pending.operations,
+                    target_region_id=pending.targetRegionId,
+                )
+            elif getattr(plan, "is_capability_plan", False):
+                # 能力格式（存量候选）：执行**服务端保存的已检查操作清单**，
                 # 不重新让模型规划（预执行不保证后续提交绝不会失败，
                 # 所以这里照样整批执行 + 校验，失败就整批不生效）。
                 result = self._apply_capability_candidate(plan, definition, scope)
@@ -3356,15 +4464,378 @@ class AgentService:
         # 成功路径：只**暂存**消费计划，真正消费在最终提交事务里做。
         # 那一笔事务失败 → 整笔回滚 → 暂存作废 → 计划原样还在，可重试。
         session_service.stage_pending_plan_consumption(session_key, pending.planId)
+        # 旧卡作废 → **暂存清锁**（20261123 重构：编辑态不再挂「下一步」菜单，
+        # 接受成功后聊天直接可用）。清锁与本轮一起成败。
+        session_service.stage_pending_choice(session_key, None)
         # 待审核经验记录（20211105 契约 §3.5）：**同样只暂存**，真正写入在
         # 最终提交事务里 —— 与「更新草稿 + 消费候选」一起成败。
         # 接受失败 / 事务回滚 → 不产生记录（不能出现「接受失败却留下成功经验」）。
         self._stage_edit_archive(
             request, session_key, plan=plan, result=result, pending=pending
         )
-        return self._remember_choice(
+        # **期望工作区版本**（验收 R01）：本次试做基于权威工作区的这份，
+        # 最终事务提交草稿时用它做乐观锁 —— 别的窗口中间提交了新版本，
+        # 这里抛 DraftRevisionConflict 整体回滚，不覆盖别人的修改。
+        from app.services.execution_guard import set_expected_workspace_revision
+
+        # 指纹核对通过 → 以候选登记记录的工作区版本为期望值做乐观锁
+        # （出卡与接受之间草稿推进过版本 → commit 抛冲突整笔回滚）；
+        # 旧候选没记录版本 → 退回当前权威工作区版本（既有口径）；
+        # 无工作区绑定的存量候选不设（走既有无版本提交）。
+        set_expected_workspace_revision(
+            int(recorded_ws_revision)
+            if recorded_ws_revision is not None
+            else (
+                int(active_read.revision)
+                if active_read is not None and basis_fingerprint
+                else (
+                    int(workspace_state.revision)
+                    if workspace_state is not None and basis_fingerprint
+                    else None
+                )
+            )
+        )
+        response = self._remember_choice(
             self._build_template_edit_response(request, result, plan=plan_for_preview)
         )
+        # 候选已消费（03）：前端据此清掉当前候选标识、解锁底部输入；
+        # 旧队列**不再自动接续** —— 下一条由用户在底部手动发送。
+        response.debug = {
+            **(response.debug or {}),
+            "editCardClosed": True,
+        }
+        return self._attach_queue_info(response, session_key)
+
+    # ---------- 确认卡上的两行纠正（20261123 重构 05 §修改确认卡）----------
+
+    async def _handle_candidate_correction(
+        self,
+        request: AgentRequest,
+        session_key: str,
+        pending: PendingEditPlan,
+        *,
+        correction_target: str = "",
+        correction_change: str = "",
+    ) -> AgentResponse:
+        """「改哪儿」「怎么改」两行各自的纠正：更新同一事项的清单。
+
+        流程：按填的那一行改 → 重新整批试做 → 通过后**原地更新确认卡**
+        （新 planId，旧候选作废）；另一行内容和勾选在仍适用时保留。
+        试做不过 / 目标认不出 → 原候选保留，在该行提示原因（确认暂停，
+        由前端在纠正请求期间禁用按钮）。
+        """
+        record = session_service.repository.get_session(session_key)
+        stored = (record.snapshot or {}).get("definition") if record else None
+        # **权威工作区优先**（验收 R01，同接受路径）：会话绑定草稿对象时
+        # 基准定义取工作区；候选内容指纹核对当前工作区是否被别的窗口改过。
+        accept_draft_id = session_service.load_draft_id(session_key)
+        workspace_state = None
+        active_read = None
+        recorded_ws_revision = pending.workspaceRevision
+        if accept_draft_id:
+            workspace_state = draft_workspace.load_draft(accept_draft_id)
+            active_read = draft_workspace.read_active_draft(accept_draft_id)
+            if active_read is not None and isinstance(active_read.definition, dict):
+                # **原始定义**进纠正重试做（不盖页面展示戳 —— 盖过戳的
+                # 版本号会让试做的版本递增失真）。
+                stored = active_read.definition
+        basis_fingerprint = str(pending.basisFingerprint or "")
+        try:
+            if not isinstance(stored, dict):
+                raise ValueError("服务端没有保存原草稿")
+            definition = ReportDefinitionDraft.model_validate(stored)
+            if active_read is not None:
+                candidate_draft_id = str(pending.draftId or "")
+                if candidate_draft_id and candidate_draft_id != accept_draft_id:
+                    raise ValueError("这份候选属于另一份草稿")
+                if (
+                    recorded_ws_revision is not None
+                    and int(recorded_ws_revision) != int(active_read.revision)
+                ):
+                    # 出卡之后草稿推进过版本（并发 / 撤销 / 重做 / 换草稿）
+                    # → 纠正也按冲突处理，不把旧候选重绑到最新版本。
+                    raise ValueError(
+                        "草稿版本已变化"
+                        f"（候选基于版本 {int(recorded_ws_revision)}，"
+                        f"当前是 {int(active_read.revision)}），"
+                        "这份候选按冲突处理；请基于当前草稿重新提交修改"
+                    )
+                if basis_fingerprint and (
+                    basis_fingerprint != self._definition_fingerprint(stored)
+                ):
+                    raise ValueError(
+                        "草稿已被其他窗口更新，这份候选基于旧内容；"
+                        "请重新核对修改目标"
+                    )
+            scope_matches = all(
+                (pending.model_extra or {}).get(key) == getattr(request.context, attr)
+                for key, attr in (
+                    ("projectId", "projectId"),
+                    ("subjectRef", "subjectRef"),
+                    ("subjectId", "subjectId"),
+                )
+            )
+            if not scope_matches:
+                raise ValueError("修改范围与生成计划时不一致")
+            ws_bound = workspace_state is not None and bool(basis_fingerprint)
+            incoming = request.snapshots.reportDefinition
+            if (
+                not ws_bound
+                and (
+                    incoming is None
+                    or self._draft_revision(incoming) != self._draft_revision(definition)
+                    or session_service.is_pending_plan_stale(
+                        session_key, self._draft_revision(definition)
+                    )
+                )
+            ):
+                # 无工作区绑定的存量候选：保留既有的客户端快照核对。
+                # 有工作区绑定的候选：绑定核对（上面）已经确认版本一致，
+                # 客户端快照不再参与 —— 它可能还是旧版（刷新前的页面），
+                # 权威版本以工作区为准（验收 R01）。
+                raise ValueError("草稿已变化，需要重新核对修改目标")
+        except (KeyError, TypeError, ValueError) as exc:
+            # 候选已过期：与接受路径同一处理 —— 作废并提示重新提出。
+            session_service.clear_pending_plan(session_key)
+            session_service.stage_pending_choice(session_key, None)
+            return self._remember_choice(
+                self._edit_notice(
+                    request, f"{exc}，本次没有修改草稿。请重新核对目标。",
+                    code="STALE_EDIT_PLAN",
+                )
+            )
+
+        scope = ToolScope(
+            project_id=request.context.projectId,
+            subject_ref=request.context.subject_ref
+            if hasattr(request.context, "subject_ref")
+            else request.context.subjectRef,
+            subject_id=request.context.subjectId,
+        )
+        old_operations = [dict(step) for step in (pending.operations or [])]
+        if not old_operations:
+            # 旧格式存量候选没有可重放的清单：交给既有「其他」纠正链路
+            # 的等价逻辑 —— 在卡上追问，不动草稿。
+            return self._edit_notice(
+                request,
+                "这份候选是旧格式，无法在卡上逐行纠正；请取消后重新提出修改。",
+                code="LEGACY_CANDIDATE_NO_OPERATIONS",
+                ui_actions=["pending_edit_plan"],
+            )
+
+        target_region_id = str(pending.targetRegionId or "")
+        new_operations = old_operations
+
+        # ---- 第一优先：纠正「怎么改」→ 重新解析改法（同一目标）----
+        if correction_change and self._pending_capability_item(session_key):
+            # 能力格式的候选（ReAct 提交的 operations）：把纠正文本连同
+            # **当前操作清单**交回同一个 ReAct 链，整批试做通过后新候选
+            # 顶上（旧候选作废）—— 与「其他」补充是同一条链。
+            return await self._continue_capability_item(
+                request, session_key, correction_change,
+            )
+        if correction_change:
+            plan = template_edit_engine.parse(
+                message=correction_change,
+                definition=definition,
+                selected_region_id=target_region_id or None,
+                scope=scope,
+                explicit_target_region_id=target_region_id or None,
+            )
+            converted = None
+            if (
+                plan is not None
+                and not plan.needsClarification
+                and plan.intent != EditIntent.UNKNOWN
+            ):
+                converted = translate_edit_plan(plan)
+            if not converted:
+                # 说不出可执行的改法：原候选保留，在该行追问（确认暂停）。
+                question = (
+                    (plan.clarificationQuestion if plan is not None else "")
+                    or "请说明要把这一步改成什么（例如「换成折线图」）。"
+                )
+                return self._correction_followup(
+                    request, pending, f"「怎么改」还没说清楚：{question}",
+                    row="change",
+                )
+            new_operations = converted
+
+        # ---- 纠正「改哪儿」→ 换目标（改法行仍适用时保留其内容）----
+        if correction_target:
+            reference = resolve_visible_reference(
+                correction_target,
+                definition.regions,
+                visible_region_ids=request.context.visibleRegionIds,
+                selected_region_id=request.context.selectedRegionId,
+                history_region_id=self._history_region_id(request),
+            )
+            if reference.status != "RESOLVED":
+                choices = self._region_choice_options(reference) or []
+                return AgentResponse(
+                    conversationId=request.conversationId,
+                    state=AgentState.USER_EDITING_TEMPLATE,
+                    reply=(
+                        "「改哪儿」还没定位到卡片："
+                        + (reference.question or "请指出要改的卡片名称。")
+                    ),
+                    designSessionId=request.context.designSessionId,
+                    questions=[AgentQuestion(
+                        id="edit_target_clarification",
+                        prompt="请指出要改的卡片：",
+                        expects="SINGLE_CHOICE",
+                        options=choices,
+                        allowsOther=True,
+                    )],
+                    uiActions=["pending_edit_plan", "correct_target_clarification"],
+                    debug={"correctionRow": "target", "pendingPlanId": pending.planId},
+                )
+            new_region_id = reference.regionId
+            retargeted: list[dict[str, Any]] = []
+
+            def _retarget_value(value: Any) -> Any:
+                """递归替换值里的旧区域引用（展示子操作的 params.regionId 等）。"""
+                if isinstance(value, dict):
+                    out: dict[str, Any] = {}
+                    for key, item in value.items():
+                        if key in {"regionId", "region", "targetRegionId"} and (
+                            str(item or "") == target_region_id
+                        ):
+                            out[key] = new_region_id
+                        else:
+                            out[key] = _retarget_value(item)
+                    return out
+                if isinstance(value, list):
+                    return [_retarget_value(item) for item in value]
+                return value
+
+            for step in new_operations:
+                step = dict(step)
+                target = dict(step.get("target") or {})
+                if str(target.get("regionId") or "") == target_region_id:
+                    target["regionId"] = new_region_id
+                step["target"] = target
+                # 展示子操作 / 批量参数里的目标引用同步换（验收 R05）：
+                params = step.get("params")
+                if isinstance(params, dict):
+                    step["params"] = _retarget_value(params)
+                retargeted.append(step)
+            new_operations = retargeted
+            target_region_id = new_region_id
+
+        # ---- 重新整批试做（草稿副本，原草稿不动）----
+        from app.services.edit_item_service import load_preview_context
+        from app.services.edit_trial_service import run_trial, summarize_facts
+
+        correction_text = correction_change or correction_target
+        trial = run_trial(
+            definition=definition,
+            operations=new_operations,
+            scope=scope,
+            preview_context=load_preview_context(definition),
+            original_request=str(
+                session_service.edit_request_text(session_key)
+                or request.message or ""
+            ),
+            user_message=correction_text,
+        )
+        if not trial.ok:
+            first_error = (trial.errors or [{}])[0]
+            reason_text = str(first_error.get("message") or trial.error_message or "")
+            row = "change" if correction_change else "target"
+            return self._correction_followup(
+                request, pending,
+                f"纠正后的改法没能通过核验：{reason_text}\n原候选仍保留，可在对应的行再纠正一次。",
+                row=row,
+            )
+
+        facts = trial.facts
+        facts["summary"] = summarize_facts(facts)
+        # 摘要优先取试做事实；事实摘要为空（例如口径级无差异修正）时
+        # 退到**解析出来的操作消息**（「展示方式改为表格」），最后才回退旧摘要
+        # —— 纠正后的卡必须说清改成了什么，不能照抄纠正前的话（实测 T02b）。
+        op_messages = [
+            str(op.get("message") or "").strip()
+            for op in (trial.resolved_operations or [])
+        ]
+        facts_summary = "；".join(m for m in op_messages if m)
+        if not facts_summary:
+            facts_summary = str(facts.get("summary") or "").strip()
+        summary = _sanitize_internal_ids(
+            facts_summary or str(pending.summary or "")
+        )
+        new_operations = [dict(step) for step in new_operations]
+        cursor = 0
+        for step in new_operations:
+            resolved = (trial.resolved_operations or [{}])[cursor] if cursor < len(trial.resolved_operations or []) else {}
+            cursor += 1
+            message = str((resolved or {}).get("message") or "").strip()
+            if message:
+                step["summary"] = message
+
+        updated = pending.model_copy(deep=True, update={
+            # **新 planId**：旧候选立即失效（接受时按 planId 比对）。
+            "planId": f"plan_{uuid.uuid4().hex}",
+            "targetRegionId": target_region_id,
+            "operations": new_operations,
+            "summary": summary,
+            "targetLabel": self._candidate_target_label(target_region_id, definition),
+            "changeSummary": summary,
+            "planFormat": "operations",
+            "checked": True,
+            "editFacts": facts,
+            "refs": trial.refs,
+            "resolvedOperations": trial.resolved_operations,
+        })
+        session_service.save_pending_plan(session_key, updated)
+        response = self._edit_notice(
+            request,
+            f"已按你的纠正更新这份修改（原候选已作废）：{summary}\n"
+            "请再核对，点「确认修改」后才会更新草稿。",
+            ui_actions=["pending_edit_plan", "candidate_updated_in_place"],
+        )
+        response.domainObjects.pendingEditPlan = PendingEditPlan(
+            planId=updated.planId, draftRevision=updated.draftRevision,
+            targetRegionId=updated.targetRegionId, operations=updated.operations,
+            summary=updated.summary, createdAt=updated.createdAt,
+            targetLabel=updated.model_extra.get("targetLabel", ""),
+            changeSummary=updated.model_extra.get("changeSummary", ""),
+            replacedPlanId=pending.planId,
+            # **草稿身份**随响应公开（纠正后的新候选）。
+            draftId=updated.draftId,
+            workspaceRevision=updated.workspaceRevision,
+            basisFingerprint=updated.basisFingerprint,
+        )
+        response.debug = {
+            **(response.debug or {}),
+            "editingTargetRegionId": target_region_id or None,
+            "replacedPlanId": pending.planId,
+        }
+        return response
+
+    def _correction_followup(
+        self, request: AgentRequest, pending: PendingEditPlan,
+        message: str, *, row: str,
+    ) -> AgentResponse:
+        """纠正没能通过：原候选保留，在该行提示原因（确认暂停）。"""
+        response = self._edit_notice(
+            request, message, ui_actions=["pending_edit_plan", "correction_failed"],
+        )
+        response.domainObjects.pendingEditPlan = PendingEditPlan(
+            planId=pending.planId, draftRevision=pending.draftRevision,
+            targetRegionId=pending.targetRegionId, operations=pending.operations,
+            summary=pending.summary, createdAt=pending.createdAt,
+            targetLabel=(pending.model_extra or {}).get("targetLabel", ""),
+            changeSummary=(pending.model_extra or {}).get("changeSummary", ""),
+            replacedPlanId=pending.planId,
+            correctionFailed=True,
+            correctionRow=row,
+            # **草稿身份**随响应公开（纠正失败，原候选保留）。
+            draftId=pending.draftId,
+            workspaceRevision=pending.workspaceRevision,
+            basisFingerprint=pending.basisFingerprint,
+        )
+        return response
 
     @staticmethod
     def _clear_finished_edit_item(session_key: str) -> None:
@@ -4056,12 +5527,15 @@ class AgentService:
             if message == CONFIRM_BUTTON_VALUE:
                 return self._save_placeholder(request, RouteDecision())
             if message == RESTART_BUTTON_VALUE:
-                return AgentResponse(
-                    conversationId=request.conversationId,
-                    state=AgentState.ANALYZING,
-                    reply="好的，我们重新开始。请描述你想生成的新报表。",
-                    designSessionId=request.context.designSessionId,
-                    uiActions=["restart_from_template_editing"],
+                # 聊天里的「重新开始」只**指按钮**（20261123 重构 05 §1）：
+                # 重新生成本身由顶部按钮触发，服务端复位在按钮那条路里做
+                # （作废候选/排队/旧菜单），聊天不代按。
+                return self._edit_notice(
+                    request,
+                    "请点击报表上方的「重新生成」按钮：它会清掉当前的待确认"
+                    "修改和排队的要求，回到可以输入新需求的状态。"
+                    "已生成的草稿和历史会保留。",
+                    ui_actions=["template_editing", "prompt_regenerate_button"],
                 )
             if message == MODIFY_BUTTON_VALUE:
                 # 用户选"继续修改"：回到追问
@@ -4069,6 +5543,17 @@ class AgentService:
                     request,
                     reply="好的，请告诉我接下来想怎么改：删除、改标题、改指标、改数据源、改展示方式、改时间范围或 compilation 粒度？",
                 )
+
+        # ---- 聊天里的按钮请求与「就这样吧」（20261123 重构 05 §1）----
+        #
+        # 保存 / 重新开始只提示按钮位置，业务状态随按钮实际操作更新；
+        # 「就这样吧」提示点确认卡（聊天不代替确认）；继续校验提示暂未开放。
+        prompt = self._button_request_prompt(
+            request, message,
+            session_key=current_session_key() or request.conversationId,
+        )
+        if prompt is not None:
+            return prompt
 
         definition = request.snapshots.reportDefinition
         if definition is None:
@@ -4114,6 +5599,22 @@ class AgentService:
                 request.context.selectedRegionId = explicit_region_id
             except (AttributeError, ValueError):
                 pass
+        elif self._is_continuation_phrase(message):
+            # **承接上一次修改**（20261123 重构 02 §3）：「再大一点」这类
+            # 比较级说法没有点名对象 —— 目标就是**最近一次成功修改**的那张
+            # 卡片（核对：同一草稿、目标仍存在）。不依赖卡片可见与否
+            # （标题字号这类修改对隐藏卡片同样成立）。
+            anchored = self._anchor_continuation_target(request, definition)
+            if anchored:
+                selected_region_id = anchored
+                try:
+                    request.context.selectedRegionId = anchored
+                except (AttributeError, ValueError):
+                    pass
+            effective_message = (
+                f"{effective_message}（承接上一次修改的卡片）"
+                if anchored else effective_message
+            )
         elif reference.status != "NOT_FOUND":
             if reference.status != "RESOLVED":
                 # 指代词没选中对象、序数越界：先问清楚是哪一张。
@@ -4315,19 +5816,87 @@ class AgentService:
                 )
             request.state = AgentState.USER_EDITING_TEMPLATE
             return None
-        operation_steps = (
-            [step.model_dump(mode="json") for step in plan.operations]
-            if plan.operations else [{
-                "intent": plan.intent.value,
-                "operation": plan.operation.model_dump(mode="json", exclude_none=True),
-                "summary": self._describe_rule_edit(plan, definition),
-            }]
+        # ---- 统一 operations（20261123 重构 05 §3）----
+        #
+        # **规则直出已关闭**（20261130 第二次手动验收 01）：普通自然语言
+        # 草稿修改不再由规则直接产出候选 —— 规则只识别到「相对加宽」就把
+        # 「占满整个页面」当已处理的分歧就是这么来的（现场
+        # edit-trace.jsonl:3560）。规则解析出的计划只留给口径澄清
+        # （工单 #66，``rule_holder``）；真正的修改统一交给编辑子 Agent：
+        # 读草稿 → 浏览统一工具目录 → 提交 operations → 副本试做 → 候选。
+        #
+        # 按**职责**保留的分支（都不是「普通修改」）：
+        #   - 上面的按钮提示 / 只读查询 / 目标与时间澄清；
+        #   - ``SUGGEST_VISUALIZATION``（只回建议清单，不改草稿）；
+        #   - ``SAVE_THEME``（共享主题保存，自带影响摘要的程序化流程）。
+        #
+        # ``FakeReportAgent`` 是**显式测试模式**（没有编辑子 Agent 可跑），
+        # 规则直出保留为测试口径：走同一条 operations → run_trial → 候选
+        # 落库链，不放松任何校验。
+        #
+        # **澄清答案例外**：用户在回答规则层刚问的澄清（``pendingEditRequest``
+        # 在场、这句里没有新的改动动词）时，按「澄清处理」职责留在规则层 ——
+        # 口径选完直接出候选（同一件事的收口，不是一条新修改）。
+        if not isinstance(self._agent, FakeReportAgent) and not continuing:
+            request.state = AgentState.USER_EDITING_TEMPLATE
+            return None
+        converted_steps = translate_edit_plan(plan)
+        if converted_steps is None:
+            # 到这里还迁不过去 = 规则认出了意图但缺关键参数：
+            # Fake 模式没有模型支路，回澄清。
+            return self._edit_clarification_response(
+                request,
+                plan.clarificationQuestion or "请再明确目标和修改内容。",
+                intent=plan.intent.value,
+                region_id=plan.target.regionId,
+            )
+        from app.services.edit_item_service import load_preview_context
+        from app.services.edit_trial_service import run_trial, summarize_facts
+
+        trial = run_trial(
+            definition=definition,
+            operations=converted_steps,
+            scope=scope,
+            preview_context=load_preview_context(definition),
+            original_request=str(
+                request.collectedInfo.get("pendingEditRequest") or request.message or ""
+            ),
+            user_message=str(request.message or ""),
         )
-        summary = _sanitize_internal_ids(
-            plan.summary or self._describe_rule_edit(plan, definition)
+        if not trial.ok:
+            # 规则拟出的清单在副本上试做失败：**整批不生效**，草稿原样，
+            # 把具体原因告诉用户（与试做失败反馈同口径）。
+            first_error = (trial.errors or [{}])[0]
+            reason_text = str(first_error.get("message") or trial.error_message or "")
+            logger.warning(
+                "[agent.edit] rule plan trial failed intent=%s reason=%s",
+                plan.intent.value,
+                reason_text[:120],
+            )
+            return self._edit_notice(
+                request,
+                f"这个修改没能形成可执行的方案：{reason_text}\n"
+                "草稿没有变化，请换一种说法再说一次。",
+                code="RULE_PLAN_TRIAL_FAILED",
+            )
+        facts = trial.facts
+        facts["summary"] = summarize_facts(facts)
+        rule_summary = _sanitize_internal_ids(
+            facts.get("summary") or plan.summary or self._describe_rule_edit(plan, definition)
         )
+        converted_steps = [dict(step) for step in converted_steps]
+        cursor = 0
+        for step in converted_steps:
+            resolved = (trial.resolved_operations or [{}])[cursor] if cursor < len(trial.resolved_operations or []) else {}
+            cursor += 1
+            # 步骤摘要不搬执行回执（02）：回执进 Debug Trace，摘要只说
+            # 「改了哪张卡片的什么」。
+            message = str((resolved or {}).get("message") or "").strip()
+            if message:
+                step["summary"] = _sanitize_internal_ids(message)
+        target_label = self._candidate_target_label(plan.target.regionId, definition)
         # 用户说了「你自己决定」：候选照出，但假设写在明面上，
-        # 而且仍然要他自己点「接受修改」—— **不代用户接受**（规格第 16 条）。
+        # 而且仍然要他自己点「确认修改」—— **不代用户接受**（规格第 16 条）。
         delegated_note = (
             f"\n（你让我自己决定，我按下面这个假设出的候选："
             f"{self._delegated_assumption(request, definition)}）"
@@ -4335,17 +5904,28 @@ class AgentService:
         )
         candidate = {
             "planId": f"plan_{uuid.uuid4().hex}",
-            "draftRevision": self._draft_revision(definition),
+            "draftRevision": self._candidate_draft_revision(definition),
             "targetRegionId": plan.target.regionId,
-            "operations": operation_steps,
-            "summary": summary,
+            "operations": converted_steps,
+            "summary": rule_summary,
             "editPlan": plan.model_dump(mode="json"),
+            # 统一确认卡（20261123 重构 05 §修改确认卡）：
+            # 「改哪儿」用报表上的名称，「怎么改」按试做出来的实际差异说。
+            "planFormat": "operations",
+            "checked": True,
+            "targetLabel": target_label,
+            "changeSummary": rule_summary,
+            "editFacts": facts,
+            "refs": trial.refs,
+            "resolvedOperations": trial.resolved_operations,
         }
+        self._apply_candidate_identity(candidate)
         return AgentResponse(
             conversationId=request.conversationId,
             state=AgentState.USER_EDITING_TEMPLATE,
             reply=(
-                f"待确认的修改：{summary}\n接受后才会校验并修改草稿。"
+                f"待确认的修改：{rule_summary}\n"
+                "点卡片上的「确认修改」后才会更新草稿。"
                 f"{delegated_note}"
             ),
             designSessionId=request.context.designSessionId,
@@ -4391,12 +5971,13 @@ class AgentService:
         }]
         candidate = {
             "planId": f"plan_{uuid.uuid4().hex}",
-            "draftRevision": self._draft_revision(definition),
+            "draftRevision": self._candidate_draft_revision(definition),
             "targetRegionId": plan.target.regionId,
             "operations": operation_steps,
             "summary": summary,
             "editPlan": plan.model_dump(mode="json"),
         }
+        self._apply_candidate_identity(candidate)
         impact = (plan.clarificationQuestion or "").strip()
         return AgentResponse(
             conversationId=request.conversationId,
@@ -4422,6 +6003,27 @@ class AgentService:
                 "pendingEditPlan": candidate,
             },
         )
+
+    @staticmethod
+    def _candidate_target_label(
+        region_id: str | None, definition: ReportDefinitionDraft
+    ) -> str:
+        """确认卡的「改哪儿」：用报表上的名称描述目标。
+
+        没有目标区域（整页级 / 新建卡片）时如实说，不编一个卡片名。
+        """
+        region_id = str(region_id or "").strip()
+        if not region_id:
+            return "整页（全部正文卡片）"
+        for region in definition.regions or []:
+            if str(region.get("id") or "") == region_id:
+                label = (
+                    str(region.get("name") or "").strip()
+                    or str((region.get("component") or {}).get("title") or "").strip()
+                    or region_id
+                )
+                return f"「{label}」卡片"
+        return "「要新增的卡片」"
 
     @staticmethod
     def _describe_rule_edit(
@@ -4685,7 +6287,9 @@ class AgentService:
                 reportDefinitionDraft=result.draftAfterEdit,
                 changeSet=result.changeSet,
             ),
-            questions=self._editing_confirm_questions(),
+            # 接受成功后不再挂「同意 / 修改 / 重新开始」菜单
+            # （20261123 重构 05 §1：统一编辑状态，聊天直接可用）。
+            questions=[],
             uiActions=["template_edit_applied"],
             debug=debug,
         )

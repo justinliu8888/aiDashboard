@@ -339,6 +339,145 @@ TABLE_COLUMN_EDIT_VOCABULARY = (
     "分页",
 )
 
+#: **第三批**（条件样式 / 条件显示 / 空态 / 失败 / 窗口与质量）的说法 ——
+#: 这些句子一律**整句让路给模型支路**（能力格式）。
+#:
+#: 规则层一个都表达不了：它没有「条件」「优先级」「显不显示」「无数据」
+#: 「失败」这些概念，认不出来时只会把整句当成**新指标名**抄进去。
+#:
+#: 实测（第三批说明书第 8 步）：「在「设备耗电明细」中再加一条「极高耗电」
+#: 规则：耗电量大于550kWh时，耗电量单元格文字设为紫色；优先级20。把已有
+#: 「高耗电」规则优先级设为10。」被「再加 → 追加指标」接走，产出
+#: 「追加 3 个指标：极高耗电、耗电量单元格文字设为紫色、高耗电」——
+#: **一条样式规则变成了两列数据**，规则层把整句切成了三个指标名。
+#:
+#: 同样的坑还有第 10 步：「删除「极高耗电」规则」会被「删除 → 删指标」
+#: 接走，删掉一个不存在的指标。
+#:
+#: 这里用**词**而不是句式判断：只要句子里出现下面这些概念词，就说明用户
+#: 谈的是第三批的能力，规则层别碰。
+CAPABILITY_ONLY_VOCABULARY_BATCH3 = (
+    # 条件样式
+    "条件样式",
+    "样式规则",
+    "规则命名",
+    "规则名",
+    "优先级",
+    "阈值",
+    "命中",
+    "标红",
+    "变色",
+    "高亮",
+    # 条件显示
+    "条件显示",
+    "显不显示",
+    "始终显示",
+    "才显示",
+    # 空态 / 失败
+    "无数据",
+    "空结果",
+    "空态",
+    "占位",
+    "失败时",
+    "失败策略",
+    "部分完成",
+    # 窗口与质量
+    "窗口标签",
+    "质量标识",
+    "数据质量",
+    "覆盖率",
+    "新鲜度",
+    # 「规则」这个词本身：用户说「已有规则X」「删除X规则」「恢复X规则」
+    # 说的都是**条件样式规则**，不是指标、不是列、不是卡片。
+    "规则",
+)
+
+#: **第七批**：扩展组件（地图 / 甘特 / 关系图 / 插件）专属编辑的说法 ——
+#: 这些句子一律**整句让路给模型支路**（能力格式）。
+#:
+#: 规则层表达不了它们：地图色阶、甘特任务名模板、关系图形式切换、
+#: 插件受控配置都是**组件专属属性**，不是区域级排版 / 格式。实测
+#: 「数值色阶设为浅蓝到深蓝五档」被规则层接走后，模型给出的
+#: ``SET_MAP_STYLE`` 落进展示操作白名单被拒（「还不支持这个展示操作」）。
+BATCH7_EXTENDED_COMPONENT_VOCABULARY = (
+    # 地图（SET_MAP_STYLE）
+    "色阶",
+    "数值颜色",
+    "数值色阶",
+    "从浅蓝到深蓝",
+    "浅蓝",
+    "深蓝",
+    "分区着色",
+    # 甘特（SET_GANTT_TASK_DISPLAY）
+    "任务名",
+    "任务显示名",
+    "任务显示名称",
+    # 关系图（SET_DIAGRAM_FORM）
+    "拓扑图",
+    "流程图形式",
+    "过程图形式",
+    "有向分层",
+    "拓扑布局",
+    # 插件（SET_PLUGIN_CONFIG）
+    "插件配置",
+    "插件标识",
+    "插件版本",
+    "插件自身",
+    # 交互（SET_INTERACTION，第七批 G06）：「点击」类说法是**交互动作**，
+    # 不是排序 / 图型切换 —— 规则层把它们接走会产出无关候选
+    # （实测「设置点击交互…FILTER_PARAMETER」被规则层改成「排序从大到小」）。
+    "点击交互",
+    "点击动作",
+    "点击筛选",
+    "点击设备",
+    "钻取",
+    "注册链接",
+    "FILTER_PARAMETER",
+    "DRILL_DOWN",
+    "REGISTERED_LINK",
+    "SET_INTERACTION",
+)
+
+#: 第五批的**层级词**（P02 对象范围 / P03 窗口 / P04 粒度 / P07 过滤层）。
+#:
+#: 规则层认的「时间窗 / 粒度 / 过滤」全是**区域级**的老口径：
+#: 它没有「报表默认」这个层级，也不知道过滤分三层
+#: （原始数据过滤 / 计算结果过滤 / 展示过滤）。所以这些句子一律交给
+#: 能力层（模型支路）：``SET_SCOPE`` / ``SET_TIME_WINDOW`` / ``SET_GRAIN``
+#: / ``SET_FILTER``。
+#:
+#: 判据只用**第五批自己的概念名** —— 前三批的测试语料里一次都没出现过，
+#: 所以不会抢走前几批规则层已经能表达的请求。
+BATCH5_LAYER_VOCABULARY = (
+    # 三层过滤的名字（第五批才有的概念）
+    "原始数据过滤",
+    "计算结果过滤",
+    "展示过滤",
+    # 报表默认层级（区域级的老规则表达不了）
+    "报表默认",
+    "报表的默认",
+    "默认统计窗口",
+    "默认粒度",
+    "默认对象范围",
+    # 比较周期的第五批说法
+    "去年同期",
+    "前一个等长窗口",
+    "自然日历边界",
+    "同一对象集合",
+)
+
+#: 重复区**组内**的说法（第四批 REPEATER）。
+#:
+#: 「每组 / 组内」说的是**重复区的一组之内**，与「分组（容器）」不是一回事：
+#: 「把前两张卡片组成一组并排显示」说的是**容器**的排布（规则层认得），
+#: 「每组内部横向排列」说的是**重复区组内**的排布（规则层认不出来）。
+REPEATER_SCOPE_WORDS = ("每组", "组内", "每一组", "每个分组")
+
+#: 组内**排列**的说法（第四批 REPEATER 的 arrangement）。
+REPEATER_ARRANGEMENT_WORDS = (
+    "横向排列", "左右并排", "并排", "横排", "左右摆放", "上下叠放",
+)
+
 #: 「把 A 换成 B」里的**替换动词**。
 #:
 #: 「不要 X，改成 Y」这句话里既有否定词（DELETE_WORDS）又有替换动词 ——
@@ -608,6 +747,73 @@ class _ClauseAction:
 
 
 # ---------- 工具 ----------
+
+def _looks_like_sentence(value: Any) -> bool:
+    """这个「名字」其实是一整句话吗？
+
+    卡片标题**不该**带句读，也不该长到一整句。规则层从一整句里截出来的
+    片段（「的原始数据过滤。给「设备耗电明细」增加计算结果过滤，……」）
+    看着像名字，用起来是垃圾 —— 草稿里会多出一张标题是半句话的卡片。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if any(mark in text for mark in ("。", "！", "？", "；", "，", "、", "「", "」", "\n")):
+        return True
+    return len(text) > 24
+
+
+#: 「卡片名 + 紧跟一个改动动词」—— 只有这样的引号名才是**要改的那张卡片**。
+#:
+#: 「把「重点设备」的指标换成「总耗电」」里，「总耗电」是**新值**（它是指标
+#: 名，碰巧和一张卡片同名），不是第二张要改的卡片；「；「口径摘要」同步说明
+#: 来源」里，「口径摘要」后面紧跟改动动词 —— 它才是第二张要改的卡片。
+_REGION_CHANGE_TARGET = re.compile(
+    r"[「『](?P<name>[^」』]{1,40})[」』]\s*(?:的\s*)?(?:也|再|并)?\s*"
+    r"(?:改为|改成|换成|同步|说明|更新|设为|设置|加|删除|移除|清空|调整|改)"
+)
+
+
+def _mentions_multiple_regions(
+    text: str,
+    definition: ReportDefinitionDraft,
+    target_region: dict[str, Any] | None = None,
+) -> bool:
+    """这句话要改的**卡片**是不是不止一张？
+
+    规则层一次只做一个改动 —— 句子里点了第二张卡片，那部分要求会被静默
+    丢掉（第五批主链第 12 步实测：「口径摘要」要同步改，却没改）。
+    所以这种句子整句交给模型支路，由能力层按操作清单表达。
+
+    判据：句子里出现**两个以上**「卡片名 + 改动动词」的组合，外加这次
+    点名的目标卡片。名字必须**真的对上一张卡片**（按卡片标题 / 组件标题
+    精确匹配）——「A-4 机架」这种设备名、「总耗电」这种指标名都不算
+    （它们后面跟的是新值，不是改动动词）。
+    """
+    labels: set[str] = set()
+    for region in getattr(definition, "regions", None) or []:
+        component = region.get("component") if isinstance(region, dict) else {}
+        component = component if isinstance(component, dict) else {}
+        for value in (
+            region.get("name") if isinstance(region, dict) else None,
+            component.get("title"),
+        ):
+            name = str(value or "").strip()
+            if name:
+                labels.add(name)
+    if not labels:
+        return False
+    hits = {
+        str(match.group("name") or "").strip()
+        for match in _REGION_CHANGE_TARGET.finditer(text or "")
+    }
+    # 目标卡片本身也算一次（「把「重点设备」的设备耗电改成……」）。
+    if isinstance(target_region, dict):
+        target_label = _region_label(target_region).strip()
+        if target_label and target_label in (text or ""):
+            hits.add(target_label)
+    return len(hits & labels) >= 2
+
 
 def _normalize_text(text: str) -> str:
     text = (text or "").lower()
@@ -1506,13 +1712,20 @@ class TemplateEditEngine:
             and target_region is not None
         ):
             new_id = f"region_copy_{len(definition.regions or []) + 1}_{target_region.get('id')}"
+            copy_params: dict[str, Any] = {
+                "regionId": str(target_region.get("id")),
+                "newRegionId": new_id,
+            }
+            # **新名字**：用户说「复制 X，新区域命名为『Y』」时，Y 必须落到
+            # ``newName`` —— 不带就沿用原名，用户要的那个名字不会生效
+            # （第四批主链第 11 步实证：复制件没有名字）。
+            new_name = self._extract_copy_new_name(text)
+            if new_name:
+                copy_params["newName"] = new_name
             operations.append(
                 {
                     "op": "COPY_REGION",
-                    "params": {
-                        "regionId": str(target_region.get("id")),
-                        "newRegionId": new_id,
-                    },
+                    "params": copy_params,
                 }
             )
             return operations
@@ -2621,6 +2834,24 @@ class TemplateEditEngine:
                 return name
         return "分组"
 
+    def _extract_copy_new_name(self, text: str) -> str:
+        """「复制 X，新区域命名为『Y』」→ Y；没起名返回空串。
+
+        **只认「给复制件起名」的说法**：句子里出现「命名为 / 叫做 / 叫作 /
+        名字叫 / 新名字 / 标题为」，后面跟着一个名字。
+
+        认不到就返回空串 —— 复制件沿用原名（与旧行为一致）。
+        """
+        pattern = re.compile(
+            r"(?:新(?:区域|卡片|副本)?\s*)?"
+            r"(?:命名为|叫做|叫作|名字叫|新名字(?:是|为)?|标题为)\s*"
+            r"[「『\"“']?\s*([^」』\"”，,。；;、]{1,30})"
+        )
+        match = pattern.search(text or "")
+        if not match:
+            return ""
+        return match.group(1).strip()
+
     def _next_group_id(self, definition: ReportDefinitionDraft) -> str:
         """新分组的 id：不能和现有的撞。"""
         from app.services.report_presentation_service import find_region
@@ -3108,6 +3339,115 @@ class TemplateEditEngine:
                 confidence=0.9,
             )
 
+        # ===== 0.1 一次改**不止一张卡片** → 交给能力层 =====
+        #
+        # 规则层一次只做**一个**改动：它挑一个目标卡片，把整句当成对这张
+        # 卡片的一次修改，**另一张卡片的要求被静默丢掉**。
+        #
+        # 实测（第五批主链第 12 步，run5）：「把「重点设备」的设备耗电改成
+        # 已有目录中的告警数，列名改为「告警数」，保留设备名称列和当前
+        # 对象范围；「口径摘要」同步说明来源、指标和已有计算口径」——
+        # 规则层的「更换指标」接走了整句：指标换了、列名换了，
+        # **「口径摘要」一个字都没改**。
+        #
+        # 判据：句子里点名的**卡片**不止一张。名字必须**真的对上一张卡片**
+        # （按卡片标题 / 组件标题精确匹配）——「A-4 机架」这种设备名不算。
+        if _mentions_multiple_regions(text, definition, target_region):
+            plan.intent = EditIntent.UNKNOWN
+            plan.confidence = 0.0
+            plan.needsClarification = False
+            plan.clarificationQuestion = ""
+            return plan
+
+        # ===== 0. 第三批能力（条件样式 / 条件显示 / 空态 / 失败 / 窗口质量）=====
+        #
+        # 规则层**一条都表达不了**：它没有「条件」「优先级」「显不显示」
+        # 「无数据」「失败」这些概念，认不出来时只会把整句当成**新指标名**
+        # 抄进去，或当成「删一个叫 X 的指标」。
+        #
+        # 实测（第三批说明书第 8 步）：「再加一条「极高耗电」规则……优先级20」
+        # 被「再加 → 追加指标」接走，产出「追加 3 个指标：极高耗电、耗电量
+        # 单元格文字设为紫色、高耗电」—— 一条样式规则变成了两列数据。
+        #
+        # 所以这里**整句让路**给模型支路（能力格式）：
+        # ``SET_CONDITIONAL_STYLE`` / ``SET_VISIBILITY`` / ``SET_RENDER_POLICY``
+        # / ``SET_DATA_QUALITY_FIELDS``。
+        #
+        # 放在**所有规则之前**：删除规则、指标追加规则都在后面 —— 放在它们
+        # 后面就来不及了（「删除「极高耗电」规则」会被删指标规则接走）。
+        if any(word in text for word in CAPABILITY_ONLY_VOCABULARY_BATCH3):
+            plan.intent = EditIntent.UNKNOWN
+            plan.confidence = 0.0
+            plan.needsClarification = False
+            plan.clarificationQuestion = ""
+            return plan
+
+        # ===== 0.15 第七批：扩展组件的专属编辑 → 交给能力层 =====
+        #
+        # 地图色阶 / 甘特任务名 / 关系图形式 / 插件配置都是扩展组件的
+        # **专属属性**：规则层（SET_STYLE / SET_FORMAT 那套区域级展示）
+        # 表达不了 —— 实测「数值色阶设为五档」被规则层接走，产出的
+        # SET_MAP_STYLE 进了展示操作白名单被拒（还不支持这个展示操作）。
+        # 这些句子一律整句让路给模型支路（能力格式：
+        # SET_MAP_STYLE / SET_GANTT_TASK_DISPLAY / SET_DIAGRAM_FORM /
+        # SET_PLUGIN_CONFIG）。
+        if any(word in text for word in BATCH7_EXTENDED_COMPONENT_VOCABULARY):
+            plan.intent = EditIntent.UNKNOWN
+            plan.confidence = 0.0
+            plan.needsClarification = False
+            plan.clarificationQuestion = ""
+            return plan
+
+        # ===== 0.2 第五批：统计口径层级与**过滤层** → 交给能力层 =====
+        #
+        # 规则层认的「时间窗 / 粒度 / 过滤」都是**区域级**的老口径：
+        # 它不知道「报表默认」这个层级，也不知道过滤分三层
+        # （原始数据过滤 / 计算结果过滤 / 展示过滤）。
+        #
+        # 实测（第五批主链第 9、13 步，run5）：
+        #   - 「把报表默认统计窗口改为最近 3 个完整自然日，默认粒度改为日」
+        #     被规则层的**粒度规则**接走 —— 它把「耗电趋势」当成目标，
+        #     改的是**某张卡片**的编译粒度，报表默认窗口**一个字都没变**；
+        #   - 「清除刚才报表默认新增的原始数据过滤。给「设备耗电明细」
+        #     增加计算结果过滤……」被「增加」接走 → **新增了一张卡片**
+        #     （标题是一整句话），过滤条件没落到草稿里。
+        #
+        # 所以这里**整句让路**给模型支路（能力格式）：
+        # ``SET_TIME_WINDOW`` / ``SET_GRAIN`` / ``SET_SCOPE`` / ``SET_FILTER``。
+        #
+        # 判据只用**第五批自己的概念名**（前三批的测试语料里一次都没出现
+        # 过），所以不会抢走前几批规则层已经能表达的请求。
+        if any(word in text for word in BATCH5_LAYER_VOCABULARY):
+            plan.intent = EditIntent.UNKNOWN
+            plan.confidence = 0.0
+            plan.needsClarification = False
+            plan.clarificationQuestion = ""
+            return plan
+
+        # ===== 0.5 第四批：重复区**组内排列** → 交给能力层 =====
+        #
+        # 规则层没有「组内排列」这个概念（它只有**容器分组**的排列）：
+        # 认不出来时，它会把整句当成**更换指标** —— 第四批主链第 7 步
+        # 实测：「把「逐设备概览」每组内部改成横向排列，设备名称在左、
+        # 耗电量指标卡在右」被当成「更换指标」，候选卡写着「更换指标」，
+        # 用户点了「接受修改」**报表一个字都没变**（组内还是上下叠放）。
+        #
+        # 所以这里**整句让路**给模型支路（能力格式）：由 ``SET_REPEATER``
+        # 的 ``arrangement`` 承载组内排列。
+        #
+        # 判据是**两个词都出现**：说到「每组 / 组内」+ 说到「并排 / 横排」。
+        # 只说「并排」不说组内的是**容器分组**的排布（「把前两张卡片组成
+        # 一组并排显示」），那条规则层认得全，不该被这里抢走。
+        if (
+            any(word in text for word in REPEATER_SCOPE_WORDS)
+            and any(word in text for word in REPEATER_ARRANGEMENT_WORDS)
+        ):
+            plan.intent = EditIntent.UNKNOWN
+            plan.confidence = 0.0
+            plan.needsClarification = False
+            plan.clarificationQuestion = ""
+            return plan
+
         # ===== 0. 指标组（多指标组）→ 交给能力层 =====
         #
         # 「多指标组 / 指标组 / 组内排列」是**能力层**的概念
@@ -3262,8 +3602,10 @@ class TemplateEditEngine:
         # 规则层同样表达不了 —— 它表达的是**整块卡片**的展示。
         # 这一组词也整句让路，落到模型支路的 ``SET_TABLE_COLUMNS`` /
         # ``SET_TABLE_DISPLAY``。
-        if any(word in clean_text for word in CAPABILITY_ONLY_VOCABULARY) or (
-            self._is_column_level_table_edit(clean_text)
+        if (
+            any(word in clean_text for word in CAPABILITY_ONLY_VOCABULARY)
+            or any(word in clean_text for word in BATCH7_EXTENDED_COMPONENT_VOCABULARY)
+            or (self._is_column_level_table_edit(clean_text))
         ):
             plan.intent = EditIntent.UNKNOWN
             plan.confidence = 0.0
@@ -3354,6 +3696,22 @@ class TemplateEditEngine:
                 else self._extract_add_title(text)
                 or (metrics[metric_ref]["label"] if metric_ref else "")
             )
+            # **标题不能是一整句话**。
+            #
+            # 实测（第五批主链第 13 步，run5）：「清除刚才报表默认新增的
+            # 原始数据过滤。给「设备耗电明细」增加计算结果过滤，只保留已有
+            # 结果中耗电量大于 1500 的记录……」被「增加」接走，标题取到
+            # 「的原始数据过滤。给「设备耗电明细」增加计算结果过滤，……」
+            # —— 一**整句**当成了卡片标题，草稿里多出一张垃圾卡片。
+            #
+            # 标题里带句读或太长，说明规则层把**句子**当成了名字：
+            # 这时候不猜，整句交给模型支路去理解用户到底要加什么。
+            if _looks_like_sentence(section_title):
+                plan.intent = EditIntent.UNKNOWN
+                plan.confidence = 0.0
+                plan.needsClarification = False
+                plan.clarificationQuestion = ""
+                return plan
             plan.operation = EditOperation(
                 sectionTitle=section_title,
                 metricRef=metric_ref,
@@ -5551,7 +5909,16 @@ class TemplateEditEngine:
         before_title = _region_label(target)
         target["name"] = new_title
         if isinstance(target.get("component"), dict):
-            target["component"]["title"] = new_title
+            component = target["component"]
+            component["title"] = new_title
+            # 扩展组件（地图 / 甘特 / 关系图 / 插件）还有各自的**显示标题字段**
+            # （例如地图的 ``mapTitle``）—— 只改 ``title`` 的话，画面上的标题
+            # 纹丝不动。哪个标题字段原来的值就是旧标题，就跟着一起改。
+            for key in list(component.keys()):
+                if not key.endswith("Title") or key == "title":
+                    continue
+                if str(component.get(key) or "") == str(before_title):
+                    component[key] = new_title
         change_set = ChangeSet(
             baseDefinitionRevision=base_revision,
             changed=[

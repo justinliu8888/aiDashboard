@@ -115,6 +115,22 @@ class Settings:
     llm_context_router_timeout: int = _env_int(
         "LLM_CONTEXT_ROUTER_TIMEOUT", "VOLC_CONTEXT_ROUTER_TIMEOUT", default=30
     )
+    # ReAct 智能体（AgentScope）的模型上下文尺寸。
+    #
+    # **这里必须按模型真实能力填**：AgentScope 的 OpenAI 兼容模型默认
+    # ``context_size=128000``，压缩阈值取它的 0.8 倍 = 102400 tokens。
+    # MiniMax M3 真实支持 1,000,000 tokens（官方保底 512,000），
+    # 按 128k 声明等于**提前 5～10 倍触发上下文压缩**。
+    #
+    # 后果不是「慢」，而是**坏**：压缩发生在每一圈 ReAct 迭代里，
+    # 刚拿到的「提交成功」工具结果被摘要抹掉，模型于是反复重提同一份
+    # 方案，直到预算耗尽（实测：同一份 SET_PAGE_LAYOUT 提交 7 次以上）。
+    # AgentScope 自带的 MiniMax 模型默认就是 1_000_000，这里跟它对齐。
+    llm_context_size: int = _env_int("LLM_CONTEXT_SIZE", default=1_000_000)
+    # ReAct 单轮模型调用时限。上游挂死时必须有上限：否则 SSE 永远不收尾，
+    # 前端一直停在「AI 思考中」，草稿与重试入口都拿不到。
+    # 口径与「模型单轮 180 秒」一致。
+    llm_agent_timeout: int = _env_int("LLM_AGENT_TIMEOUT", default=180)
 
     # 可靠性
     llm_repair_retries: int = int(os.getenv("LLM_REPAIR_RETRIES", "1"))
@@ -156,15 +172,16 @@ class Settings:
     react_max_iters: int = int(os.getenv("REACT_MAX_ITERS", "6"))
     #: **编辑预算的唯一来源**（新旧编辑共用，契约 0003 §4）。
     #:
-    #: 默认 **8** 圈：新的报表编辑要求与同一事项的后续调整用同一个上限，
-    #: **不再**因为「没有 editItem / 没有旧候选」退回 4 圈。
-    #:
+    #: 默认 **12** 圈（20261123 重构 04工具.md）：能力树展开（分组 → 叶子
+    # → 可能多分支）+ 试做失败后的修正都要圈数；旧值 8 在「跨分支修改
+    # 一次试做失败再修正」的场景下不够用。新编辑要求与同一事项的后续
+    #: 调整用同一个上限，**不再**因为「没有 editItem / 没有旧候选」退圈。
     #: 旧名 ``REACT_MAX_ITERS_EDIT_CAPABILITY`` 只作**兼容回退**
     #: （新名没设时才读它）；真正生效的始终只有这一个值。
     react_max_iters_edit: int = int(
         os.getenv("REACT_MAX_ITERS_EDIT")
         or os.getenv("REACT_MAX_ITERS_EDIT_CAPABILITY")
-        or "8"
+        or "16"
     )
     react_max_iters_fix: int = int(os.getenv("REACT_MAX_ITERS_FIX", "5"))
     react_structured_output_grace_iters: int = int(
@@ -266,7 +283,8 @@ class Settings:
             "REACT_MAX_ITERS_EDIT",
             # 旧名：兼容回退（新名没设时才读它）。
             "REACT_MAX_ITERS_EDIT_CAPABILITY",
-            default=8,
+            # 20261123 重构：能力树展开 + 试做修正都要圈数（与类属性同源）。
+            default=16,
         )
         self.edit_trace_enabled = os.getenv(
             "AI_EDIT_TRACE_ENABLED", "true"

@@ -349,15 +349,19 @@ def test_placeholder_reason_fallback_uses_the_settled_wording() -> None:
 
 
 def _week_grain_definition() -> dict[str, Any]:
-    """一份「按周统计」的定义 —— 造数器不支持按周 → 明确失败。"""
+    """一份「按世纪统计」的定义 —— 造数器不支持这个粒度 → 明确失败。
+
+    （第七批起按周 / 按月都支持了；要触发「粒度造不出来」的失败路径，
+    用一个契约取值域之外的粒度。）
+    """
     definition = _mixed_definition()
     definition["defaults"] = {
         **(definition.get("defaults") or {}),
-        "grain": {"unit": "WEEK"},
+        "grain": {"unit": "CENTURY"},
     }
     for region in definition.get("regions") or []:
         context = dict(region.get("context") or {})
-        context["grain"] = {"mode": "REPLACE", "value": {"unit": "WEEK"}}
+        context["grain"] = {"mode": "REPLACE", "value": {"unit": "CENTURY"}}
         region["context"] = context
     return definition
 
@@ -365,13 +369,13 @@ def _week_grain_definition() -> dict[str, Any]:
 def test_session_restore_surfaces_the_simulated_data_failure(client) -> None:
     """模拟载荷生成失败：恢复响应带着**失败原因**，且**没有载荷**。
 
-    用户要「按周统计」但按周不被支持 → 那一轮失败并给了人话提示；
+    用户要一个不受支持的统计粒度 → 那一轮失败并给了人话提示；
     刷新页面后右侧不能是一片空白，原因要**看得见**。
     """
     session_service.repository.upsert_session(
         session_id="sess_grain_broken",
         state="READY",
-        title="按周统计",
+        title="按世纪统计",
         snapshot={"definition": _week_grain_definition()},
     )
 
@@ -384,13 +388,14 @@ def test_session_restore_surfaces_the_simulated_data_failure(client) -> None:
 
     error = snapshot.get("error") or {}
     assert error, "恢复响应里没有失败原因"
-    assert error.get("code") == "UNRESOLVED_GRAIN", error
+    # 恢复链路把造数失败包成 REPORT_PREVIEW_PAYLOAD_FAILED（原因在 message 里）。
+    assert error.get("code") == "REPORT_PREVIEW_PAYLOAD_FAILED", error
     message = str(error.get("message") or "")
     assert message, "失败原因没有可读的消息"
     # 人话：说清楚是什么粒度不通、为什么、改成什么（不是只丢一个错误码）。
     assert message != error["code"], message
     assert "粒度" in message, message
-    assert "WEEK" in message, message
+    assert "CENTURY" in message, message
 
 
 def test_session_restore_still_returns_the_payload_for_a_healthy_session(client) -> None:

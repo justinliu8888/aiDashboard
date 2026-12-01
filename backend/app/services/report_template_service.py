@@ -39,7 +39,11 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from app.schemas.report_plan import COMPONENT_TYPE_VALUES, PlanContractError
+from app.schemas.report_plan import (
+    COMPONENT_TYPE_VALUES,
+    NON_METRIC_COMPONENT_TYPES,
+    PlanContractError,
+)
 from app.schemas.template_design import (
     RegionDataStatus,
     TemplateColumn,
@@ -378,6 +382,26 @@ def _candidate_refs(intent: str) -> list[str]:
     return refs
 
 
+def match_metric_intent(intent: str) -> str | None:
+    """把一句指标意图落到**已登记**指标引用上（两层匹配，取第一个）。
+
+    1. 指标目录自己的别名（``match_metric_by_alias``）；
+    2. 目录别名之外的**常见措辞**（``_INTENT_PATTERNS``）。
+
+    方案侧（``report_template_service`` 内部）与**定义侧**
+    （``template_definition_service``）共用这一份 —— 两处各写一份必然漂移。
+    实测漂移过一次（run10）：模型把总览卡的指标写成「耗电量」，
+    定义侧只认目录别名 → 卡片绑到目录外通用指标（``metric.generic.*``），
+    **卡片值与明细表合计对不上**（4944.0 vs 5064.2）；方案侧认得
+    「耗电量」，两边对同一句话给出不同答案。
+
+    **命中不等于识别成功**：命中的引用还得过
+    ``intent_names_registered_metric`` 那道口径判定（调用方负责）。
+    """
+    refs = _candidate_refs(intent)
+    return refs[0] if refs else None
+
+
 def _match_metric(intents: list[str]) -> tuple[str | None, dict[str, Any] | None, str | None]:
     """按区域里的指标意图匹配指标口径。
 
@@ -565,8 +589,19 @@ def _normalize_columns(
 
 
 def _text_payload(section: Mapping[str, Any], room_name: str) -> dict[str, Any]:
-    """文字块：本来就是说明文字，没有数值。"""
-    content = str(section.get("description") or section.get("title") or "")
+    """文字块：本来就是说明文字，没有数值。
+
+    正文按 ``description`` 取（提示词里的正式键）；``text`` / ``body``
+    也认 —— 模型常写这两个，等价处理，用户的话不会被悄悄换成板块标题。
+    """
+    content = ""
+    for key in ("description", "text", "body", "content"):
+        value = section.get(key)
+        if isinstance(value, str) and value.strip():
+            content = value.strip()
+            break
+    if not content:
+        content = str(section.get("title") or "")
     return {"rendered": content, "template": content}
 
 
@@ -611,6 +646,30 @@ def _build_region(
         for item in (section.get("metricIntents") or [])
         if str(item).strip()
     ]
+    # 方案声明的定稿栏目：顺序与 id/label/fieldRef 原样带下来，
+    # 转换层不按标题猜列、不替换列顺序。
+    columns = _normalize_columns(section, section_id=section_id)
+    # 第四批的新组件（图片 / 图例 / 分隔线 / 留白 / 重复区 / 时间线 / 矩阵 /
+    # 透视表）：消费的是**已有结构化结果里的字段**，不是指标目录里的口径 ——
+    # 不强制指标意图，绑定由 ``report_component_builder`` 按登记处定稿。
+    if component_type in NON_METRIC_COMPONENT_TYPES:
+        return TemplateRegion(
+            id=f"region_{index + 1}",
+            sectionId=section_id,
+            title=title,
+            componentType=component_type,
+            metricIntents=intents,
+            metricRefs=[],
+            columns=columns,
+            # 这块**绑的是已登记的结构化结果**，不是指标口径。
+            dataStatus=RegionDataStatus.BOUND.value,
+            data={
+                "bindingStatus": "pending_execution",
+                "pendingReason": pending_reason(source_mode),
+            },
+            dataSource=DATA_SOURCE,
+            dataSourceLabel=DATA_SOURCE_LABEL,
+        )
     # 取数板块必须有指标意图；纯说明板块（text）不强制 —— 它本来就没有指标。
     if component_type != "text" and not intents:
         raise PlanContractError(
@@ -618,9 +677,6 @@ def _build_region(
             f"必须声明至少一条指标意图（metricIntents）。",
             section_id=section_id, section_title=title, section_index=index,
         )
-    # 方案声明的定稿栏目：顺序与 id/label/fieldRef 原样带下来，
-    # 转换层不按标题猜列、不替换列顺序。
-    columns = _normalize_columns(section, section_id=section_id)
 
     def placeholder(
         reason: str,

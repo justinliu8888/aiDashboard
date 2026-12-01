@@ -356,9 +356,11 @@ def test_field_names_line_up_across_the_whole_chain(seam_chain):
     }
     assert definition["regions"] and all(r["id"] for r in definition["regions"])
 
-    # 载荷环节：顶层与预览上下文
+    # 载荷环节：顶层与预览上下文（八个身份字段必在；第七批起另有回填的
+    # 「实际生效口径」键 —— grain / grainStep / grainAlignment / windowType /
+    # eventAnchor / eventAnchorSource，所以这里是超集断言）。
     assert set(payload) >= {"previewContext", "regions"}
-    assert set(payload["previewContext"]) == {
+    assert set(payload["previewContext"]) >= {
         "definitionId",
         "definitionVersion",
         "timezone",

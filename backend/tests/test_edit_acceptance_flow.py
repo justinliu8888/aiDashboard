@@ -66,18 +66,11 @@ def test_readonly_question_answers_without_pending_plan(post_chat, definition):
     assert response["domainObjects"]["changeSet"] is None
     assert response["domainObjects"]["reportDefinitionDraft"]["metadata"]["revision"] == 0
     assert "不支持分钟粒度" in response["reply"]
-    # 第二批新契约：只读作答后保留草稿级合法菜单（同意/修改/重新开始），
-    # 但不弹编辑表单，也不产生候选计划或变更。
-    assert len(response["questions"]) == 1
-    assert response["questions"][0]["id"] == "template_edit_confirm"
-    assert response["questions"][0]["selectionOnly"] is True
-    assert [o["value"] for o in response["questions"][0]["options"]] == ["同意", "修改", "重新开始"]
-
-    # 只读提问不推进到编辑流程：持久化的仍是草稿级合法菜单。
+    # 20261123 重构：统一编辑状态 —— 只读作答不再挂「同意/修改/重新开始」
+    # 菜单锁，聊天框直接可用；不弹编辑表单、不产生候选计划或变更。
+    assert response["questions"] == []
     stored = session_service.load_pending_choice("conv_test")
-    assert stored is not None
-    assert stored["question"]["id"] == "template_edit_confirm"
-    assert [o["value"] for o in stored["question"]["options"]] == ["同意", "修改", "重新开始"]
+    assert stored is None
     assert definition.metadata["revision"] == 0
 
 
@@ -88,12 +81,9 @@ def test_readonly_question_without_target_does_not_turn_into_edit(post_chat, def
         snapshots=_snap(definition),
     ).json()
     assert "请指出" in response["reply"]
-    # 第二批新契约：只读作答后保留草稿级合法菜单（同意/修改/重新开始），
-    # 但不弹编辑表单，也不产生候选计划或变更。
-    assert len(response["questions"]) == 1
-    assert response["questions"][0]["id"] == "template_edit_confirm"
-    assert response["questions"][0]["selectionOnly"] is True
-    assert [o["value"] for o in response["questions"][0]["options"]] == ["同意", "修改", "重新开始"]
+    # 20261123 重构：只读作答不挂下一步菜单锁（统一编辑状态），
+    # 不弹编辑表单，也不产生候选计划或变更。
+    assert response["questions"] == []
 
     assert response["domainObjects"]["pendingEditPlan"] is None
     assert session_service.load_pending_plan("conv_test") is None
@@ -146,20 +136,13 @@ def test_readonly_visualization_question_only_answers(post_chat, definition):
         snapshots=_snap(definition),
     ).json()
     assert "柱状图" in response["reply"]
-    # 第二批新契约：只读作答后保留草稿级合法菜单（同意/修改/重新开始），
-    # 但不弹编辑表单，也不产生候选计划或变更。
-    assert len(response["questions"]) == 1
-    assert response["questions"][0]["id"] == "template_edit_confirm"
-    assert response["questions"][0]["selectionOnly"] is True
-    assert [o["value"] for o in response["questions"][0]["options"]] == ["同意", "修改", "重新开始"]
-
+    # 20261123 重构：只读作答不挂下一步菜单锁（统一编辑状态），
+    # 不弹编辑表单，也不产生候选计划或变更。
+    assert response["questions"] == []
     assert response["domainObjects"]["pendingEditPlan"] is None
     assert response["domainObjects"]["changeSet"] is None
-    # 只读提问不推进到编辑流程：持久化的仍是草稿级合法菜单。
     stored = session_service.load_pending_choice("conv_test")
-    assert stored is not None
-    assert stored["question"]["id"] == "template_edit_confirm"
-    assert [o["value"] for o in stored["question"]["options"]] == ["同意", "修改", "重新开始"]
+    assert stored is None
 
 
 def test_grain_name_does_not_override_followup_choice(post_chat, definition):
@@ -168,7 +151,10 @@ def test_grain_name_does_not_override_followup_choice(post_chat, definition):
         state="USER_EDITING_TEMPLATE",
         snapshots=_snap(definition),
     ).json()
-    assert response["domainObjects"]["pendingEditPlan"]["operations"][0]["operation"]["grain"]["unit"] == "DAY"
+    grain_step = response["domainObjects"]["pendingEditPlan"]["operations"][0]
+    # 20261123 重构：统一 operations 格式（op + target + params）。
+    assert grain_step["op"] == "SET_GRAIN"
+    assert grain_step["params"]["unit"] == "DAY"
 
 
 # ---------- Q11：候选 -> 接受 -> 落草稿 ----------
@@ -346,6 +332,9 @@ def test_stale_plan_is_blocked_after_draft_changed(post_chat, definition):
     ref = _enter_edit_step(
         post_chat, accepted["domainObjects"]["reportDefinitionDraft"],
     )
+    from app.services.draft_workspace import draft_workspace as _dw
+
+    ws_state_before = _dw.load_draft(session_service.load_draft_id("conv_test"))
     candidate = post_chat(
         "把设备耗电排名改成柱状图",
         state="USER_EDITING_TEMPLATE",
@@ -355,16 +344,38 @@ def test_stale_plan_is_blocked_after_draft_changed(post_chat, definition):
         **ref,
     ).json()
     assert candidate["domainObjects"]["pendingEditPlan"] is not None
-    # 拿旧草稿（revision 0）去接受，版本对不上，必须被拦住。
+    # **另一窗口提交了新版本**（验收 R01 场景）：直接用工作区接口把草稿
+    # 推进到 rev3（内容变化：改描述）。候选 2 绑定的是 rev2 内容，
+    # 指纹对不上 → 接受被拒（STALE_EDIT_PLAN），rev2 内容保留。
+    from app.services.draft_workspace import draft_workspace
+
+    bumped = dict(accepted["domainObjects"]["reportDefinitionDraft"])
+    bumped["description"] = "别的窗口改过的说明"
+    bumped.setdefault("metadata", {})["description"] = "别的窗口改过的说明"
+    draft_workspace.commit_edit(
+        ws_state_before.draftId,
+        definition=bumped,
+        expected_revision=2,
+        label="another_window",
+    )
     stale = post_chat(
         "接受修改",
         state="USER_EDITING_TEMPLATE",
-        snapshots=_snap(definition),
+        snapshots={
+            "reportDefinition": accepted["domainObjects"]["reportDefinitionDraft"]
+        },
+        **ref,
     ).json()
 
+    assert stale.get("error") is not None
     assert stale["error"]["code"] == "STALE_EDIT_PLAN"
+    # rev2 内容保留（描述没被旧候选的执行覆盖）。
+    after = draft_workspace.load_raw_definition(ws_state_before.draftId)
+    assert (
+        after.get("description") == "别的窗口改过的说明"
+        or (after.get("metadata") or {}).get("description") == "别的窗口改过的说明"
+    )
     assert session_service.load_pending_plan("conv_test") is None
-    assert session_service.repository.get_session("conv_test").snapshot["definition"]["metadata"]["revision"] == 1
 
 
 # ---------- 临时卡片目标：成功即释放 ----------

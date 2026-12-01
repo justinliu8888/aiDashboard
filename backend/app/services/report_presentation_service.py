@@ -58,6 +58,8 @@ logger = logging.getLogger(__name__)
 
 #: 容器组件类型：容器**不造数**、**不进载荷**，只负责排列与阅读顺序。
 CONTAINER_COMPONENT_TYPE = "CONTAINER"
+#: 重复区（第四批）：自己是一个叶子，但带子模板。
+REPEATER_COMPONENT_TYPE = "REPEATER"
 
 #: 允许的展示操作（白名单）。不在这里的一律整批失败。
 ALLOWED_OPERATIONS = (
@@ -285,12 +287,39 @@ def is_container(region: Any) -> bool:
     return str(component.get("type") or "").upper() == CONTAINER_COMPONENT_TYPE
 
 
+def is_repeater(region: Any) -> bool:
+    """这个区域是不是**重复区**（REPEATER）。
+
+    重复区自己是一个叶子（它产出一组分好组的载荷），但它**带子模板**
+    —— 子模板在每一组里各渲染一次，**不是**独立的卡片。
+    """
+    if not isinstance(region, dict):
+        return False
+    component = region.get("component")
+    if not isinstance(component, dict):
+        return False
+    return str(component.get("type") or "").upper() == REPEATER_COMPONENT_TYPE
+
+
+def repeater_children(region: Any) -> list[dict[str, Any]]:
+    """重复区的子模板区域（按顺序）。"""
+    if not isinstance(region, dict):
+        return []
+    children = region.get("children")
+    if not isinstance(children, list):
+        return []
+    return [item for item in children if isinstance(item, dict)]
+
+
 def iter_regions(
     definition: Any,
 ) -> Iterator[tuple[dict[str, Any], list[dict[str, Any]]]]:
-    """按阅读顺序产出 ``(region, ancestors)``，**容器与叶子都产出**。
+    """按阅读顺序产出 ``(region, ancestors)``，**容器、重复区与叶子都产出**。
 
     祖先链从根到父级，样式继承按这条链算。
+
+    **重复区的子模板也进遍历** —— 它们要能被按 id 找到（编辑能力要改
+    子模板），但它们**不是独立叶子**（见 ``iter_leaves``）。
     """
     root = _as_dict(definition)
 
@@ -305,15 +334,24 @@ def iter_regions(
             yield region, list(ancestors)
             if is_container(region):
                 yield from walk(region.get("children"), ancestors + [region])
+            elif is_repeater(region):
+                yield from walk(region.get("children"), ancestors + [region])
 
     yield from walk(root.get("regions"), [])
 
 
 def iter_leaves(definition: Any) -> Iterator[dict[str, Any]]:
-    """只产出**叶子**区域（容器跳过）。"""
-    for region, _ in iter_regions(definition):
-        if not is_container(region):
-            yield region
+    """只产出**叶子**区域（容器跳过，重复区的子模板也跳过）。
+
+    重复区的子模板**在每一组里各渲染一次**，不是独立卡片 —— 把它当
+    独立叶子会让它既重复出现、又没有自己的数据。
+    """
+    for region, ancestors in iter_regions(definition):
+        if is_container(region):
+            continue
+        if ancestors and is_repeater(ancestors[-1]):
+            continue
+        yield region
 
 
 def find_region(definition: Any, region_id: str) -> dict[str, Any] | None:
@@ -1514,6 +1552,20 @@ def apply_presentation(
             if not isinstance(params, dict):
                 params = {}
             if op not in ALLOWED_OPERATIONS:
+                upper = op.strip().upper()
+                if upper in (
+                    "SET_MAP_STYLE",
+                    "SET_GANTT_TASK_DISPLAY",
+                    "SET_DIAGRAM_FORM",
+                    "SET_PLUGIN_CONFIG",
+                    "SET_INTERACTION",
+                ):
+                    raise PresentationError(
+                        "invalid_operation",
+                        f"{upper} 是顶层编辑能力，不是展示操作：请直接把它作为"
+                        "submit_edit_plan operations 的一项提交，不要放进"
+                        "SET_PRESENTATION 的 params.operations 里。",
+                    )
                 raise PresentationError(
                     "invalid_operation", f"还不支持这个展示操作：{op or '(空)'}。"
                 )
@@ -2082,10 +2134,16 @@ def _mark_copied_regions(
 
 
 def _op_copy_region(root, params, affected, issues, changes) -> None:
-    """**复制**一张卡片：给 regionId 与 newRegionId（不能与现有 id 重复）。"""
-    _require_keys(params, ("regionId", "newRegionId"), ())
+    """**复制**一张卡片：给 regionId 与 newRegionId（不能与现有 id 重复）。
+
+    ``newName``：**用户要求给复制件起新名字时必填**（用户说「复制 X，
+    新区域命名为 Y」时写 ``newName="Y"``）—— 不写就沿用原名，
+    用户要的那个新名字不会生效。
+    """
+    _require_keys(params, ("regionId", "newRegionId"), ("newName",))
     region_id = str(params["regionId"])
     new_id = str(params["newRegionId"]).strip()
+    new_name = str(params.get("newName") or "").strip()
     region = find_region(root, region_id)
     if region is None:
         raise PresentationError("unknown_region", f"找不到这张卡片：{region_id}。")
@@ -2095,6 +2153,9 @@ def _op_copy_region(root, params, affected, issues, changes) -> None:
         raise PresentationError("invalid_operation", f"已经有同名的卡片 id：{new_id}。")
 
     duplicate = copy.deepcopy(region)
+    # 复制件的**名字**：给了新名就用新名（只改副本，原件不动）。
+    if new_name:
+        duplicate["name"] = new_name
     # **递归重建全部展示 id**：复制根用新 id，后代按「父新 id_原 id」重建 ——
     # 全树唯一（契约 0002 §3.1：复制是新 id）。
     id_map = _copy_subtree_id_map(region, new_id)
@@ -2248,6 +2309,28 @@ def _op_set_format(root, params, affected, issues, changes) -> None:
     region = find_region(root, region_id)
     if region is None:
         raise PresentationError("unknown_region", f"找不到这张卡片：{region_id}。")
+    if is_repeater(region):
+        # 重复区的数字在**组内子模板**上（每组一份），区域自己这一层格式
+        # 改不到它们。
+        #
+        # 以前这里照单全收：改了、页面上**一点没变** —— 用户看到的是
+        # 「我明明改了小数位，怎么还是一位」却查不出原因。宁可明确拒绝，
+        # 并告诉模型该用哪一项。
+        raise PresentationError(
+            "invalid_operation",
+            "重复区里的数字在组内子模板上，区域级格式改不到它们；"
+            "请用 SET_REPEATER 改子模板的格式。",
+        )
+    component_type = str((region.get("component") or {}).get("type") or "").upper()
+    if component_type in ("MATRIX", "PIVOT_TABLE"):
+        # 矩阵的格式在 ``component.format``、透视表的在 ``component.formats`` ——
+        # 都不在区域这一层。区域级 SET_FORMAT 改了，页面上**一点没变**。
+        right = "SET_MATRIX" if component_type == "MATRIX" else "SET_PIVOT_TABLE"
+        raise PresentationError(
+            "invalid_operation",
+            f"{component_type} 的数值格式在组件上，区域级格式改不到它；"
+            f"请用 {right} 改这一块的格式。",
+        )
     fmt = _validate_format(params["format"], _region_current_units(region))
     before = copy.deepcopy(region.get("format"))
     merged = dict(before) if isinstance(before, dict) else {}
@@ -2701,6 +2784,20 @@ def _normalize_one_operation(raw: Any, root: dict[str, Any]) -> dict[str, Any]:
         raise PresentationError("invalid_operation", "展示操作格式不对。")
     op = str(raw.get("op") or "")
     if op not in ALLOWED_OPERATIONS:
+        upper = op.strip().upper()
+        if upper in (
+            "SET_MAP_STYLE",
+            "SET_GANTT_TASK_DISPLAY",
+            "SET_DIAGRAM_FORM",
+            "SET_PLUGIN_CONFIG",
+            "SET_INTERACTION",
+        ):
+            raise PresentationError(
+                "invalid_operation",
+                f"{upper} 是顶层编辑能力，不是展示操作：请直接把它作为"
+                "submit_edit_plan operations 的一项提交，不要放进"
+                "SET_PRESENTATION 的 params.operations 里。",
+            )
         raise PresentationError(
             "invalid_operation", f"还不支持这个展示操作：{op or '(空)'}。"
         )

@@ -3,8 +3,8 @@
 覆盖契约：
 
 - 方案确认的**同一轮**响应里就带回 ``reportPreviewPayload``，不用二次请求；
-- ``previewContext`` 八个字段，**首次确认冻结**、此后按定义版本**复用**，
-  跨天、刷新、重启都不变；
+- ``previewContext`` 八个身份字段（第七批起另带回填的「实际生效口径」键），
+  **首次确认冻结**、此后按定义版本**复用**，跨天、刷新、重启都不变；
 - ``regions[]`` 带 ``role``，``REPORT_TITLE`` 不进 regions；
 - 数值型组件的载荷带 ``unit``；表格列的 ``fieldRef`` 对得上行键；
 - 造数失败 → **明确失败响应**，不退回空表、不给半份载荷；
@@ -80,20 +80,29 @@ def test_confirm_plan_returns_report_preview_payload_in_the_same_turn(client, mo
     assert region["payload"]["value"] is not None
 
 
-def test_preview_context_has_exactly_the_eight_fields(client, monkeypatch):
-    """previewContext 固定八个字段，且只放上下文、不放业务数值。"""
+def test_preview_context_carries_the_eight_identity_fields(client, monkeypatch):
+    """previewContext 至少带八个身份字段，且只放上下文、不放业务数值。
+
+    第七批（G07）起上下文额外回填**实际生效口径**（``grain`` /
+    ``grainStep`` / ``grainAlignment`` / ``windowType`` / ``eventAnchor`` /
+    ``eventAnchorSource``），所以这里是**超集**断言：八个身份字段必须
+    都在，回填键不禁止。
+    """
     _, plan = _plan(client, monkeypatch)
 
     context = _confirm_plan(client, plan)["reportPreviewPayload"]["previewContext"]
 
-    assert set(context) == set(PREVIEW_CONTEXT_FIELDS)
-    assert len(context) == 8
+    assert set(PREVIEW_CONTEXT_FIELDS) <= set(context)
     # 只放上下文：没有数值载荷、没有业务对象。
     assert "regions" not in context
     assert "value" not in context
     assert "rows" not in context
     # 窗口左闭右开。
     assert context["windowStart"] < context["windowEnd"]
+    # 回填的「实际生效口径」键也在（第七批 G07）。
+    for key in ("grain", "grainStep", "grainAlignment", "windowType",
+                "eventAnchor", "eventAnchorSource"):
+        assert key in context, key
 
 
 # --------------------------------------------------------------------------
@@ -133,8 +142,10 @@ def test_new_definition_version_gets_a_new_context(client, monkeypatch):
     definition = confirmed["domainObjects"]["reportDefinitionDraft"]
 
     # 同一个定义版本 → **复用**同一份上下文（跨天、刷新、重启都走这一条）。
+    # 八个身份字段原样复用；G07 回填的「实际生效口径」键是派生值，
+    # 复用投影只保证身份字段，不冻结派生键。
     reused = resolve_preview_context(definition, plan=plan, existing=first)
-    assert reused == first
+    assert all(reused[key] == first[key] for key in PREVIEW_CONTEXT_FIELDS)
 
     # 定义版本变了 → 新上下文。
     newer = dict(definition)
@@ -340,12 +351,23 @@ def test_unsupported_component_type_is_reported_as_failure(client, monkeypatch):
 
 
 def test_unresolved_grain_is_reported_as_failure(client, monkeypatch):
-    """粒度解析不了 → 明确失败（UNRESOLVED_GRAIN）。"""
+    """粒度解析不了 → 明确失败（UNRESOLVED_GRAIN）。
+
+    第七批起造数器的取值域**只从契约读**：previewContext 的九种合法
+    粒度（含 WEEK）全部解析得动，不再有「上下文合法但造数器不认」的
+    组合；契约之外的粒度依旧明确失败。
+    """
     _, plan = _plan(client, monkeypatch)
     definition = _confirm_plan(client, plan)["domainObjects"]["reportDefinitionDraft"]
+    # WEEK 是 previewContext 的合法取值，第七批起造数器直接支持。
+    week_context = build_preview_context(definition)
+    week_context["grainUnit"] = "WEEK"
+    payload = build_report_preview_payload(definition, week_context)
+    assert payload["previewContext"]["grainUnit"] == "WEEK"
+
+    # 契约之外的粒度必须明确失败。
     context = build_preview_context(definition)
-    # WEEK 是 previewContext 的合法取值，但造数器解析不了 —— 必须明确失败。
-    context["grainUnit"] = "WEEK"
+    context["grainUnit"] = "FORTNIGHT"
 
     from app.services.simulated_data_service import SimulatedDataError
 
@@ -380,22 +402,28 @@ def test_persisted_snapshot_has_allowed_keys_only_and_no_simulated_payload(clien
 
 
 def test_existing_preview_payload_semantics_are_not_broken(client, monkeypatch):
-    """``previewPayload`` 仍是**试运行结果**，语义不变、互不覆盖。"""
+    """示意载荷的语义在「同意」之后**不变**、不被覆盖。
+
+    旧「同意 → 校验 → 试运行」推进链已下线（20261123 重构 05 §1）：
+    试运行产物 ``previewPayload`` 不再产生，示意载荷
+    ``reportPreviewPayload`` 是唯一的预览产物，保存之后语义不变
+    （仍是 ``dataSource=simulated`` 的示意，不冒充试运行结果）。
+    """
     _, plan = _plan(client, monkeypatch)
     _confirm_plan(client, plan)
 
-    # 走既有「同意 → 校验 → 试运行」链路。
-    _post(client, "同意", message_id="save_draft")
-    for state in ("VALIDATING", "PREVIEWING", "PREVIEW_READY"):
-        _post(client, "__advance__", message_id="advance_" + state)
+    # 「同意」直接落库，不再走旧的校验 / 试运行推进链。
+    saved = _post(client, "同意", message_id="save_draft")
+    assert saved.json()["error"] is None
 
     detail = client.get("/api/sessions/sess_tpl_1").json()
     snapshot = detail["snapshot"]
-    # 试运行结果还在（这是 previewPayload，不是 reportPreviewPayload）。
-    assert snapshot["previewPayload"]["regions"]
-    assert snapshot["previewPayload"]["regions"][0]["payload"]
-    # 两者并存、互不覆盖。
-    assert snapshot["reportPreviewPayload"]["regions"]
+    # 旧试运行产物不再产生（链路已下线）。
+    assert "previewPayload" not in snapshot
+    # 示意载荷还在，语义不变。
+    regions = snapshot["reportPreviewPayload"]["regions"]
+    assert regions
+    assert regions[0]["payload"]["dataSource"] == "simulated"
 
 
 def test_message_payload_does_not_persist_simulated_values(client, monkeypatch):
@@ -708,7 +736,7 @@ def test_preview_reply_does_not_claim_a_successful_trial_run(client, monkeypatch
 
     payload = _confirm_plan(client, plan)
 
-    assert payload["state"] == "WAITING_USER_CONFIRM"
+    assert payload["state"] == "USER_EDITING_TEMPLATE"
     assert payload["designPhase"] == "DRAFT_READY"
     assert "试运行成功" not in payload["reply"]
     assert "校验通过" not in payload["reply"]

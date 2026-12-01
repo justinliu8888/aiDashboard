@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from app.schemas.feedback import FeedbackTarget
 from app.schemas.session import (
@@ -26,6 +27,7 @@ from app.schemas.session import (
 
 from app.services.plan_version_service import plan_version_service
 from app.services.preview_service import (
+    PARAMETER_VALUES_KEY,
     PreviewContextError,
     build_report_preview_payload,
     resolve_preview_context,
@@ -252,6 +254,18 @@ def get_session(session_id: str) -> SessionDetail:
     # 读会话时按**内存里**的运行结果挂回响应 —— 响应里可以有模拟数据，
     # 持久化快照里不行。非模板态的既有链路原样保留库里那份。
     snapshot = session_service.restore_trial_preview_payload(snapshot)
+    # 旧「请选择下一步操作」菜单在草稿就绪会话上已作废（20261123 重构
+    # 05 §1：统一编辑状态）—— 读取层直接**不给**：刷新恢复时不再把
+    # 旧下拉画成可操作状态。真正的修改确认卡与方案确认卡按原样恢复。
+    pending_choice = record.pendingChoice
+    if (
+        isinstance(pending_choice, dict)
+        and isinstance(pending_choice.get("question"), dict)
+        and str(pending_choice["question"].get("id") or "") == "template_edit_confirm"
+        and isinstance(snapshot, dict)
+        and snapshot.get("designPhase") == "DRAFT_READY"
+    ):
+        pending_choice = None
     if plan_versions is not None:
         # 版本序列挂在响应里（读时组装，不落库）。
         if snapshot is None:
@@ -259,6 +273,10 @@ def get_session(session_id: str) -> SessionDetail:
         else:
             snapshot = dict(snapshot)
             snapshot["planVersions"] = plan_versions
+    # 排队中的修改要求（20261123 重构 01）：随快照一起给前端 ——
+    # 刷新后能看到「还有几条在排队」，当前卡处理完后逐条接着处理。
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("queuedEditRequests"), list):
+        snapshot = dict(snapshot)
     return SessionDetail(
         sessionId=record.id,
         title=record.title,
@@ -269,7 +287,7 @@ def get_session(session_id: str) -> SessionDetail:
         previewRunId=record.previewRunId,
         messageCount=record.messageCount,
         snapshot=snapshot,
-        pendingChoice=record.pendingChoice,
+        pendingChoice=pending_choice,
         pendingEditPlan=pending_plan,
         messages=[_to_message(message) for message in messages],
         createdAt=record.createdAt,
@@ -286,6 +304,11 @@ def _public_pending_plan(plan: Any) -> dict[str, Any] | None:
         for key in (
             "planId", "draftRevision", "targetRegionId",
             "operations", "summary", "createdAt",
+            # 统一修改确认卡（20261123 重构 05）：改哪儿 / 怎么改。
+            "targetLabel", "changeSummary", "planFormat",
+            # **草稿身份**（版本与候选确认共用链路）：页面拿它与当前
+            # 工作区身份 / 版本比对，判断这张卡还能不能确认。
+            "draftId", "workspaceRevision", "basisFingerprint",
         )
         if key in plan
     }
@@ -299,6 +322,116 @@ def update_session(session_id: str, payload: UpdateSessionRequest) -> SessionSum
     if record is None:
         raise HTTPException(status_code=404, detail="会话不存在")
     return _to_summary(record)
+
+
+# --------------------------------------------------------------------------
+# 会话级**运行参数**应用（第五批 P01）
+# --------------------------------------------------------------------------
+#
+# 参数面板的「应用」**不是一次修改**：它只改「本次查看所用的运行参数」。
+#
+# 草稿对象还没建出来的时候（报表刚生成、还没保存），面板也得能用 ——
+# 这时候运行值跟着**会话快照的预览上下文**走
+# （``previewContext.parameterValues``），载荷按新值重算。
+#
+# 保存成草稿之后，面板走 ``POST /api/drafts/{id}/parameters/apply``：
+# 那条路径把运行值写进草稿对象（权威副本），会话上下文只是同步。
+# 两条路径**校验与语义完全一致**，前端按「有没有草稿对象」选一条。
+
+
+class SessionParameterApplyRequest(BaseModel):
+    """会话级参数面板「应用」请求。
+
+    字段与草稿级那条一致：``values`` 是面板上的取值，
+    ``regionId`` 说明是哪个面板发的，``applyMode`` 说明是点「应用」
+    还是变化后自动应用，``requestId`` 是前端递增的请求序号
+    （迟到响应靠它丢弃）。
+    """
+
+    values: dict[str, Any] = Field(default_factory=dict)
+    regionId: str | None = None
+    applyMode: str | None = None
+    requestId: str | None = None
+
+
+@router.post("/sessions/{session_id}/parameters/apply")
+def apply_session_parameters(
+    session_id: str, body: SessionParameterApplyRequest
+) -> dict[str, Any]:
+    """把面板上的取值变成**本次查看所用的运行参数**（草稿还没保存时用这条）。
+
+    **服务端再校验一次**（前端禁用不算保护）：只读参数、越界取值、
+    未登记的参数一律拒绝 —— 拒绝时**保留上一份完整结果**，
+    页面可以继续操作、可以改对了重试。
+
+    **不改模板默认值**、不进撤销历史、不推进版本号：
+    它只是让**受影响区域按新值重新执行**。
+    """
+    from app.services.parameter_service import (
+        ParameterError,
+        normalize_applied_values,
+        validate_applied_values,
+    )
+
+    try:
+        snapshot = session_service.load_snapshot(session_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("[sessions] 读取会话快照失败 sessionId=%s", session_id)
+        raise HTTPException(status_code=500, detail="读取会话快照失败") from exc
+    definition = snapshot.get("definition")
+    if not isinstance(definition, dict) or not definition.get("regions"):
+        raise HTTPException(
+            status_code=409,
+            detail="这份报表还没有生成定义，无法应用参数。",
+        )
+    try:
+        # 提交值（只含用户显式改过的那些）与当前生效值（提交值 + 必填兜底）
+        # 分开算：运行层存的是**提交值**，默认值是读时合并进来的。
+        submitted = normalize_applied_values(definition, body.values or {})
+        applied = validate_applied_values(definition, body.values or {})
+    except ParameterError as exc:
+        raise HTTPException(status_code=422, detail=exc.message) from exc
+
+    plan = snapshot.get("reportPlan") if isinstance(snapshot.get("reportPlan"), dict) else None
+    existing = (
+        snapshot.get("previewContext")
+        if isinstance(snapshot.get("previewContext"), dict)
+        else None
+    )
+    try:
+        context = resolve_preview_context(definition, plan=plan, existing=existing)
+        context = dict(context)
+        context[PARAMETER_VALUES_KEY] = dict(submitted)
+        preview = build_report_preview_payload(definition, context, plan=plan)
+    except (SimulatedDataError, PreviewContextError) as exc:
+        logger.warning(
+            "[sessions] 应用参数后重算载荷失败 sessionId=%s code=%s",
+            session_id,
+            str(getattr(exc, "code", "") or ""),
+        )
+        raise HTTPException(status_code=422, detail="按新取值重算载荷失败。") from exc
+
+    def mutate(current: dict[str, Any]) -> dict[str, Any]:
+        ctx = current.get("previewContext")
+        ctx = dict(ctx) if isinstance(ctx, dict) else {}
+        ctx[PARAMETER_VALUES_KEY] = dict(submitted)
+        return {**current, "previewContext": ctx}
+
+    try:
+        session_service.update_snapshot(session_id, mutate)
+    except Exception as exc:  # noqa: BLE001 — 上下文同步失败不掀翻已成功的应用
+        logger.warning(
+            "[sessions] 运行参数写进预览上下文失败 sessionId=%s", session_id
+        )
+        raise HTTPException(status_code=500, detail="运行参数没有保存成功。") from exc
+
+    return {
+        "sessionId": session_id,
+        "reportPreviewPayload": preview,
+        "appliedParameters": applied,
+        "parameterValues": submitted,
+        "requestId": body.requestId or "",
+    }
 
 
 @router.delete("/sessions/{session_id}", status_code=204)

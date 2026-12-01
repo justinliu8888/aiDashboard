@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from app.schemas.report_plan import PlanValidationError
+from app.schemas.report_plan import COMPONENT_TYPE_VALUES, PlanValidationError
 from app.services import report_diagnostics_service as diagnostics
 from app.services.report_plan_service import (
     COLUMNS_NOTE_PREFIX,
@@ -275,6 +275,64 @@ def _is_format_precision(path: tuple[str, ...], value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+#: **非业务数值**的数值参数键（显示格式 / 排版参数）。
+#:
+#: 它们和 ``columns[].format.precision`` 是同一类东西 —— 说明「保留几位
+#: 小数」「留白多少像素」，**不是**「这个数是多少」。
+#:
+#: 挡掉它们等于让「24 像素留白」「保留 1 位小数」这类正常需求整轮作废
+#: （用户被无端重问），那是误伤，不是防护。
+_NON_BUSINESS_NUMERIC_KEYS: frozenset[str] = frozenset({
+    "precision",
+    "spacersize",
+})
+
+
+def _is_layout_number(path: tuple[str, ...], value: Any) -> bool:
+    """``fieldBindings`` 子树里的排版 / 格式整数（小数位、留白像素）。
+
+    只在 ``fieldBindings`` 这棵子树里认 —— 那是组件**绑定块**（第四批
+    的组件参数），里面的整数是「显示成什么样」，不是「业务值是多少」。
+    方案正文里的数值照旧被拒。
+    """
+    if not path:
+        return False
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        return False
+    if str(path[-1]).lower() not in _NON_BUSINESS_NUMERIC_KEYS:
+        return False
+    return "fieldBindings" in {str(part) for part in path[:-1]}
+
+
+#: 第五批：**参数定义 / 比较声明 / 条件样式**这三棵子树里的数字是
+#: **配置参数**，不是实测值。
+#:
+#: 「默认 3000」「最小 0、最大 10000」「偏移 -1 期」「超过 3000 标红」
+#: 这些是用户明确要求的**设计口径** —— 与「保留 1 位小数」「留白 24 像素」
+#: 同一类东西。
+#:
+#: 挡掉它们等于让「设一个阈值参数」这种正常需求整轮作废（用户被无端重问），
+#: 那是误伤，不是防护。
+#:
+#: ``fieldBindings`` 同理 —— 第七批新图型 / 新组件的**通道口径**写在这里
+#: （仪表的 min/max=0/1、雷达维度范围、直方分桶、甘特进度上限）。
+#: 它们是**配置**不是实测值；不进白名单的话，带新图型的方案整轮被
+#: 「真实数值」误杀（run2/run3 连续 UNSAFE_CONTENT 的根因）。
+_CONFIG_SUBTREES: frozenset[str] = frozenset({
+    "parameters",
+    "comparisons",
+    "conditionalstyles",
+    "fieldbindings",
+})
+
+
+def _is_config_number(path: tuple[str, ...], value: Any) -> bool:
+    """这个数值是不是**配置参数**（口径设定，不是实测值）。"""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    return any(str(part).lower() in _CONFIG_SUBTREES for part in path[:-1])
+
+
 #: 标识位白名单：**容器键** -> 该容器项里哪些键是**标识位**。
 #:
 #: 标识位上的数值是「序号式标识」（模型把「第 1 列」写成 ``1``），不是业务
@@ -335,6 +393,10 @@ def _scan_node(node: Any, path: tuple[str, ...]) -> None:
             return
         if _is_format_precision(path, node):
             return
+        if _is_layout_number(path, node):
+            return
+        if _is_config_number(path, node):
+            return
         raise _UnsafeContent("方案里出现了真实数值")
 
     if isinstance(node, str):
@@ -347,7 +409,16 @@ def _scan_unsafe_content(payload: Any) -> None:
 
 
 def _load_prompt() -> str:
-    return _PROMPT_PATH.read_text(encoding="utf-8")
+    """提示词正文 + **自动生成的组件能力块**。
+
+    提示词文件只保留流程与规则；「有哪些组件类型、能绑哪些字段、
+    有哪些已登记图片资产」这些**取值域**由
+    ``app.services.plan_component_catalog`` 从真实登记项渲染并追加 ——
+    改登记项不用改提示词，也不会出现两份白名单。
+    """
+    from app.services.plan_component_catalog import render_component_catalog
+
+    return _PROMPT_PATH.read_text(encoding="utf-8") + render_component_catalog()
 
 
 def _session_json_context() -> str:
@@ -578,15 +649,14 @@ def _scan_json_object(text: str) -> tuple[dict[str, Any] | None, json.JSONDecode
 #: 候选里不允许出现的顶层字段：提交 ID 和版本由服务端分配，模型不能自己给。
 _CANDIDATE_RESERVED_KEYS: tuple[str, ...] = ("id", "revision")
 
-#: 板块可用的组件类型（冻结契约）。
-COMPONENT_TYPES: tuple[str, ...] = (
-    "metric_card",
-    "line_chart",
-    "bar_chart",
-    "pie_chart",
-    "table",
-    "text",
-)
+#: 板块可用的组件类型。
+#:
+#: **取值域只有一个出处**：``app.schemas.report_plan.ComponentType``。
+#:
+#: 以前这里自己抄了一份六行的元组 —— 第四批加了八个新组件之后它没跟着改，
+#: 于是模型按提示词写了 ``image``，校验却说「不在允许的取值里」，
+#: 整轮方案作废。抄一份就多一个会过期的地方。
+COMPONENT_TYPES: tuple[str, ...] = COMPONENT_TYPE_VALUES
 
 #: 板块可用的展示目的：用户想看什么（语义候选，最终组件类型由服务端定）。
 DISPLAY_INTENTS: tuple[str, ...] = (
@@ -608,7 +678,12 @@ _REQUIRED_REQUIREMENT_KEYS: tuple[str, ...] = ("metrics", "exclusions")
 #: 需求里可以为空的字段：用户没给就是 null，不算错。
 _OPTIONAL_REQUIREMENT_KEYS: tuple[str, ...] = ("subject", "timeRange")
 #: 板块里必须出现的字段。
-_REQUIRED_SECTION_KEYS: tuple[str, ...] = ("title", "metricIntents", "componentType")
+#:
+#: ``metricIntents`` **不在这里**：它只对「取数板块」是必填的，
+#: 纯说明板块（``text``）与第四批的新组件都不需要它 ——
+#: 那是方案契约（``schemas/report_plan.validate_section_contract``）的事，
+#: 这里再要求一遍等于把「不填也没关系」的字段变成硬性缺失。
+_REQUIRED_SECTION_KEYS: tuple[str, ...] = ("title", "componentType")
 #: 参考模板条目里必须出现的字段。
 _REQUIRED_REFERENCE_KEYS: tuple[str, ...] = ("assetId", "version", "name", "reason")
 
@@ -725,11 +800,21 @@ def _validate_sections(raw: Any) -> list[dict[str, Any]]:
             )
         validated: dict[str, Any] = {
             "title": _require_string(section["title"], "title"),
+            # metricIntents 可以不填：纯说明板块与第四批的新组件都不需要它。
+            # 取数板块该填几条，由方案契约（validate_section_contract）管。
             "metricIntents": _require_string_list(
-                section["metricIntents"], "metricIntents"
+                section.get("metricIntents") or [], "metricIntents"
             ),
             "componentType": component_type,
         }
+        # **纯说明板块的正文**：用户写了什么就显示什么。
+        # 模型可能写 ``description``（提示词里的正式键）或 ``text``
+        # （口语写法）—— 两个都认，省得用户的话被悄悄换成板块标题。
+        for key in ("description", "text"):
+            value = section.get(key)
+            if isinstance(value, str) and value.strip():
+                validated["description"] = value.strip()
+                break
         # 板块 id 只在引用已有板块时出现；新板块不编号，由领域层生成。
         if section.get("id") is not None:
             validated["id"] = _require_string(section["id"], "板块 id")
@@ -740,9 +825,58 @@ def _validate_sections(raw: Any) -> list[dict[str, Any]]:
                 validated["displayIntent"] = intent.strip()
             else:
                 logger.info("%s的 displayIntent 不在允许取值里，已忽略", log_label)
+        # **隐藏声明**：用户说「生成后隐藏但保留定义」时，模型把它写在这里。
+        #
+        # 以前这个键**整块被丢掉** —— 板块校验只留 title / metricIntents /
+        # componentType，于是「隐藏」的意图到不了定义层：区域照样出现在正文里，
+        # 「不对外输出」只能靠用户之后再手动隐藏一次。
+        hidden = section.get("hidden")
+        if isinstance(hidden, bool):
+            validated["hidden"] = hidden
+        else:
+            visible = section.get("visible")
+            if isinstance(visible, bool):
+                validated["hidden"] = not visible
         # 表格板块的栏目声明：只有表格板块用得上。
         if component_type == _TABLE_COMPONENT_TYPE and section.get("columns") is not None:
             validated["columns"] = _validate_columns(section["columns"], log_label)
+        # **第四批新组件的字段绑定**：原样透传。
+        #
+        # 这一段以前**整块被丢掉** —— 板块校验只留 title / metricIntents /
+        # componentType，模型写的 ``fieldBindings`` 到不了转换层，
+        # 于是图片、图例、重复区、矩阵、透视表全都按默认值定稿：
+        # 用户明明说了「按设备名称分组」，定稿里却是一句 note。
+        #
+        # 绑定里的取值域由转换层核对（资产、符号、字段都要登记过），
+        # 这里只保证**别把用户写的绑定弄丢**。
+        raw_bindings = section.get("fieldBindings")
+        if isinstance(raw_bindings, dict) and raw_bindings:
+            validated["fieldBindings"] = dict(raw_bindings)
+        # -- 第五批：参数定义与条件样式 --------------------------------
+        #
+        # 和 ``fieldBindings`` 一样**原样透传**：取值域由转换层核对
+        # （参数名、类型、枚举值、条件字段都要登记过），这里只保证
+        # **别把模型写的参数定义弄丢**。
+        raw_parameters = section.get("parameters")
+        if isinstance(raw_parameters, list) and raw_parameters:
+            validated["parameters"] = [
+                dict(item) for item in raw_parameters if isinstance(item, dict)
+            ]
+        raw_styles = section.get("conditionalStyles")
+        if isinstance(raw_styles, list) and raw_styles:
+            validated["conditionalStyles"] = [
+                dict(item) for item in raw_styles if isinstance(item, dict)
+            ]
+        # -- 第五批：比较周期 --------------------------------------------
+        #
+        # 同样**原样透传**：比较方式、边界对齐与两期对象口径的取值域由
+        # 转换层核对（``report_context_service``），这里只保证模型写的
+        # 比较声明不丢。
+        raw_comparisons = section.get("comparisons")
+        if isinstance(raw_comparisons, list) and raw_comparisons:
+            validated["comparisons"] = [
+                dict(item) for item in raw_comparisons if isinstance(item, dict)
+            ]
         sections.append(validated)
     return sections
 

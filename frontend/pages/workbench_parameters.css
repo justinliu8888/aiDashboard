@@ -1,0 +1,128 @@
+/* 第五批参数面板的样式。
+   这里只管**外观** —— 取值域、单位、当前值、允许范围都来自服务端载荷，
+   前端不猜、不硬编码（见 workbench_parameters.js 顶部纪律）。 */
+
+.wbc-params {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.wbc-params__empty {
+  font-size: 12px;
+  color: #94a3b8;
+  padding: 8px 0;
+}
+
+.wbc-params__rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wbc-params__row {
+  display: grid;
+  grid-template-columns: minmax(96px, 148px) minmax(120px, 1fr) auto auto;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #fbfdff;
+}
+
+/* 参数标签：显示必填星号，但标签本身不是可点控件。 */
+.wbc-params__label {
+  font-size: 12px;
+  color: #334155;
+  font-weight: 500;
+}
+
+.wbc-params__input {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: #1e293b;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+}
+
+.wbc-params__input:focus {
+  outline: none;
+  border-color: #6366f1;
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.16);
+}
+
+.wbc-params__input:disabled {
+  background: #f1f5f9;
+  color: #94a3b8;
+  cursor: not-allowed;
+}
+
+/* 「当前生效值」与「模板默认值」：
+   两者要**看得见区别** —— 一个是这次会话真的在用的，一个是模板写死的。 */
+.wbc-params__current {
+  font-size: 11px;
+  color: #0f766e;
+  white-space: nowrap;
+}
+
+.wbc-params__default {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.wbc-params__error {
+  grid-column: 2 / -1;
+  font-size: 11px;
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+
+.wbc-params__foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.wbc-params__apply {
+  padding: 5px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #ffffff;
+  background: #4f46e5;
+  border: 1px solid #4338ca;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.wbc-params__apply:hover {
+  background: #4338ca;
+}
+
+.wbc-params__auto {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.wbc-params__targets {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.wbc-params__status {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.wbc-params__status[data-wbc-params-status-error="1"] {
+  color: #b91c1c;
+}

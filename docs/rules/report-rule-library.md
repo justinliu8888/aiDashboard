@@ -1,6 +1,6 @@
 # 展示规则库（第一版）
 
-**规则库版本：1.0.1**
+**规则库版本：1.1.0**
 规则表代码：`backend/app/services/report_rule_library.py`
 契约来源：GitHub #55《开发规格 - 报表智能生成与调整》第二章「规则库与选型」第 9–11 条
 工单：#60「统一开发 05：第一版规则库与命中依据持久化」
@@ -136,7 +136,7 @@ DisplayRule(
 
 ```json
 {
-  "ruleVersion": "1.0.1",
+  "ruleVersion": "1.1.0",
   "selectionEvidence": [
     {
       "sectionId": "section_1",
@@ -180,11 +180,11 @@ DisplayRule(
 | `DR-INTENT-TREND` | intent | 300 | `趋势`、`走势`、`变化`、`随时间`、`逐时`、`逐日` | `trend` | `model_type_is`(text) | `按展示目的「{intent_label}」判断这块要看什么。` |
 | `DR-INTENT-RECORDS` | intent | 200 | `列表`、`明细`、`清单`、`记录`、`台账`、`逐条` | `records` | `model_type_is`(text) | `按展示目的「{intent_label}」判断这块要看什么。` |
 | `DR-INTENT-TOTAL` | intent | 100 | `总量`、`总数`、`合计`、`汇总`、`总览` | `total` | `model_type_is`(text) | `按展示目的「{intent_label}」判断这块要看什么。` |
-| `DR-MAP-TOTAL` | mapping | 200 | `total` | `metric_card` | `type_not_renderable` | `按展示目的「{intent_label}」选{component_label}。` |
-| `DR-MAP-TREND` | mapping | 200 | `trend` | `line_chart` | `type_not_renderable` | `按展示目的「{intent_label}」选{component_label}。` |
-| `DR-MAP-COMPARISON` | mapping | 200 | `comparison` | `bar_chart` | `type_not_renderable` | `按展示目的「{intent_label}」选{component_label}。` |
-| `DR-MAP-COMPOSITION` | mapping | 200 | `composition` | `pie_chart` | `type_not_renderable` | `按展示目的「{intent_label}」选{component_label}。` |
-| `DR-MAP-RECORDS` | mapping | 200 | `records` | `table` | `type_not_renderable` | `按展示目的「{intent_label}」选{component_label}。` |
+| `DR-MAP-TOTAL` | mapping | 200 | `total` | `metric_card` | `type_not_renderable`、`model_type_is_extended` | `按展示目的「{intent_label}」选{component_label}。` |
+| `DR-MAP-TREND` | mapping | 200 | `trend` | `line_chart` | `type_not_renderable`、`model_type_is_extended` | `按展示目的「{intent_label}」选{component_label}。` |
+| `DR-MAP-COMPARISON` | mapping | 200 | `comparison` | `bar_chart` | `type_not_renderable`、`model_type_is_extended` | `按展示目的「{intent_label}」选{component_label}。` |
+| `DR-MAP-COMPOSITION` | mapping | 200 | `composition` | `pie_chart` | `type_not_renderable`、`model_type_is_extended` | `按展示目的「{intent_label}」选{component_label}。` |
+| `DR-MAP-RECORDS` | mapping | 200 | `records` | `table` | `type_not_renderable`、`model_type_is_extended` | `按展示目的「{intent_label}」选{component_label}。` |
 | `DR-EXPLICIT-METRIC-CARD` | explicit | 300 | `指标卡` | `metric_card` | `negated_keyword`(指标卡) | `你明确指定用{component_label}。` |
 | `DR-EXPLICIT-KPI` | explicit | 300 | `kpi` | `metric_card` | `negated_keyword`(kpi) | `你明确指定用{component_label}。` |
 | `DR-EXPLICIT-LINE-CHART` | explicit | 300 | `折线图` | `line_chart` | `negated_keyword`(折线图) | `你明确指定用{component_label}。` |
@@ -198,6 +198,39 @@ DisplayRule(
 | `DR-EXPLICIT-PIE` | explicit | 300 | `饼图` | `pie_chart` | `negated_keyword`(饼图) | `你明确指定用{component_label}。` |
 | `DR-EXPLICIT-RATIO-CHART` | explicit | 300 | `占比图` | `pie_chart` | `negated_keyword`(占比图) | `你明确指定用{component_label}。` |
 | `DR-EXPLICIT-TABLE` | explicit | 300 | `表格` | `table` | `negated_keyword`(表格) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-STACKED-AREA` | explicit | 300 | `堆叠面积图` | `stacked_area_chart` | `negated_keyword`(堆叠面积图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-STACKED-AREA-EN` | explicit | 300 | `stacked_area_chart` | `stacked_area_chart` | `negated_keyword`(stacked_area_chart) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-SCATTER` | explicit | 300 | `散点图` | `scatter_chart` | `negated_keyword`(散点图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-SCATTER-EN` | explicit | 300 | `scatter_chart` | `scatter_chart` | `negated_keyword`(scatter_chart) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-BUBBLE` | explicit | 300 | `气泡图` | `bubble_chart` | `negated_keyword`(气泡图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-BUBBLE-EN` | explicit | 300 | `bubble_chart` | `bubble_chart` | `negated_keyword`(bubble_chart) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-HISTOGRAM` | explicit | 300 | `直方图` | `histogram_chart` | `negated_keyword`(直方图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-HISTOGRAM-EN` | explicit | 300 | `histogram_chart` | `histogram_chart` | `negated_keyword`(histogram_chart) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-BOXPLOT` | explicit | 300 | `箱线图` | `boxplot_chart` | `negated_keyword`(箱线图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-BOXPLOT-EN` | explicit | 300 | `boxplot_chart` | `boxplot_chart` | `negated_keyword`(boxplot_chart) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-HEATMAP` | explicit | 300 | `热力图` | `heatmap_chart` | `negated_keyword`(热力图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-HEATMAP-EN` | explicit | 300 | `heatmap_chart` | `heatmap_chart` | `negated_keyword`(heatmap_chart) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-RADAR` | explicit | 300 | `雷达图` | `radar_chart` | `negated_keyword`(雷达图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-RADAR-EN` | explicit | 300 | `radar_chart` | `radar_chart` | `negated_keyword`(radar_chart) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-GAUGE` | explicit | 300 | `仪表盘` | `gauge_chart` | `negated_keyword`(仪表盘) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-GAUGE-ALT` | explicit | 300 | `仪表图` | `gauge_chart` | `negated_keyword`(仪表图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-GAUGE-EN` | explicit | 300 | `gauge_chart` | `gauge_chart` | `negated_keyword`(gauge_chart) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-WATERFALL` | explicit | 300 | `瀑布图` | `waterfall_chart` | `negated_keyword`(瀑布图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-WATERFALL-EN` | explicit | 300 | `waterfall_chart` | `waterfall_chart` | `negated_keyword`(waterfall_chart) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-COMBO` | explicit | 300 | `组合图` | `combo_chart` | `negated_keyword`(组合图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-COMBO-EN` | explicit | 300 | `combo_chart` | `combo_chart` | `negated_keyword`(combo_chart) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-MAP-CHOROPLETH` | explicit | 300 | `分区着色` | `map` | `negated_keyword`(分区着色) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-MAP` | explicit | 300 | `地图` | `map` | `negated_keyword`(地图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-MAP-EN` | explicit | 300 | `map` | `map` | `negated_keyword`(map) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-GANTT` | explicit | 300 | `甘特图` | `gantt` | `negated_keyword`(甘特图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-GANTT-EN` | explicit | 300 | `gantt` | `gantt` | `negated_keyword`(gantt) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-DIAGRAM-TOPOLOGY` | explicit | 300 | `拓扑图` | `diagram` | `negated_keyword`(拓扑图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-DIAGRAM-FLOW` | explicit | 300 | `流程图` | `diagram` | `negated_keyword`(流程图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-DIAGRAM-PROCESS` | explicit | 300 | `过程图` | `diagram` | `negated_keyword`(过程图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-DIAGRAM` | explicit | 300 | `关系图` | `diagram` | `negated_keyword`(关系图) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-DIAGRAM-EN` | explicit | 300 | `diagram` | `diagram` | `negated_keyword`(diagram) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-PLUGIN` | explicit | 300 | `插件` | `plugin` | `negated_keyword`(插件) | `你明确指定用{component_label}。` |
+| `DR-EXPLICIT-PLUGIN-EN` | explicit | 300 | `plugin` | `plugin` | `negated_keyword`(plugin) | `你明确指定用{component_label}。` |
 | `DR-COLUMN-ALARM` | column | 400 | `告警`、`alarm` | `设备名称、时间、告警级别` | `model_declared_columns` | `系统为「{section_title}」补齐了栏目：{column_labels}。` |
 | `DR-COLUMN-CABINET` | column | 300 | `机柜`、`cabinet` | `机柜名称、状态、负载率` | `model_declared_columns` | `系统为「{section_title}」补齐了栏目：{column_labels}。` |
 | `DR-COLUMN-ENERGY` | column | 200 | `能耗`、`耗电`、`用电`、`energy` | `设备名称、耗电量` | `model_declared_columns` | `系统为「{section_title}」补齐了栏目：{column_labels}。` |

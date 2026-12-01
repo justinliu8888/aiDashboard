@@ -86,6 +86,36 @@ class _FakeStreamingOpenAI:
 # --------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _isolate_provider_env(monkeypatch):
+    """本文件测的是**默认值**：本机 `.env`（LLM_PROVIDER=volcengine 等）
+    不能影响断言。
+
+    配置类的 provider / base_url 字段在**导入时**就从环境读死了
+    （类属性），``get_settings()`` 又有缓存 —— 只清环境变量没用，
+    这里直接把缓存实例上的这两个字段打回默认值（monkeypatch 会在
+    用例结束后还原）。"""
+    from app.config import get_settings
+
+    for name in (
+        "LLM_PROVIDER",
+        "MINIMAX_MODEL",
+        "MINIMAX_BASE_URL",
+        "MINIMAX_API_KEY",
+        "VOLC_MODEL",
+        "VOLC_BASE_URL",
+        "VOLC_API_KEY",
+        "VOLC_TEMPERATURE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_provider", "minimax", raising=False)
+    monkeypatch.setattr(
+        settings, "minimax_base_url", "https://api.minimax.cn/v1", raising=False
+    )
+    monkeypatch.delattr(settings, "_active_provider_cache", raising=False)
+
+
 def test_default_provider_is_minimax_with_thinking_disabled():
     """默认走 MiniMax，思考显式关闭。"""
     settings = get_settings()

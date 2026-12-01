@@ -1058,6 +1058,85 @@ def _set_metric_item(
     )
 
 
+def _preview_spec_metrics(region: dict[str, Any]) -> list[dict[str, Any]]:
+    """``templateBinding.previewSpec.metrics``：卡片**右侧实际显示**的指标清单。
+
+    老草稿的多项指标长在这里；``component.metric`` 只是占位（fieldRef 为空），
+    不代表显示了几项。
+    """
+    binding = region.get("templateBinding")
+    spec = binding.get("previewSpec") if isinstance(binding, dict) else None
+    raw = spec.get("metrics") if isinstance(spec, dict) else None
+    return [dict(item) for item in (raw or []) if isinstance(item, dict)]
+
+
+def _card_displayed_metrics(
+    region: dict[str, Any], component: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """指标卡**当前显示**的指标清单（与载荷层同一套合并口径）。
+
+    ``previewSpec.metrics`` 打底；``component.metric`` **真绑了字段**时是
+    主指标，按身份（字段 / id / 标签 / 目录引用）去重后插到最前 ——
+    与 ``simulated_data_service._resolve_metrics`` 的合并口径一致。
+    占位主指标（fieldRef 为空）不是一项指标，不带进来。
+    """
+    items = _preview_spec_metrics(region)
+    primary = component.get("metric")
+    primary = dict(primary) if isinstance(primary, dict) else {}
+    primary_ref = str(primary.get("fieldRef") or "").strip()
+    if not primary_ref:
+        return items
+
+    def _is_primary_entry(entry: dict[str, Any]) -> bool:
+        if str(entry.get("fieldRef") or "") == primary_ref:
+            return True
+        if str(entry.get("metricKey") or "") == primary_ref:
+            return True
+        primary_id = str(primary.get("id") or "").strip()
+        if primary_id and str(entry.get("id") or "") == primary_id:
+            return True
+        primary_label = str(primary.get("label") or "").strip()
+        return bool(primary_label) and str(entry.get("label") or "") == primary_label
+
+    rest = [item for item in items if not _is_primary_entry(item)]
+    return [primary, *rest]
+
+
+def _preserved_metric_identity(item: dict[str, Any]) -> bool:
+    """这一项是**靠目录身份显示**的指标（能力待接通：metricKey 即身份）。"""
+    return bool(
+        str(item.get("metricKey") or "").strip()
+        and str(item.get("label") or "").strip()
+    )
+
+
+def _preserved_metric_item(
+    item: dict[str, Any], used_ids: set[str]
+) -> dict[str, Any]:
+    """把「能力待接通」的显示指标**原样保留**成组内指标项。
+
+    身份（``metricKey``）、绑定（bindingKind / simulatedId / deterministicScope）、
+    名称与量族全部照搬，顺序由调用方保持 —— 数值由造数层按与指标卡
+    **同一套确定性口径**给出，转换前后一个数都不漂。
+    """
+    metric_key = str(item.get("metricKey") or "").strip()
+    preserved: dict[str, Any] = {
+        "id": metric_key,
+        "label": str(item.get("label") or "").strip(),
+        "metricKey": metric_key,
+        "kind": str(item.get("kind") or "generic"),
+        "unit": item.get("unit"),
+        "capabilityPending": bool(item.get("capabilityPending")),
+    }
+    if item.get("pendingReason") is not None:
+        preserved["pendingReason"] = item.get("pendingReason")
+    for key in ("bindingKind", "simulatedId", "deterministicScope"):
+        if item.get(key) is not None:
+            preserved[key] = item[key]
+    used_ids.add(metric_key)
+    return preserved
+
+
 def _set_metric_group(
     ctx: OperationContext, params: SetMetricGroupParams
 ) -> CapabilityOutcome:
@@ -1127,16 +1206,24 @@ def _set_metric_group(
     metrics_given = params.metrics is not None
     if metrics_given:
         raw_items: list[dict[str, Any]] = list(params.metrics or [])
+    elif create and component_type == "METRIC_CARD":
+        # 指标卡**转成**组、只改排版：沿用**右侧当前显示**的指标清单 ——
+        # 老草稿的多项指标来自 ``templateBinding.previewSpec.metrics``，
+        # ``component.metric`` 只是占位（fieldRef 为空的空壳带不进来）。
+        # 与载荷层同一套合并口径：previewSpec 打底、真绑字段的主指标按
+        # 身份插到最前。**带不出任何一项就明确失败**，原草稿一字不动。
+        raw_items = _card_displayed_metrics(region, component)
+        if not raw_items:
+            raise CapabilityError(
+                f"「{_region_title(region, region_id)}」当前没有任何可保留的指标项，"
+                "只改排版没法执行（草稿保持原样）；要新建指标组请明确给出指标项清单。",
+                op=op,
+                target=region_id,
+                constraint="只改排版时卡片上必须有可保留的指标",
+                reason="no_preservable_metrics",
+            )
     else:
-        carry = [dict(item) for item in existing_items]
-        if create:
-            # 由指标卡 / 空文本区块**转成**组：只有那张卡自己已经有字段
-            # 时才带过来 —— 占位空壳（没有 fieldRef）带过来必然校验不过。
-            carry = [
-                item for item in carry
-                if str(item.get("fieldRef") or "").strip()
-            ]
-        raw_items = carry
+        raw_items = [dict(item) for item in existing_items]
     new_items: list[dict[str, Any]] = []
     for index, raw in enumerate(raw_items):
         if not isinstance(raw, dict):
@@ -1146,6 +1233,25 @@ def _set_metric_group(
                 target=region_id,
                 constraint="指标项必须是对象",
                 reason="invalid_metric_item",
+            )
+        # **保留身份的指标项**（只改排版路径）：「能力待接通」的指标显示
+        # 来自 previewSpec，``metricKey`` 就是它的身份，fieldRef 并不存在
+        # —— 原样保留（身份 / 绑定 / 顺序都不动），数值由造数层按与指标
+        # 卡同一套确定性口径给出（``_metric_group_payload``）。
+        if not metrics_given and _preserved_metric_identity(raw):
+            new_items.append(_preserved_metric_item(raw, used_ids))
+            continue
+        if not metrics_given and not str(raw.get("fieldRef") or "").strip():
+            # 认不出身份也带不了字段的项**保不住**：明说，而不是悄悄抹掉
+            # 或造一个空项 —— 原草稿一字不动。
+            raise CapabilityError(
+                f"第 {index + 1} 个指标项「{str(raw.get('label') or '').strip() or '未命名'}」"
+                "既没绑字段（fieldRef）也没有目录身份（metricKey），没法原样保留 —— "
+                "这次修改没有执行，草稿保持原样。要改指标清单请明确给出完整清单。",
+                op=op,
+                target=region_id,
+                constraint="只改排版时每个指标项必须有 fieldRef 或 metricKey",
+                reason="metric_item_not_preservable",
             )
         given_id = str(raw.get("id") or "").strip()
         if given_id:

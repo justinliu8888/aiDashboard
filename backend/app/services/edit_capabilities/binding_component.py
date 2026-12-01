@@ -138,8 +138,50 @@ def _fail(message: str, *, reason: str, constraint: str, region_id: str, op: str
 # --------------------------------------------------------------------------
 
 
+def unwrap_literal_value(value: Any) -> Any:
+    """把字面量取值里的**单键包装**拆成标量。
+
+    真实模型有时把字面量包一层再传过来：``{"item": "1500"}``
+    （也见过 ``{"value": "1500"}``）。不拆开的后果很具体 ——
+    执行端拿到的是**一个对象**（取数层还会把它 ``str()`` 成
+    ``"{'item': '1500'}"``），和数值比大小恒为假：**条件一条都不成立**，
+    而界面照样显示「已设置（1 条）」（现场实证：第五批主链 run17 第 13 步，
+    展示过滤与计算结果过滤都「设置成功」但表格十行未裁）。
+
+    只在它是**纯单键包装**时拆；多键对象原样保留，由调用方的
+    「取值必须是标量」校验去明确拒绝。
+    """
+    if isinstance(value, dict) and len(value) == 1:
+        for key in ("item", "value"):
+            if key in value:
+                return unwrap_literal_value(value[key])
+    return value
+
+
+def normalize_filter_expression(expr: dict[str, Any]) -> dict[str, Any]:
+    """**公开**的展示过滤条件归一（第三批绑定能力与第五批三层过滤共用一份）。
+
+    第五批的 ``SET_FILTER``（DISPLAY 层）也要把条件收成协议形状 ——
+    两边各归一一次就会出现「同一件事两种口径」。
+    """
+    return _normalize_filter(expr)
+
+
 def _normalize_filter(expr: dict[str, Any]) -> dict[str, Any]:
-    """只转换含义明确的条件简写，字段准入仍走统一校验。"""
+    """只转换含义明确的条件简写，字段准入仍走统一校验。
+
+    现场实证（2026-11-11 从零路线实跑）：真实模型有时把操作数写成
+    **对象**而不是数组 —— ``{"operands": {"item": {"type": "LITERAL",
+    "value": "999999"}}}``。协议要求数组，这种写法会**静默失效**：
+    校验阶段遍历到的是键名不是操作数，条件被原样写进定义却**一条
+    都匹配不上**（表现就是「过滤已设置，但表格还是十行」）。
+    这里把**含义明确**的几种写法收成协议形状：
+
+    * 操作数写成对象：``{"type": ..., "value": ...}`` → 单独一个操作数；
+      ``{"item": {...}}`` 这类单键包装 → 取出里层的那个操作数。
+    * 字面量是纯数字字符串（``"999999"``）→ 转成数字，否则和数值字段
+      比较时按字符串比大小，结果恒为假。
+    """
     out = dict(expr)
     if str(out.get("type", "")).upper() == "GROUP":
         out["conditions"] = [_normalize_filter(e) if isinstance(e, dict) else e
@@ -156,7 +198,39 @@ def _normalize_filter(expr: dict[str, Any]) -> dict[str, Any]:
         elif "right" in out:
             right = out.pop("right")
             out["operands"] = [right if isinstance(right, dict) else {"type": "LITERAL", "value": right}]
+    operands = out.get("operands")
+    if isinstance(operands, dict):
+        # 操作数写成了对象：收成数组（含义明确的几种）。
+        if "type" in operands or "value" in operands:
+            out["operands"] = [operands]
+        else:
+            inner = [v for v in operands.values() if isinstance(v, dict)]
+            out["operands"] = inner if inner else [operands]
+    if isinstance(out.get("operands"), list):
+        out["operands"] = [_normalize_operand(o) for o in out["operands"]]
     return out
+
+
+def _normalize_operand(operand: Any) -> Any:
+    """操作数：字面量值是纯数字字符串时转成数字；单键包装先拆开。"""
+    if not isinstance(operand, dict):
+        return operand
+    value = unwrap_literal_value(operand.get("value"))
+    if value is not operand.get("value"):
+        operand = {**operand, "value": value}
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            number = int(text)
+        except ValueError:
+            try:
+                number = float(text)
+            except ValueError:
+                return operand
+        if isinstance(number, float) and number.is_integer():
+            number = int(number)
+        return {**operand, "value": number}
+    return operand
 
 
 def _set_data_binding(
@@ -193,6 +267,22 @@ def _set_data_binding(
     binding = _binding_of(region)
     changes: list[dict[str, Any]] = []
 
+    # -- 同一项上「清除」与「设置」同时出现 → **以设置为准** -------------
+    #
+    # 现场实证（第三批主链第 5 次实跑 final7，第 9 步a）：模型在同一次
+    # ``SET_DATA_BINDING`` 里既给了 ``sort``（按耗电量降序）又给了
+    # ``clearSort``。原来这四对都是 ``if clearX: … elif setX:`` ——
+    # **清除赢**，排序被**静默丢弃**：候选卡还写着「要清除的展示设置本来
+    # 就是空的」，页面上的表却**没有排序**（第一页还是 A/B 的原始顺序）。
+    #
+    # 为什么以设置为准：「清除 X」与「把 X 设成 Y」同时出现，意思就是
+    # **X 变成 Y** —— 清除那一半被设置吸收了。只给清除时才清，只给设置
+    # 时才设。
+    clear_field_aliases = bool(params.clearFieldAliases) and not params.fieldAliases
+    clear_filters = bool(params.clearPresentationFilters) and not params.presentationFilters
+    clear_sort = bool(params.clearSort) and not params.sort
+    clear_topn = bool(params.clearTopN) and params.topN is None
+
     # -- 输出引用（B01） -------------------------------------------------
     if params.outputRef:
         outputs = _registered_outputs(region)
@@ -215,7 +305,7 @@ def _set_data_binding(
             )
 
     # -- 字段别名（B02） -------------------------------------------------
-    if params.clearFieldAliases:
+    if clear_field_aliases:
         before = dict(binding.get("fieldAliases") or {})
         if before:
             binding.pop("fieldAliases", None)
@@ -241,7 +331,7 @@ def _set_data_binding(
             )
 
     # -- 展示过滤（B03） -------------------------------------------------
-    if params.clearPresentationFilters:
+    if clear_filters:
         before = list(binding.get("presentationFilters") or [])
         if before:
             binding.pop("presentationFilters", None)
@@ -273,7 +363,7 @@ def _set_data_binding(
             )
 
     # -- 展示排序（B04） -------------------------------------------------
-    if params.clearSort:
+    if clear_sort:
         before = list(binding.get("sort") or [])
         if before:
             binding.pop("sort", None)
@@ -327,7 +417,7 @@ def _set_data_binding(
             changes.append({"field": "binding.sort", "before": before, "after": merged})
 
     # -- 展示前 N 项（B04） ----------------------------------------------
-    if params.clearTopN:
+    if clear_topn:
         before = binding.get("topN")
         if before is not None:
             binding.pop("topN", None)
@@ -349,8 +439,77 @@ def _set_data_binding(
             )
 
     if not changes:
+        if (
+            clear_field_aliases
+            or clear_filters
+            or clear_sort
+            or clear_topn
+        ):
+            # **清除类请求**：要清的东西**本来就是空的** —— 没东西可清，
+            # 但用户的要求**已经满足**了（排序本来就没有）。
+            #
+            # 现场实证（第三批主链第 9 步b 的前置排查）：只给
+            # ``{"clearSort": true}`` 被判成「没有给出任何要改的展示绑定项」，
+            # 整轮试做失败 —— 模型只好改口径重交（现场那次把列清单也缩了）。
+            #
+            # 「已经是对的」不是失败：这里按**成功**收下（不改任何东西）。
+            title = str(region.get("name") or region_id)
+            message = f"「{title}」要清除的展示设置本来就是空的，没有需要清除的内容。"
+            return CapabilityOutcome(
+                ok=True,
+                message=message,
+                region_id=region_id,
+                title=title,
+                detail={
+                    "regionId": region_id,
+                    "title": title,
+                    "changes": [],
+                    "noChangeReason": "already_clear",
+                    "outputRef": str(binding.get("outputRef") or ""),
+                    **business_facts(
+                        message=message,
+                        detail={
+                            "regionId": region_id,
+                            "changedCount": 0,
+                            "fields": [],
+                        },
+                    ),
+                },
+            )
+        if params.sort or params.fieldAliases or params.presentationFilters or params.topN is not None:
+            # **设置类请求**：给的值**本来就是这样** —— 不用改，但用户要的
+            # 就是这个结果。「已经是对的」不是失败。
+            #
+            # 为什么要单独一条：清除与设置同时出现时（见上面那四对），
+            # 清除被设置吸收；此时如果设置的值恰好与现状一致，``changes``
+            # 是空的 —— 不能因此判成「什么都没给」。
+            title = str(region.get("name") or region_id)
+            message = f"「{title}」要设置的展示绑定与当前一致，没有需要改动的内容。"
+            return CapabilityOutcome(
+                ok=True,
+                message=message,
+                region_id=region_id,
+                title=title,
+                detail={
+                    "regionId": region_id,
+                    "title": title,
+                    "changes": [],
+                    "noChangeReason": "already_set",
+                    "outputRef": str(binding.get("outputRef") or ""),
+                    **business_facts(
+                        message=message,
+                        detail={
+                            "regionId": region_id,
+                            "changedCount": 0,
+                            "fields": [],
+                        },
+                    ),
+                },
+            )
         raise _fail(
-            "没有给出任何要改的展示绑定项（输出 / 别名 / 过滤 / 排序 / 前 N 项）。",
+            "没有给出任何要改的展示绑定项（输出 / 别名 / 过滤 / 排序 / 前 N 项）。"
+            "只清除某一项时给对应的 clear* 参数（例如 clearSort / clearTopN / "
+            "clearPresentationFilters / clearFieldAliases）。",
             reason="no_changes",
             constraint="至少要给一项要改的设置",
             region_id=region_id,

@@ -1,0 +1,71 @@
+{
+  "caseId": "metric_group_single_row",
+  "notes": "浏览器流程模板（interact.mjs --config）。占位符由评测入口替换：__MGS_BASE_URL__ / __MGS_SESSION_ID__ / __MGS_DRAFT_ID__ / __MGS_REGION_ID__ / __MGS_NEIGHBOR_ID__ / __MGS_USER_MESSAGE_JSON__ / __MGS_ROUND_TIMEOUT_MS__。约束：共享 CDP 传输对每次 Runtime.evaluate 硬性 30s 超时，所以每个表达式都**快速返回**——未完成返回 null 交给 interact 的 eval+save 外层轮询（step.timeout 是外层截止时间），window.__mgsr* 计数器保证超时也能落一份终态证据；判分全部交给 DeepEval 评分器。continueOnError=true 保证后续取证步骤不被单步失败截断。语义：确认卡只认页面上可操作的「接受修改」按钮（会话 API 的 pendingEditPlan 只作诊断字段 pendingPlanApi，不作判分依据）；draftBeforeAccept 在**发送前**和**接受前**各取一次 GET /api/drafts/{draft_id}（含 reportPreviewPayload），接受前把 revision 存进 window.__mgsrRevisionBeforeAccept；点击接受后轮询同一草稿，等 revision **大于**接受前的值才算 applied（与评分器的提交判断对齐，不锁定组件类型），之后由重开流程取证；metricBlocks 记录每项的实际标识(data-region-metric)、可见文本(text)与位置(rect)。",
+  "interactScript": "/Users/peiliu/Desktop/海悟/.trae/skills/frontend-interaction-check/scripts/interact.mjs",
+  "sharedStepsRef": "/Users/peiliu/Desktop/海悟/.trae/skills/_shared/cdp.mjs",
+  "configTemplate": {
+    "outDir": "__MGS_OUT_DIR__",
+    "waitMs": 2500,
+    "timeout": 30000,
+    "ignore": ["iconify", "favicon"],
+    "flows": []
+  },
+  "flows": [
+    {
+      "name": "mgsr_send_and_accept",
+      "continueOnError": true,
+      "urlTemplate": "__MGS_BASE_URL__/playground/pages/workbench.html?session=__MGS_SESSION_ID__&r=__MGS_RUN_TS__",
+      "steps": [
+        {
+          "eval": "(async () => { const REGION='__MGS_REGION_ID__'; const sid='__MGS_SESSION_ID__'; window.__mgsrStartTries=(window.__mgsrStartTries||0)+1; const rectOf=(el)=>{const r=el.getBoundingClientRect();const s=getComputedStyle(el);return {x:Math.round(r.x*10)/10,y:Math.round(r.y*10)/10,w:Math.round(r.width*10)/10,h:Math.round(r.height*10)/10,visible:r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'};}; let detail=null; try{ const res=await fetch('/api/sessions/'+sid); if(res.ok) detail=await res.json(); }catch(e){} const region=document.querySelector('[data-region-id=\\''+REGION+'\\']'); const blocks=region?Array.from(region.querySelectorAll('[data-region-metric]')):[]; const ready=detail&&detail.snapshot&&region&&blocks.length>0; if(!ready){ if(window.__mgsrStartTries>60){ return {sessionState:detail?detail.state:null, draftId:(detail&&detail.snapshot)?detail.snapshot.draftId:null, componentType:null, regionVisible:!!region, regionRect:region?rectOf(region):null, metricBlocks:[], panelRect:null, viewport:{w:window.innerWidth,h:window.innerHeight}, startTimeout:true}; } await new Promise(r=>setTimeout(r,600)); return null; } const pane=document.getElementById('draft-pane'); const regions=((detail&&detail.snapshot&&detail.snapshot.definition)||{}).regions||[]; const defRegion=regions.find(r=>r.id===REGION)||null; return { sessionState:detail.state, draftId:detail.snapshot.draftId, componentType:defRegion&&defRegion.component?defRegion.component.type:null, regionVisible:true, regionRect:rectOf(region), metricBlocks:blocks.map(b=>({key:b.getAttribute('data-region-metric'),label:(((b.querySelector('.wtm-metric-label')||{}).textContent)||'').trim().slice(0,60),text:((b.textContent)||'').trim().slice(0,120),rect:rectOf(b)})), panelRect:pane?rectOf(pane):null, viewport:{w:window.innerWidth,h:window.innerHeight} }; })()",
+          "save": "startState",
+          "timeout": 60000
+        },
+        {
+          "eval": "(async () => { try{ const res=await fetch('/api/drafts/'+encodeURIComponent('__MGS_DRAFT_ID__')); const body=await res.json(); const pp=(body&&body.reportPreviewPayload)||{}; const pr=(pp.regions||[]).find(r=>r.regionId==='__MGS_REGION_ID__'||r.id==='__MGS_REGION_ID__')||{}; return {ok:res.ok,status:res.status,revision:body?body.revision:null,definition:body?body.definition:null,targetPreviewMetrics:(pr.payload&&pr.payload.metrics)||null}; }catch(e){ return {ok:false,error:String(e&&e.message||e)}; } })()",
+          "save": "startReadback",
+          "timeout": 30000
+        },
+        { "screenshot": "mgsr-01-start" },
+        {
+          "eval": "(async () => { const MSG=__MGS_USER_MESSAGE_JSON__; const input=document.getElementById('chat-input'); const btn=document.getElementById('btn-send'); if(!input||!btn) return {sent:false,reason:'input-or-button-missing'}; input.value=MSG; input.dispatchEvent(new Event('input',{bubbles:true})); const sendDisabledBefore=btn.disabled; const inputDisabledBefore=input.disabled; btn.click(); await new Promise(r=>setTimeout(r,1200)); return { sent:input.value!==MSG, sendDisabledBefore, inputDisabledBefore, inputDisabledAfter:input.disabled, valueLength:input.value.length }; })()",
+          "save": "sent"
+        },
+        {
+          "eval": "(async () => { const sid='__MGS_SESSION_ID__'; window.__mgsrOutcomeTries=(window.__mgsrOutcomeTries||0)+1; const chatText=()=>{const c=document.getElementById('chat-scroll')||document.body; return ((c.innerText)||'').replace(/\\s+/g,' ').slice(-800);}; const live=Array.from(document.querySelectorAll('[data-unified-confirm-card]')).filter(el=>!el.closest('[data-history]')).filter(el=>{const b=el.querySelector('button[data-card-action=\\'accept\\']');return b&&!b.disabled;}); if(live.length){ const el=live[live.length-1]; const rowText=(sel)=>{const row=el.querySelector('[data-card-row=\\''+sel+'\\'] [data-row-text]');return row?row.textContent.trim():'';}; return {done:true,hasCard:true,pageConfirmed:true,planId:el.getAttribute('data-pending-plan')||'',targetLabel:rowText('target'),changeSummary:rowText('change')}; } let pendingPlanApi=false; try{ const res=await fetch('/api/sessions/'+sid); if(res.ok){ const d=await res.json(); if(d&&d.pendingEditPlan) pendingPlanApi=true; } }catch(e){} const text=chatText(); if(/\\[EDIT_[A-Z_]+\\]/.test(text)) return {done:true,hasCard:false,pendingPlanApi,errorBubble:true,chatTail:text}; const input=document.getElementById('chat-input'); if(input&&input.disabled) window.__mgsrSawBusy=true; else if(window.__mgsrSawBusy&&input){ await new Promise(r=>setTimeout(r,1000)); return {done:true,hasCard:false,pendingPlanApi,roundEnded:true,chatTail:chatText()}; } if(window.__mgsrOutcomeTries>Math.ceil((__MGS_ROUND_TIMEOUT_MS__)/1500)){ return {done:false,hasCard:false,pendingPlanApi,timeout:true,chatTail:chatText()}; } await new Promise(r=>setTimeout(r,1300)); return null; })()",
+          "save": "outcome",
+          "timeout": 500000
+        },
+        { "screenshot": "mgsr-02-outcome" },
+        {
+          "eval": "(async () => { try{ const res=await fetch('/api/drafts/'+encodeURIComponent('__MGS_DRAFT_ID__')); const body=await res.json(); if(body&&typeof body.revision==='number'){ window.__mgsrRevisionBeforeAccept=body.revision; } const pp=(body&&body.reportPreviewPayload)||{}; const pr=(pp.regions||[]).find(r=>r.regionId==='__MGS_REGION_ID__'||r.id==='__MGS_REGION_ID__')||{}; return {ok:res.ok,status:res.status,revision:body?body.revision:null,definition:body?body.definition:null,targetPreviewMetrics:(pr.payload&&pr.payload.metrics)||null}; }catch(e){ return {ok:false,error:String(e&&e.message||e)}; } })()",
+          "save": "draftBeforeAccept",
+          "timeout": 30000
+        },
+        {
+          "eval": "(async () => { const live=Array.from(document.querySelectorAll('[data-unified-confirm-card]')).filter(el=>!el.closest('[data-history]')).filter(el=>{const b=el.querySelector('button[data-card-action=\\'accept\\']');return b&&!b.disabled;}); if(!live.length) return {clicked:false,reason:'no-live-confirm-card'}; const el=live[live.length-1]; const btn=el.querySelector('button[data-card-action=\\'accept\\']'); const planId=el.getAttribute('data-pending-plan')||''; btn.click(); return {clicked:true,planId}; })()",
+          "save": "accept"
+        },
+        {
+          "eval": "(async () => { const sid='__MGS_SESSION_ID__'; window.__mgsrAfterTries=(window.__mgsrAfterTries||0)+1; const chat=()=>{const c=document.getElementById('chat-scroll')||document.body; return ((c.innerText)||'').replace(/\\s+/g,' ').slice(-500);}; if(/\\[EDIT_[A-Z_]+\\]/.test(chat())) return {applied:false,skipped:'error-round',chatTail:chat()}; if(typeof window.__mgsrRevisionBeforeAccept!=='number') return {applied:false,skipped:'no-baseline-revision',chatTail:chat()}; window.__mgsrAccepted=window.__mgsrAccepted||(()=>{const live=Array.from(document.querySelectorAll('[data-unified-confirm-card]')).filter(el=>!el.closest('[data-history]')).some(el=>{const b=el.querySelector('button[data-card-action=\\'accept\\']');return b&&!b.disabled;}); return !live;})(); if(!window.__mgsrAccepted) return {applied:false,skipped:'no-accept',chatTail:chat()}; let body=null; try{ const res=await fetch('/api/drafts/'+encodeURIComponent('__MGS_DRAFT_ID__')); if(res.ok) body=await res.json(); }catch(e){} const rev=body?body.revision:null; if(typeof rev==='number'&&rev>window.__mgsrRevisionBeforeAccept){ return {applied:true,revisionBefore:window.__mgsrRevisionBeforeAccept,revisionAfter:rev,draftBody:body,chatTail:chat()}; } if(window.__mgsrAfterTries>80){ return {applied:false,timeout:true,revisionBefore:window.__mgsrRevisionBeforeAccept,revisionAfter:rev,draftBody:body,chatTail:chat()}; } await new Promise(r=>setTimeout(r,1400)); return null; })()",
+          "save": "afterAccept",
+          "timeout": 140000
+        },
+        { "screenshot": "mgsr-03-after-accept" }
+      ]
+    },
+    {
+      "name": "mgsr_reopen_and_measure",
+      "continueOnError": true,
+      "urlTemplate": "__MGS_BASE_URL__/playground/pages/workbench.html?session=__MGS_SESSION_ID__&r=__MGS_RUN_TS2__",
+      "steps": [
+        {
+          "eval": "(async () => { const REGION='__MGS_REGION_ID__'; const sid='__MGS_SESSION_ID__'; window.__mgsrFinalTries=(window.__mgsrFinalTries||0)+1; const rectOf=(el)=>{const r=el.getBoundingClientRect();const s=getComputedStyle(el);return {x:Math.round(r.x*10)/10,y:Math.round(r.y*10)/10,w:Math.round(r.width*10)/10,h:Math.round(r.height*10)/10,visible:r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'};}; let detail=null; try{ const res=await fetch('/api/sessions/'+sid); if(res.ok) detail=await res.json(); }catch(e){} const region=document.querySelector('[data-region-id=\\''+REGION+'\\']'); const blocks=region?Array.from(region.querySelectorAll('[data-region-metric]')):[]; if(!(detail&&detail.snapshot&&region&&blocks.length)){ if(window.__mgsrFinalTries>80) return {finalTimeout:true, regionVisible:!!region, regionRect:region?rectOf(region):null, metricBlocks:[]}; await new Promise(r=>setTimeout(r,600)); return null; } const pane=document.getElementById('draft-pane'); const regions=((detail&&detail.snapshot&&detail.snapshot.definition)||{}).regions||[]; const defRegion=regions.find(r=>r.id===REGION)||null; const neighbor=document.querySelector('[data-region-id=\\'__MGS_NEIGHBOR_ID__\\']'); const nb=regions.find(r=>r.id==='__MGS_NEIGHBOR_ID__')||null; return { sessionState:detail.state, componentType:defRegion&&defRegion.component?defRegion.component.type:null, regionVisible:true, regionRect:rectOf(region), metricBlocks:blocks.map(b=>({key:b.getAttribute('data-region-metric'),label:(((b.querySelector('.wtm-metric-label')||{}).textContent)||'').trim().slice(0,60),text:((b.textContent)||'').trim().slice(0,120),rect:rectOf(b)})), neighbor:{ visible:!!neighbor, rect:neighbor?rectOf(neighbor):null, name:nb?nb.name:null }, panelRect:pane?rectOf(pane):null, viewport:{w:window.innerWidth,h:window.innerHeight} }; })()",
+          "save": "finalLayout",
+          "timeout": 90000
+        },
+        { "screenshot": "mgsr-04-final" }
+      ]
+    }
+  ]
+}

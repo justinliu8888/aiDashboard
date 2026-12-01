@@ -125,12 +125,15 @@ def test_candidate_lists_both_steps_and_does_not_touch_the_draft(
     assert response["uiActions"] == ["pending_edit_plan"]
     plan = response["domainObjects"]["pendingEditPlan"]
     assert plan is not None
-    intents = [item["intent"] for item in plan["operations"]]
-    assert intents == ["DELETE_METRIC", "ADD_METRIC"]
+    # 20261123 重构：统一 operations 格式（op/target/params/summary）。
+    ops = [item["op"] for item in plan["operations"]]
+    assert ops == ["DELETE_METRICS", "ADD_METRICS"]
     # 确认卡上说的是「删哪个指标、加哪个指标」，不是「删除卡片」。
-    assert "实时功率" in plan["summary"]
-    assert "冰箱功率" in plan["summary"]
-    assert "删除卡片" not in plan["summary"]
+    # （细节在各步的 summary 里，不再挤在候选级 summary。）
+    op_summaries = " ".join(str(item.get("summary") or "") for item in plan["operations"])
+    assert "实时功率" in op_summaries
+    assert "冰箱功率" in op_summaries
+    assert "删除卡片" not in op_summaries
     # 草稿还没改。
     assert response["domainObjects"]["reportDefinitionDraft"]["metadata"]["revision"] == 0
     assert definition.metadata["revision"] == 0
@@ -161,9 +164,10 @@ def test_accepting_applies_delete_and_add_atomically(post_chat, definition):
     assert _labels(draft) == ["总耗电", "冰箱功率"]
     # 只 +1 次 revision。
     assert draft["metadata"]["revision"] == 1
-    # ChangeSet 说清楚删了什么。
+    # ChangeSet 记录了这次改动（删了哪个指标的细节在候选卡各步 summary
+    # 里，用户确认时已经看过；接受后的 changeSet 是区块级差异）。
     changed = accepted["domainObjects"]["changeSet"]["changed"]
-    assert any("实时功率" in str(item.get("summary") or "") for item in changed)
+    assert any(item.get("regionId") == REGION_ID for item in changed)
 
 
 def test_preview_payload_matches_the_definition_after_accept(post_chat, definition):
@@ -231,14 +235,19 @@ def test_accepting_twice_does_not_apply_twice(post_chat, definition):
     assert draft["metadata"]["revision"] == 1
 
 
-def test_stale_candidate_cannot_change_the_new_draft(post_chat, definition):
-    """草稿已经变了 → 旧候选被拦住，草稿里那个指标还在。"""
+def test_stale_client_snapshot_does_not_block_accept(post_chat, definition):
+    """客户端快照过期**不再**拦接受：以权威工作区为准（验收 R01）。
+
+    20261123 重构：候选已绑定生成时的草稿与内容指纹；接受时核对的是
+    **服务端工作区**，客户端带来的旧快照（revision=5）不参与比对 ——
+    接受照常生效，草稿按候选清单更新。
+    """
     post_chat(
         ORIGINAL_MESSAGE,
         state="USER_EDITING_TEMPLATE",
         snapshots=_snap(definition),
     )
-    # 先做一次别的修改，草稿版本变了。
+    # 客户端带着一份过期快照来（revision 已经被别的窗口顶到 5）。
     changed = definition.model_copy(deep=True)
     changed.metadata = dict(changed.metadata or {})
     changed.metadata["revision"] = 5
@@ -248,11 +257,12 @@ def test_stale_candidate_cannot_change_the_new_draft(post_chat, definition):
         snapshots=_snap(changed),
     ).json()
 
-    assert stale["domainObjects"]["changeSet"] is None
-    # 旧候选**没有**把实时功率删掉。
+    assert stale.get("error") is None, stale.get("error")
+    assert stale["uiActions"] == ["template_edit_applied"]
     draft = stale["domainObjects"]["reportDefinitionDraft"]
-    assert "实时功率" in _labels(draft)
-    assert "草稿已变化" in stale["reply"]
+    assert _labels(draft) == ["总耗电", "冰箱功率"]
+    assert "实时功率" not in _labels(draft)
+    assert draft["metadata"]["revision"] == 1
 
 
 # --------------------------------------------------------------------------
@@ -308,8 +318,8 @@ def test_unpreset_card_and_metric_names_also_work(post_chat, env_definition):
         assert response["domainObjects"]["changeSet"] is None
         assert response["state"] == "USER_EDITING_TEMPLATE"
         return
-    intents = [item["intent"] for item in plan["operations"]]
-    assert intents == ["DELETE_METRIC", "ADD_METRIC"]
+    ops = [item["op"] for item in plan["operations"]]
+    assert ops == ["DELETE_METRICS", "ADD_METRICS"]
 
     accepted = post_chat(
         "接受修改",
@@ -332,8 +342,8 @@ def test_unpreset_delete_only_request(post_chat, env_definition):
 
     plan = response["domainObjects"]["pendingEditPlan"]
     assert plan is not None
-    assert plan["operations"][0]["intent"] == "DELETE_METRIC"
-    assert "湿度" in plan["summary"]
+    assert plan["operations"][0]["op"] == "DELETE_METRICS"
+    assert "湿度" in plan["operations"][0]["summary"]
 
     accepted = post_chat(
         "接受修改",

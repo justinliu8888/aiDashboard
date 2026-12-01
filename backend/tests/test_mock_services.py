@@ -357,11 +357,17 @@ def test_same_definition_and_window_generate_identical_numbers():
 
 
 def test_generator_does_not_write_files_or_persist_anything(tmp_path, monkeypatch):
-    """生成器只在内存里出数：不落库、不写文件。"""
+    """生成器只在内存里出数：不落库、不写文件。
+
+    会话库夹具（conftest autouse）会在同一个 ``tmp_path`` 里先建
+    ``sessions.db`` —— 那不是生成器写的。以**调用前**的目录内容为基线，
+    断言生成器本身一个文件都不新增。
+    """
     monkeypatch.chdir(tmp_path)
     definition = _energy_report()
+    before = sorted(tmp_path.iterdir())
     generate_simulated_data(definition, _context())
-    assert list(tmp_path.iterdir()) == []
+    assert sorted(tmp_path.iterdir()) == before
 
 
 def test_unmatched_metric_still_produces_a_simulated_value():

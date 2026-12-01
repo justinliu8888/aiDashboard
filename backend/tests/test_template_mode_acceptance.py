@@ -463,39 +463,36 @@ def test_restored_session_regenerates_an_identical_payload():
 
 
 @requires_report_preview_payload
-def test_agreeing_the_draft_keeps_the_simulated_values_and_runs_the_trial():
-    """点「同意」：校验与试运行照跑，**示意数值一点没变**。
+def test_agreeing_the_draft_keeps_the_simulated_values_and_saves_the_draft():
+    """点「同意」：草稿直接落库，**示意数值一点没变**。
 
-    对应规格 #46 缝 1「点『同意』→ 校验与试运行照跑；示意数值不变」，
-    以及 ADR 0004 §2.4「点同意之后右侧数字不动」。
+    对应规格 #46 缝 1「点『同意』→ 示意数值不变」，以及 ADR 0004
+    §2.4「点同意之后右侧数字不动」。
 
-    同时验证存储隔离的另一半：模板态的**试运行结果也不落库** ——
-    它跑的是模拟业务数据，按规格 #46「模拟业务数据只存在于响应与内存」
-    只留在内存与响应里；读会话时按内存里的运行结果挂回响应
-    （``previewPayload`` 仍然是试运行结果的键，语义不变）。
+    20261123 重构 05 §1 之后「同意」直接落库保存，旧的「校验 → 试运行」
+    推进链下线：试运行产物 ``previewPayload`` 与运行台账
+    ``lastReportRun`` 不再产生。
 
-    待票05（GitHub #51）：依赖响应顶层与快照里的 ``reportPreviewPayload``。
+    存储隔离的口径不变：模拟业务数据只存在于响应与内存，读会话时按
+    定义与上下文**重新生成**挂回响应。
     """
     with acceptance_harness() as harness:
         plan = harness.request_plan("生成 A 机房最近 7 天能耗报表")
         confirmed = harness.confirm_plan(plan)
         before = confirmed[REPORT_PREVIEW_PAYLOAD_FIELD]
 
-        # 点「同意」→ 校验与试运行（内部控制消息按状态推进）。
-        harness.agree_draft()
-        for state in ("VALIDATING", "PREVIEWING", "PREVIEW_READY"):
-            harness.advance(state)
+        # 点「同意」→ 草稿直接落库（不再有旧的按状态推进链）。
+        agreed = harness.agree_draft()
+        assert agreed["error"] is None
 
-        # 模板态的试运行结果**不落库**（模拟业务数据不进持久化存储）。
+        # 模拟业务数据**不落库**；旧试运行产物与运行台账也不再产生。
         snapshot = harness.persisted_snapshot()
         assert "previewPayload" not in snapshot
-        # 运行标识与运行状态**照旧保存**（规格 #46：运行状态与运行标识可保存）。
-        assert snapshot["lastReportRun"]["reportRunId"]
-        # 模拟业务结果仍然**不落库**。
+        assert "lastReportRun" not in snapshot
         assert REPORT_PREVIEW_PAYLOAD_FIELD not in snapshot
-        # 但读会话时**仍然拿得到**试运行结果（响应级，内存里现取的）。
+        # 但读会话时**仍然拿得到**示意载荷（响应级，按定义现生成）。
         restored = harness.read_session_snapshot()
-        assert restored["previewPayload"]["regions"]
+        assert restored[REPORT_PREVIEW_PAYLOAD_FIELD]["regions"]
         # 示意数值一点没变（恢复出来的与确认那一轮逐字段相等）。
         assert restored[REPORT_PREVIEW_PAYLOAD_FIELD]["regions"] == before["regions"]
         assert restored[REPORT_PREVIEW_PAYLOAD_FIELD]["previewContext"] == before[

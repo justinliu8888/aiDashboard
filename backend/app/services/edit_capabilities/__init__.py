@@ -30,6 +30,14 @@ from app.services.edit_capabilities.base import (  # noqa: F401
 from app.services.edit_capabilities import blocks as _blocks  # noqa: F401
 from app.services.edit_capabilities import binding_component as _binding_component  # noqa: F401
 from app.services.edit_capabilities import chart_component as _chart_component  # noqa: F401
+from app.services.edit_capabilities import conditional_style as _conditional_style  # noqa: F401
+from app.services.edit_capabilities import extended_component as _extended_component  # noqa: F401
+from app.services.edit_capabilities import interaction_component as _interaction_component  # noqa: F401
+from app.services.edit_capabilities import layout_component as _layout_component  # noqa: F401
+from app.services.edit_capabilities import metric_membership as _metric_membership  # noqa: F401
+from app.services.edit_capabilities import page_output as _page_output  # noqa: F401
+from app.services.edit_capabilities import parameter_config as _parameter_config  # noqa: F401
+from app.services.edit_capabilities import region_meta as _region_meta  # noqa: F401
 from app.services.edit_capabilities import table_component as _table_component  # noqa: F401
 from app.services.edit_capabilities import text_metric as _text_metric  # noqa: F401
 from app.services.edit_capabilities.chart_data import (  # noqa: F401

@@ -1084,15 +1084,23 @@ class ReportDesignService:
             uiActions=["restart_from_template_editing"],
         )
         response.designPhase = DESIGN_PHASE_PLAN_NEEDED
+        # 顶部「重新生成」（20261123 重构 01 §草稿入口与顶部按钮）：
+        # 复位之外还要**作废旧候选、排队中的修改要求和旧菜单**，
+        # 解除当前会话对旧草稿的编辑绑定；已生成的草稿及其历史**保留**。
+        #
+        # **清理必须在复位事务里**（验收 R04）：先清后复位的写法一旦复位
+        # 失败（DESIGN_RESET_FAILED），候选和排队已经被清掉 —— 现场丢了。
+        # 这里的清理全部落进 ``write_restart``（与阶段复位同一笔事务）。
         write_turn = self._make_write_turn(request, response)
 
         def write_restart(connection) -> None:
             write_turn(connection)
-            # 选择锁一并清掉：这份菜单已经作废，锁留着会让下一句自由
-            # 输入被「必须从菜单里选」挡住。
+            session_key = self.session_key(request)
             connection.execute(
-                "UPDATE sessions SET pending_choice = NULL WHERE id = ?",
-                (self.session_key(request),),
+                "UPDATE sessions SET pending_choice = NULL, pending_edit_plan = NULL, "
+                "snapshot = json_remove(snapshot, '$.draftId', '$.queuedEditRequests') "
+                "WHERE id = ?",
+                (session_key,),
             )
 
         try:
@@ -1413,11 +1421,19 @@ class ReportDesignService:
             # 顺序不能反：write_turn_inline 对新会话是 INSERT，
             # 菜单的 UPDATE 必须在会话行建好之后。
             write_turn(connection)
+            # 20261123 重构 05 §1：草稿就绪进入统一编辑状态，**不再挂**
+            # 「请选择下一步操作」菜单 —— pending_choice 写 NULL（没有
+            # 待答菜单；有效的修改确认卡与方案确认卡各自按候选恢复）。
+            question = response.questions[0] if response.questions else None
             connection.execute(
                 "UPDATE sessions SET pending_choice = ? WHERE id = ?",
-                (json.dumps({"state": response.state.value,
-                             "question": response.questions[0].model_dump(mode="json")},
-                            ensure_ascii=False),
+                (json.dumps(
+                    {
+                        "state": response.state.value,
+                        "question": question.model_dump(mode="json"),
+                    },
+                    ensure_ascii=False,
+                ) if question is not None else None,
                  session_key),
             )
 
@@ -2255,10 +2271,17 @@ class ReportDesignService:
 
         response = AgentResponse(
             conversationId=request.conversationId,
-            state=AgentState.WAITING_USER_CONFIRM,
+            # 统一编辑状态（20261123 重构 05 §1）：草稿就绪即进入编辑态，
+            # 不再挂「请选择下一步操作」菜单锁 —— 聊天框直接可用，
+            # 修改要求从输入框直接提（规则/ReAct → 确认卡）。
+            state=AgentState.USER_EDITING_TEMPLATE,
             designSessionId=request.context.designSessionId,
             designPhase=DESIGN_PHASE_DRAFT_READY,
-            reply=reply,
+            reply=(
+                reply
+                + "\n可以直接在下面输入修改要求（例如「把标题字号改成 24」），"
+                "确认卡核对后才会更新草稿。"
+            ),
             domainObjects=AgentResponseDomainObjects(
                 reportDefinitionDraft=draft_obj,
                 # 策略优先用**服务端**当前那份（重复确认时用户可能已经改过），
@@ -2267,13 +2290,7 @@ class ReportDesignService:
                 reportPlan=plan,
                 templateDesign=template or None,
             ),
-            # 下一步菜单复用既有的待确认选项契约，不新造 question id。
-            questions=[AgentQuestion(
-                id="template_edit_confirm", prompt="请选择下一步操作：", expects="SINGLE_CHOICE",
-                selectionOnly=True, options=[{"value": v, "label": v} for v in ("同意", "修改", "重新开始")],
-                allowsOther=True, otherLabel="其他", otherPlaceholder="直接输入修改要求",
-            )],
-            uiActions=["confirm_framework", "draft_ready"],
+            uiActions=["confirm_framework", "draft_ready", "template_editing"],
             debug={
                 "designPhase": DESIGN_PHASE_DRAFT_READY,
                 "designOutcome": "draft_duplicate" if duplicate else "draft_ready",

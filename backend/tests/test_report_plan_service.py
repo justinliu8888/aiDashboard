@@ -349,6 +349,20 @@ def test_result_serializes_with_the_frozen_top_level_field_set():
         "explicitComponentType",
         "selectionReason",
         "columns",
+        # 第四批：第四批的新组件在板块里带 fieldBindings（字段绑定声明）。
+        "fieldBindings",
+        # 第四批：纯说明板块（text）的正文（其它板块是 None）。
+        "description",
+        # 第五批：参数面板的 parameters（参数定义）、conditionalStyles
+        # （条件样式）与 comparisons（比较周期）—— 其它板块都是 None。
+        "parameters",
+        "conditionalStyles",
+        "comparisons",
+        # 第六批：板块可以声明**生成后默认隐藏**（定义保留、不进正文）。
+        # 用户没提隐藏时就是 None。
+        "hidden",
+        # 第七批：交互板块带 interaction（交互声明）—— 其它板块是 None。
+        "interaction",
     }
 
 

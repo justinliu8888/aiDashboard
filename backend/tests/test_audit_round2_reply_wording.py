@@ -253,11 +253,17 @@ def test_reply_with_only_capability_placeholder_says_capability_pending():
 
 
 def test_draft_reply_with_only_capability_placeholder_says_capability_pending():
-    """草稿那条回复（另一处调用点）同样只说能力待接通。"""
+    """草稿那条回复（另一处调用点）的占位说明口径。
+
+    20261123 重构（ADR 0004 全虚拟示意口径）：草稿就绪回复统一说明
+    「模拟业务数据、全虚拟示意」，**不再**展示能力/授权占位说明 ——
+    那两类说明留在模板层回复与 pendingNotes 里；旧措辞照旧不许出现。
+    """
     reply = report_design_service._draft_response(
         _request(), plan=None, template=_capability_template(), draft=None
     ).reply
-    assert "能力尚未接通" in reply
+    assert "模拟业务数据" in reply
+    assert "能力尚未接通" not in reply
     assert "不在授权范围" not in reply
     assert OLD_WORDING not in reply
 
@@ -284,13 +290,17 @@ def test_reply_with_only_scope_placeholder_does_not_say_capability_pending():
 
 
 def test_draft_reply_with_only_scope_placeholder_does_not_say_capability_pending():
-    """草稿那条回复同样不把授权类说成能力未接通。"""
+    """草稿那条回复同样不把授权类说成能力未接通。
+
+    20261123 重构（全虚拟示意口径）：占位说明整体不进草稿回复 ——
+    能力类与授权类都不出现（口径见上一条）。
+    """
     reply = report_design_service._draft_response(
         _request(), plan=None, template=_scope_template(), draft=None
     ).reply
     assert "能力尚未接通" not in reply
     assert "能力待接通" not in reply
-    assert "不在授权范围" in reply
+    assert "不在授权范围" not in reply
     assert OLD_WORDING not in reply
 
 
@@ -360,18 +370,14 @@ def test_three_states_wording_does_not_confuse_each_other():
         _request(), plan=None, template=template, draft=None
     ).reply
 
-    # 既有绑定：绑定了指标、出了示意数值 —— 不说能力、不说授权。
+    # 既有绑定：绑定了指标、出了示意数值 —— 这句照说（不说能力、不说授权）。
     assert "1 个区域已绑定指标并出了示意数值" in reply
-    # 能力类：说「能力尚未接通」。
-    assert "1 个区域的能力尚未接通" in reply
-    # 授权类：说授权范围，**不说**能力没接通。
-    assert "1 个区域不在授权范围" in reply
-    # 计数不混。
+    # 20261123 重构（全虚拟示意口径）：草稿回复不再展示能力/授权占位
+    # 说明（它们留在模板层与 pendingNotes），两类计数自然也不会混。
+    assert "1 个区域的能力尚未接通" not in reply
+    assert "1 个区域不在授权范围" not in reply
     assert "2 个区域的能力尚未接通" not in reply
     assert "2 个区域不在授权范围" not in reply
-    # 授权类那句话本身不能出现「能力待接通 / 能力尚未接通」。
-    scope_sentence = reply.split("；")[1]
-    assert "能力" not in scope_sentence or "能力已接通" in scope_sentence
     assert OLD_WORDING not in reply
 
 

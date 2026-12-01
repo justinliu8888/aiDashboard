@@ -239,29 +239,43 @@ def _extract_facts(record: Any, session_id: str | None = None) -> dict[str, Any]
     """
     snapshot = record.snapshot if isinstance(record.snapshot, dict) else {}
 
+    # **统一读取**（版本与候选确认共用链路）：会话绑定草稿时，当前草稿
+    # 的定义与版本以工作区一次一致性读取为准；绑定但读不到 → 如实报
+    # 「读不到」。会话阶段 / 保存版本 / 运行记录仍各读原有来源。
+    parsed: ReportDefinitionDraft | None = None
+    bound_revision: int | None = None
+    bound_failed = False
+    try:
+        from app.services.edit_item_service import read_bound_draft
+
+        bound = read_bound_draft(session_id)
+    except Exception:
+        bound = None
+        bound_failed = True
+    else:
+        if bound is not None:
+            parsed = bound.definition
+            bound_revision = int(bound.revision)
+
     definition = snapshot.get("definition")
-    draft_unreadable = False
-    if isinstance(definition, dict):
+    draft_unreadable = bool(bound_failed)
+    if parsed is None and not bound_failed and isinstance(definition, dict):
         try:
             parsed = ReportDefinitionDraft.model_validate(definition)
         except ValidationError:
             parsed = None
             draft_unreadable = True
-        if parsed is not None:
-            metadata = parsed.metadata or {}
-            draft = {
-                "exists": True,
-                "name": str(metadata.get("name") or ""),
-                "revision": _as_int(metadata.get("revision")),
-                "regionCount": len(parsed.regions or []),
-            }
-        else:
-            draft = {
-                "exists": False,
-                "name": "",
-                "revision": None,
-                "regionCount": 0,
-            }
+    if parsed is not None:
+        metadata = parsed.metadata or {}
+        draft = {
+            "exists": True,
+            "name": str(metadata.get("name") or ""),
+            # **工作区编辑版本**优先（统一读取链）：快照里的
+            # metadata.revision 是页面展示戳，与工作区版本是两个口径。
+            "revision": bound_revision if bound_revision is not None
+            else _as_int(metadata.get("revision")),
+            "regionCount": len(parsed.regions or []),
+        }
     else:
         draft = {
             "exists": False,

@@ -1,0 +1,1248 @@
+{
+  "schemaVersion": "1.0",
+  "metadata": {
+    "name": "第三批连续验收起点草稿",
+    "description": "第三批验收起点：条件样式 / 条件显示 / 空态失败 / 窗口与质量",
+    "revision": 1,
+    "status": "DRAFT",
+    "tags": [
+      "acceptance",
+      "batch3",
+      "conditional-style"
+    ],
+    "sourceMode": "simulated",
+    "templateBinding": {
+      "templateId": "rtpl_4464dfd1349b",
+      "templateRevision": 1,
+      "planId": "rplan_3da9a7c54c29",
+      "planRevision": 1,
+      "definitionId": "rplan_3da9a7c54c29",
+      "definitionVersion": 1
+    },
+    "pendingNotes": [],
+    "acceptanceProfile": "batch3_acceptance"
+  },
+  "parameters": {
+    "showTrend": {
+      "type": "BOOLEAN",
+      "label": "显示趋势",
+      "required": false,
+      "defaultValue": true,
+      "constraints": {
+        "minimum": null,
+        "maximum": null,
+        "allowedValues": null
+      },
+      "optionSourceRef": null,
+      "editable": false
+    }
+  },
+  "policyBinding": {
+    "policyRef": "policy_pending",
+    "allowedOverrides": [
+      "TIME_WINDOW",
+      "GRAIN"
+    ],
+    "executionMode": "MANUAL_ONLY"
+  },
+  "defaults": {
+    "locale": "zh-CN",
+    "scope": {
+      "subjectRef": "machine_room",
+      "selectors": {
+        "machineRoomId": [
+          "room_a"
+        ]
+      }
+    },
+    "source": {
+      "sourceRef": "catalog.machine_room.energy",
+      "sourceVersion": "1.0",
+      "subjectRef": "machine_room"
+    },
+    "timeWindow": {
+      "type": "CALENDAR",
+      "timezone": "Asia/Shanghai",
+      "anchor": {
+        "type": "CONTEXT",
+        "path": "runtime.logicalTime"
+      },
+      "unit": "DAY",
+      "offset": -1,
+      "count": 1
+    },
+    "grain": {
+      "unit": "HOUR"
+    },
+    "preFilters": []
+  },
+  "page": {
+    "arrangement": {
+      "mode": "GRID",
+      "columns": 12,
+      "gap": {
+        "value": 12,
+        "unit": "PX"
+      }
+    },
+    "margins": {
+      "top": {
+        "value": 10,
+        "unit": "MM"
+      },
+      "right": {
+        "value": 10,
+        "unit": "MM"
+      },
+      "bottom": {
+        "value": 10,
+        "unit": "MM"
+      },
+      "left": {
+        "value": 10,
+        "unit": "MM"
+      }
+    }
+  },
+  "theme": {
+    "themeRef": "theme_default",
+    "version": "1.0"
+  },
+  "datasets": {
+    "ds_room_energy": {
+      "sourceRef": "catalog.machine_room.energy",
+      "sourceVersion": "1.0",
+      "subjectRef": "machine_room",
+      "fields": {
+        "deviceId": {
+          "sourceFieldRef": "deviceId",
+          "dataType": "STRING",
+          "semanticType": "IDENTIFIER"
+        },
+        "deviceName": {
+          "sourceFieldRef": "deviceName",
+          "dataType": "STRING"
+        },
+        "deviceType": {
+          "sourceFieldRef": "deviceType",
+          "dataType": "STRING",
+          "semanticType": "CATEGORY"
+        },
+        "timestamp": {
+          "sourceFieldRef": "timestamp",
+          "dataType": "DATETIME",
+          "semanticType": "TIMESTAMP"
+        },
+        "energyKwh": {
+          "sourceFieldRef": "energyKwh",
+          "dataType": "DECIMAL",
+          "semanticType": "INTERVAL_ENERGY",
+          "unit": "kWh"
+        }
+      }
+    }
+  },
+  "pipelines": {},
+  "regions": [
+    {
+      "id": "region_b3_online_rate",
+      "name": "在线率",
+      "role": "SUMMARY",
+      "layout": {
+        "placement": {
+          "type": "GRID",
+          "column": 1,
+          "row": 1,
+          "columnSpan": 4,
+          "rowSpan": 1
+        }
+      },
+      "context": {
+        "timeWindow": {
+          "mode": "REPLACE",
+          "value": {
+            "type": "CALENDAR",
+            "timezone": "Asia/Shanghai",
+            "anchor": {
+              "type": "CONTEXT",
+              "path": "runtime.logicalTime"
+            },
+            "unit": "DAY",
+            "offset": -1,
+            "count": 1
+          }
+        },
+        "grain": {
+          "mode": "REPLACE",
+          "value": {
+            "unit": "HOUR"
+          }
+        }
+      },
+      "data": {
+        "inputs": {
+          "main": {
+            "type": "DATASET",
+            "datasetRef": "ds_room_energy",
+            "periodRef": "CURRENT"
+          }
+        },
+        "pipeline": {
+          "nodes": [
+            {
+              "id": "n_total",
+              "type": "METRIC",
+              "inputs": [
+                "input:main"
+              ],
+              "metricRef": ""
+            }
+          ],
+          "outputs": {
+            "main": {
+              "nodeRef": "node:n_total",
+              "expectedFields": {
+                "energyKwh": {
+                  "dataType": "DECIMAL",
+                  "unit": "kWh"
+                }
+              }
+            }
+          }
+        }
+      },
+      "binding": {
+        "outputRef": "output:main"
+      },
+      "component": {
+        "type": "METRIC_CARD",
+        "metric": {
+          "id": "m_online_rate",
+          "label": "在线率",
+          "fieldRef": "onlineRate",
+          "format": {
+            "kind": "PERCENT",
+            "precision": 1
+          },
+          "comparisonFieldRef": null,
+          "iconRef": null
+        }
+      },
+      "templateBinding": {
+        "dataStatus": "placeholder",
+        "placeholderReason": "模拟示例数据，仅用于核对版式。仅模拟展示、业务口径待确认",
+        "dataSourceLabel": "模拟数据（能耗 Mock 源，非生产事实表）",
+        "metricRefs": [],
+        "sourceMode": "simulated",
+        "pendingReason": "模拟示例数据，仅用于核对版式。仅模拟展示、业务口径待确认",
+        "previewSpec": {
+          "role": "SUMMARY",
+          "kind": "generic",
+          "unit": null,
+          "sourceMode": "simulated",
+          "capabilityPending": false,
+          "clarification": null,
+          "columns": [],
+          "metrics": [
+            {
+              "metricKey": "metric.b3.online_rate",
+              "label": "在线率",
+              "kind": "generic",
+              "unit": null,
+              "capabilityPending": false,
+              "pendingReason": null,
+              "bindingKind": "simulated",
+              "simulatedId": "simulated.b3.online_rate",
+              "deterministicScope": {
+                "scope": "metric_family",
+                "seedKey": "online_rate"
+              }
+            }
+          ]
+        }
+      },
+      "format": {
+        "kind": "PERCENT",
+        "precision": 1
+      }
+    },
+    {
+      "id": "region_b3_energy_detail",
+      "name": "设备耗电明细",
+      "role": "DETAIL",
+      "layout": {
+        "placement": {
+          "type": "GRID",
+          "column": 1,
+          "row": 2,
+          "columnSpan": 12,
+          "rowSpan": 1
+        }
+      },
+      "context": {
+        "timeWindow": {
+          "mode": "REPLACE",
+          "value": {
+            "type": "CALENDAR",
+            "timezone": "Asia/Shanghai",
+            "anchor": {
+              "type": "CONTEXT",
+              "path": "runtime.logicalTime"
+            },
+            "unit": "DAY",
+            "offset": -1,
+            "count": 1
+          }
+        },
+        "grain": {
+          "mode": "REPLACE",
+          "value": {
+            "unit": "HOUR"
+          }
+        }
+      },
+      "data": {
+        "inputs": {
+          "main": {
+            "type": "DATASET",
+            "datasetRef": "ds_room_energy",
+            "periodRef": "CURRENT"
+          }
+        },
+        "pipeline": {
+          "nodes": [
+            {
+              "id": "n_resample",
+              "type": "RESAMPLE",
+              "inputs": [
+                "input:main"
+              ],
+              "timeFieldRef": "timestamp",
+              "grain": {
+                "unit": "HOUR"
+              },
+              "measures": [
+                {
+                  "asField": "energyKwh",
+                  "aggregation": "SUM",
+                  "fieldRef": "energyKwh"
+                }
+              ]
+            }
+          ],
+          "outputs": {
+            "main": {
+              "nodeRef": "node:n_resample",
+              "expectedFields": {
+                "timestamp": {
+                  "dataType": "DATETIME"
+                },
+                "energyKwh": {
+                  "dataType": "DECIMAL",
+                  "unit": "kWh"
+                }
+              }
+            }
+          }
+        }
+      },
+      "binding": {
+        "outputRef": "output:main"
+      },
+      "component": {
+        "type": "TABLE",
+        "columns": [
+          {
+            "id": "col_1",
+            "label": "设备名称",
+            "fieldRef": "deviceName",
+            "format": {
+              "kind": "TEXT"
+            },
+            "width": {
+              "value": 180,
+              "unit": "PX"
+            },
+            "style": {
+              "textAlign": "LEFT"
+            }
+          },
+          {
+            "id": "col_2",
+            "label": "耗电量",
+            "fieldRef": "energyKwh",
+            "format": {
+              "kind": "NUMBER",
+              "precision": 0,
+              "unitLabel": "kWh"
+            }
+          },
+          {
+            "id": "col_3",
+            "label": "状态",
+            "fieldRef": "status",
+            "format": {
+              "kind": "TEXT"
+            },
+            "width": {
+              "value": 120,
+              "unit": "PX"
+            },
+            "style": {
+              "textAlign": "LEFT"
+            }
+          }
+        ],
+        "groupRowsBy": [],
+        "rowNumber": true,
+        "pageSize": null,
+        "frozenColumnCount": 0,
+        "summaries": []
+      },
+      "templateBinding": {
+        "dataStatus": "bound",
+        "placeholderReason": null,
+        "dataSourceLabel": "模拟数据（能耗 Mock 源，非生产事实表）",
+        "metricRefs": [
+          "metric.machine_room.total_energy"
+        ],
+        "sourceMode": "simulated",
+        "pendingReason": "本区域数值为模拟业务数据，接入真实数据后自动替换。",
+        "previewSpec": {
+          "role": "DETAIL",
+          "kind": "energy",
+          "unit": "kWh",
+          "sourceMode": "simulated",
+          "capabilityPending": false,
+          "clarification": null,
+          "columns": [
+            {
+              "id": "col_1",
+              "label": "设备名称",
+              "fieldRef": "deviceName",
+              "valueType": "device_name",
+              "semanticKind": "generic",
+              "deterministicScope": {
+                "scope": "region",
+                "seedKey": "region_b3"
+              }
+            },
+            {
+              "id": "col_2",
+              "label": "耗电量",
+              "fieldRef": "energyKwh",
+              "valueType": "energy",
+              "semanticKind": "energy",
+              "deterministicScope": {
+                "scope": "region",
+                "seedKey": "region_b3"
+              },
+              "unit": "kWh"
+            },
+            {
+              "id": "col_3",
+              "label": "状态",
+              "fieldRef": "status",
+              "valueType": "text",
+              "semanticKind": "generic",
+              "deterministicScope": {
+                "scope": "region",
+                "seedKey": "region_b3"
+              }
+            }
+          ],
+          "metrics": []
+        }
+      },
+      "format": {
+        "precision": 0
+      }
+    },
+    {
+      "id": "region_b3_energy_rank",
+      "name": "设备耗电排名",
+      "role": "DETAIL",
+      "layout": {
+        "placement": {
+          "type": "GRID",
+          "column": 1,
+          "row": 3,
+          "columnSpan": 12,
+          "rowSpan": 1
+        }
+      },
+      "context": {
+        "timeWindow": {
+          "mode": "REPLACE",
+          "value": {
+            "type": "CALENDAR",
+            "timezone": "Asia/Shanghai",
+            "anchor": {
+              "type": "CONTEXT",
+              "path": "runtime.logicalTime"
+            },
+            "unit": "DAY",
+            "offset": -1,
+            "count": 1
+          }
+        },
+        "grain": {
+          "mode": "REPLACE",
+          "value": {
+            "unit": "HOUR"
+          }
+        }
+      },
+      "data": {
+        "inputs": {
+          "main": {
+            "type": "DATASET",
+            "datasetRef": "ds_room_energy",
+            "periodRef": "CURRENT"
+          }
+        },
+        "pipeline": {
+          "nodes": [
+            {
+              "id": "n_resample",
+              "type": "RESAMPLE",
+              "inputs": [
+                "input:main"
+              ],
+              "timeFieldRef": "timestamp",
+              "grain": {
+                "unit": "HOUR"
+              },
+              "measures": [
+                {
+                  "asField": "energyKwh",
+                  "aggregation": "SUM",
+                  "fieldRef": "energyKwh"
+                }
+              ]
+            }
+          ],
+          "outputs": {
+            "main": {
+              "nodeRef": "node:n_resample",
+              "expectedFields": {
+                "timestamp": {
+                  "dataType": "DATETIME"
+                },
+                "energyKwh": {
+                  "dataType": "DECIMAL",
+                  "unit": "kWh"
+                }
+              }
+            }
+          }
+        }
+      },
+      "binding": {
+        "outputRef": "output:main"
+      },
+      "component": {
+        "type": "CHART",
+        "chartKind": "BAR",
+        "encodings": [
+          {
+            "channel": "X",
+            "fieldRef": "deviceName"
+          },
+          {
+            "channel": "Y",
+            "fieldRef": "energyKwh"
+          }
+        ],
+        "tooltipFields": [],
+        "axes": {
+          "x": {},
+          "y": {}
+        },
+        "legend": true,
+        "seriesColors": {
+          "metric.b3.energy": "#1F77B4"
+        }
+      },
+      "templateBinding": {
+        "dataStatus": "bound",
+        "placeholderReason": null,
+        "dataSourceLabel": "模拟数据（能耗 Mock 源，非生产事实表）",
+        "metricRefs": [
+          "metric.machine_room.total_energy"
+        ],
+        "sourceMode": "simulated",
+        "pendingReason": "本区域数值为模拟业务数据，接入真实数据后自动替换。",
+        "previewSpec": {
+          "role": "DETAIL",
+          "kind": "energy",
+          "unit": "kWh",
+          "sourceMode": "simulated",
+          "capabilityPending": false,
+          "clarification": null,
+          "columns": [],
+          "metrics": [
+            {
+              "metricKey": "metric.b3.energy",
+              "label": "耗电量",
+              "kind": "energy",
+              "unit": "kWh",
+              "capabilityPending": false,
+              "pendingReason": null,
+              "bindingKind": "simulated",
+              "simulatedId": "simulated.b3.energy",
+              "deterministicScope": {
+                "scope": "metric_family",
+                "seedKey": "energy"
+              }
+            }
+          ]
+        }
+      },
+      "format": {
+        "precision": 0
+      }
+    },
+    {
+      "id": "region_b3_energy_trend",
+      "name": "耗电趋势",
+      "role": "TREND",
+      "layout": {
+        "placement": {
+          "type": "GRID",
+          "column": 1,
+          "row": 4,
+          "columnSpan": 12,
+          "rowSpan": 1
+        }
+      },
+      "context": {
+        "timeWindow": {
+          "mode": "REPLACE",
+          "value": {
+            "type": "CALENDAR",
+            "timezone": "Asia/Shanghai",
+            "anchor": {
+              "type": "CONTEXT",
+              "path": "runtime.logicalTime"
+            },
+            "unit": "DAY",
+            "offset": -7,
+            "count": 7
+          }
+        },
+        "grain": {
+          "mode": "REPLACE",
+          "value": {
+            "unit": "HOUR"
+          }
+        }
+      },
+      "data": {
+        "inputs": {
+          "main": {
+            "type": "DATASET",
+            "datasetRef": "ds_room_energy",
+            "periodRef": "CURRENT"
+          }
+        },
+        "pipeline": {
+          "nodes": [
+            {
+              "id": "n_resample",
+              "type": "RESAMPLE",
+              "inputs": [
+                "input:main"
+              ],
+              "timeFieldRef": "timestamp",
+              "grain": {
+                "unit": "HOUR"
+              },
+              "measures": [
+                {
+                  "asField": "energyKwh",
+                  "aggregation": "SUM",
+                  "fieldRef": "energyKwh"
+                }
+              ]
+            }
+          ],
+          "outputs": {
+            "main": {
+              "nodeRef": "node:n_resample",
+              "expectedFields": {
+                "timestamp": {
+                  "dataType": "DATETIME"
+                },
+                "energyKwh": {
+                  "dataType": "DECIMAL",
+                  "unit": "kWh"
+                }
+              }
+            }
+          }
+        }
+      },
+      "binding": {
+        "outputRef": "output:main"
+      },
+      "component": {
+        "type": "CHART",
+        "chartKind": "LINE",
+        "encodings": [
+          {
+            "channel": "X",
+            "fieldRef": "timestamp"
+          },
+          {
+            "channel": "Y",
+            "fieldRef": "energyKwh"
+          }
+        ],
+        "tooltipFields": [],
+        "axes": {
+          "x": {},
+          "y": {}
+        },
+        "legend": true,
+        "seriesColors": {
+          "metric.b3.trend.a": "#1F77B4",
+          "metric.b3.trend.b": "#2CA02C"
+        }
+      },
+      "templateBinding": {
+        "dataStatus": "bound",
+        "placeholderReason": null,
+        "dataSourceLabel": "模拟数据（能耗 Mock 源，非生产事实表）",
+        "metricRefs": [
+          "metric.machine_room.total_energy"
+        ],
+        "sourceMode": "simulated",
+        "pendingReason": "本区域数值为模拟业务数据，接入真实数据后自动替换。",
+        "previewSpec": {
+          "role": "TREND",
+          "kind": "energy",
+          "unit": "kWh",
+          "sourceMode": "simulated",
+          "capabilityPending": false,
+          "clarification": null,
+          "columns": [],
+          "metrics": [
+            {
+              "metricKey": "metric.b3.trend.a",
+              "label": "设备A",
+              "kind": "energy",
+              "unit": "kWh",
+              "capabilityPending": false,
+              "pendingReason": null,
+              "bindingKind": "simulated",
+              "simulatedId": "simulated.b3.trend_a",
+              "deterministicScope": {
+                "scope": "metric_family",
+                "seedKey": "trend_a"
+              }
+            },
+            {
+              "metricKey": "metric.b3.trend.b",
+              "label": "设备B",
+              "kind": "energy",
+              "unit": "kWh",
+              "capabilityPending": false,
+              "pendingReason": null,
+              "bindingKind": "simulated",
+              "simulatedId": "simulated.b3.trend_b",
+              "deterministicScope": {
+                "scope": "metric_family",
+                "seedKey": "trend_b"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "role": "NOTES",
+      "component": {
+        "type": "TEXT",
+        "content": {
+          "format": "PLAIN",
+          "template": "请核对设备运行情况",
+          "bindings": {
+            "anomalyCount": {
+              "type": "FIELD",
+              "fieldRef": "totalAlarmCount"
+            }
+          }
+        },
+        "title": "异常说明",
+        "headingLevel": null
+      },
+      "context": {
+        "timeWindow": {
+          "mode": "REPLACE",
+          "value": {
+            "type": "CALENDAR",
+            "timezone": "Asia/Shanghai",
+            "anchor": {
+              "type": "CONTEXT",
+              "path": "runtime.logicalTime"
+            },
+            "unit": "DAY",
+            "offset": -1,
+            "count": 1
+          }
+        },
+        "grain": {
+          "mode": "REPLACE",
+          "value": {
+            "unit": "HOUR"
+          }
+        }
+      },
+      "id": "region_b3_anomaly_note",
+      "name": "异常说明",
+      "layout": {
+        "placement": {
+          "type": "GRID",
+          "column": 1,
+          "row": 5,
+          "columnSpan": 12,
+          "rowSpan": 1
+        }
+      },
+      "templateBinding": {
+        "dataStatus": "placeholder",
+        "placeholderReason": "模拟示例数据，仅用于核对版式。仅模拟展示、业务口径待确认",
+        "dataSourceLabel": null,
+        "metricRefs": [],
+        "sourceMode": "simulated",
+        "pendingReason": "模拟示例数据，仅用于核对版式。仅模拟展示、业务口径待确认",
+        "previewSpec": {
+          "role": "NOTES",
+          "kind": "generic",
+          "unit": null,
+          "sourceMode": "simulated",
+          "capabilityPending": false,
+          "clarification": null,
+          "columns": [],
+          "metrics": []
+        }
+      }
+    },
+    {
+      "id": "region_b3_status_check",
+      "name": "状态检查表",
+      "role": "DETAIL",
+      "layout": {
+        "placement": {
+          "type": "GRID",
+          "column": 1,
+          "row": 6,
+          "columnSpan": 12,
+          "rowSpan": 1
+        }
+      },
+      "context": {
+        "timeWindow": {
+          "mode": "REPLACE",
+          "value": {
+            "type": "CALENDAR",
+            "timezone": "Asia/Shanghai",
+            "anchor": {
+              "type": "CONTEXT",
+              "path": "runtime.logicalTime"
+            },
+            "unit": "DAY",
+            "offset": -1,
+            "count": 1
+          }
+        },
+        "grain": {
+          "mode": "REPLACE",
+          "value": {
+            "unit": "HOUR"
+          }
+        }
+      },
+      "data": {
+        "inputs": {
+          "main": {
+            "type": "DATASET",
+            "datasetRef": "ds_room_energy",
+            "periodRef": "CURRENT"
+          }
+        },
+        "pipeline": {
+          "nodes": [
+            {
+              "id": "n_resample",
+              "type": "RESAMPLE",
+              "inputs": [
+                "input:main"
+              ],
+              "timeFieldRef": "timestamp",
+              "grain": {
+                "unit": "HOUR"
+              },
+              "measures": [
+                {
+                  "asField": "energyKwh",
+                  "aggregation": "SUM",
+                  "fieldRef": "energyKwh"
+                }
+              ]
+            }
+          ],
+          "outputs": {
+            "main": {
+              "nodeRef": "node:n_resample",
+              "expectedFields": {
+                "timestamp": {
+                  "dataType": "DATETIME"
+                },
+                "energyKwh": {
+                  "dataType": "DECIMAL",
+                  "unit": "kWh"
+                }
+              }
+            }
+          }
+        }
+      },
+      "binding": {
+        "outputRef": "output:main"
+      },
+      "component": {
+        "type": "TABLE",
+        "columns": [
+          {
+            "id": "col_1",
+            "label": "检查项",
+            "fieldRef": "checkName",
+            "format": {
+              "kind": "TEXT"
+            },
+            "width": {
+              "value": 220,
+              "unit": "PX"
+            },
+            "style": {
+              "textAlign": "LEFT"
+            }
+          },
+          {
+            "id": "col_2",
+            "label": "结果",
+            "fieldRef": "result",
+            "format": {
+              "kind": "TEXT"
+            },
+            "width": {
+              "value": 120,
+              "unit": "PX"
+            },
+            "style": {
+              "textAlign": "LEFT"
+            }
+          },
+          {
+            "id": "col_3",
+            "label": "检查时间",
+            "fieldRef": "checkedAt",
+            "format": {
+              "kind": "DATETIME"
+            },
+            "width": {
+              "value": 200,
+              "unit": "PX"
+            }
+          }
+        ],
+        "groupRowsBy": [],
+        "rowNumber": true,
+        "pageSize": null,
+        "frozenColumnCount": 0,
+        "summaries": []
+      },
+      "templateBinding": {
+        "dataStatus": "bound",
+        "placeholderReason": null,
+        "dataSourceLabel": "模拟数据（能耗 Mock 源，非生产事实表）",
+        "metricRefs": [
+          "metric.machine_room.total_energy"
+        ],
+        "sourceMode": "simulated",
+        "pendingReason": "本区域数值为模拟业务数据，接入真实数据后自动替换。",
+        "previewSpec": {
+          "role": "DETAIL",
+          "kind": "generic",
+          "unit": null,
+          "sourceMode": "simulated",
+          "capabilityPending": false,
+          "clarification": null,
+          "columns": [
+            {
+              "id": "col_1",
+              "label": "检查项",
+              "fieldRef": "checkName",
+              "valueType": "text",
+              "semanticKind": "generic",
+              "deterministicScope": {
+                "scope": "region",
+                "seedKey": "region_b3"
+              }
+            },
+            {
+              "id": "col_2",
+              "label": "结果",
+              "fieldRef": "result",
+              "valueType": "text",
+              "semanticKind": "generic",
+              "deterministicScope": {
+                "scope": "region",
+                "seedKey": "region_b3"
+              }
+            },
+            {
+              "id": "col_3",
+              "label": "检查时间",
+              "fieldRef": "checkedAt",
+              "valueType": "time",
+              "semanticKind": "generic",
+              "deterministicScope": {
+                "scope": "region",
+                "seedKey": "region_b3"
+              }
+            }
+          ],
+          "metrics": []
+        }
+      },
+      "format": {
+        "precision": 2
+      }
+    },
+    {
+      "id": "region_b3_zero_check",
+      "name": "零值检查",
+      "role": "SUMMARY",
+      "layout": {
+        "placement": {
+          "type": "GRID",
+          "column": 1,
+          "row": 7,
+          "columnSpan": 4,
+          "rowSpan": 1
+        }
+      },
+      "context": {
+        "timeWindow": {
+          "mode": "REPLACE",
+          "value": {
+            "type": "CALENDAR",
+            "timezone": "Asia/Shanghai",
+            "anchor": {
+              "type": "CONTEXT",
+              "path": "runtime.logicalTime"
+            },
+            "unit": "DAY",
+            "offset": -1,
+            "count": 1
+          }
+        },
+        "grain": {
+          "mode": "REPLACE",
+          "value": {
+            "unit": "HOUR"
+          }
+        }
+      },
+      "data": {
+        "inputs": {
+          "main": {
+            "type": "DATASET",
+            "datasetRef": "ds_room_energy",
+            "periodRef": "CURRENT"
+          }
+        },
+        "pipeline": {
+          "nodes": [
+            {
+              "id": "n_total",
+              "type": "METRIC",
+              "inputs": [
+                "input:main"
+              ],
+              "metricRef": ""
+            }
+          ],
+          "outputs": {
+            "main": {
+              "nodeRef": "node:n_total",
+              "expectedFields": {
+                "energyKwh": {
+                  "dataType": "DECIMAL",
+                  "unit": "kWh"
+                }
+              }
+            }
+          }
+        }
+      },
+      "binding": {
+        "outputRef": "output:main"
+      },
+      "component": {
+        "type": "METRIC_CARD",
+        "metric": {
+          "id": "m_zero_check",
+          "label": "零值检查",
+          "fieldRef": "zeroValue",
+          "format": {
+            "kind": "NUMBER",
+            "precision": 0
+          },
+          "comparisonFieldRef": null,
+          "iconRef": null
+        }
+      },
+      "templateBinding": {
+        "dataStatus": "placeholder",
+        "placeholderReason": "模拟示例数据，仅用于核对版式。仅模拟展示、业务口径待确认",
+        "dataSourceLabel": "模拟数据（能耗 Mock 源，非生产事实表）",
+        "metricRefs": [],
+        "sourceMode": "simulated",
+        "pendingReason": "模拟示例数据，仅用于核对版式。仅模拟展示、业务口径待确认",
+        "previewSpec": {
+          "role": "SUMMARY",
+          "kind": "generic",
+          "unit": null,
+          "sourceMode": "simulated",
+          "capabilityPending": false,
+          "clarification": null,
+          "columns": [],
+          "metrics": [
+            {
+              "metricKey": "metric.b3.zero_check",
+              "label": "零值检查",
+              "kind": "generic",
+              "unit": null,
+              "capabilityPending": false,
+              "pendingReason": null,
+              "bindingKind": "simulated",
+              "simulatedId": "simulated.b3.zero_check",
+              "deterministicScope": {
+                "scope": "metric_family",
+                "seedKey": "zero_check"
+              }
+            }
+          ]
+        }
+      },
+      "format": {
+        "kind": "NUMBER",
+        "precision": 0
+      }
+    },
+    {
+      "role": "QUALITY",
+      "component": {
+        "type": "DATA_QUALITY",
+        "fields": [
+          "COVERAGE",
+          "MISSING",
+          "DUPLICATES",
+          "INVALID",
+          "FRESHNESS",
+          "SOURCE_STATUS"
+        ],
+        "showDetails": true
+      },
+      "context": {
+        "timeWindow": {
+          "mode": "REPLACE",
+          "value": {
+            "type": "CALENDAR",
+            "timezone": "Asia/Shanghai",
+            "anchor": {
+              "type": "CONTEXT",
+              "path": "runtime.logicalTime"
+            },
+            "unit": "DAY",
+            "offset": -1,
+            "count": 1
+          }
+        },
+        "grain": {
+          "mode": "REPLACE",
+          "value": {
+            "unit": "HOUR"
+          }
+        }
+      },
+      "id": "region_b3_data_quality",
+      "name": "数据质量",
+      "layout": {
+        "placement": {
+          "type": "GRID",
+          "column": 1,
+          "row": 8,
+          "columnSpan": 12,
+          "rowSpan": 1
+        }
+      },
+      "templateBinding": {
+        "dataStatus": "placeholder",
+        "placeholderReason": "模拟示例数据，仅用于核对版式。仅模拟展示、业务口径待确认",
+        "dataSourceLabel": null,
+        "metricRefs": [],
+        "sourceMode": "simulated",
+        "pendingReason": "模拟示例数据，仅用于核对版式。仅模拟展示、业务口径待确认",
+        "previewSpec": {
+          "role": "QUALITY",
+          "kind": "generic",
+          "unit": null,
+          "sourceMode": "simulated",
+          "capabilityPending": false,
+          "clarification": null,
+          "columns": [],
+          "metrics": []
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "html": {
+      "format": "HTML",
+      "fileNameTemplate": "machine_room_energy_{{logicalDate}}.html"
+    }
+  },
+  "intentBindings": [],
+  "dependencies": {
+    "dataCatalogVersion": "1.0",
+    "componentRegistryVersion": "1.0",
+    "operatorRegistryVersion": "1.0",
+    "functionRegistryVersion": "1.0",
+    "metricRefs": [
+      {
+        "ref": "metric.machine_room.total_energy",
+        "version": "1.0"
+      }
+    ],
+    "sourceRef": "catalog.machine_room.energy",
+    "capabilityEvidence": {
+      "sourceRef": "catalog.machine_room.energy",
+      "grainUnit": "HOUR",
+      "supportedGrains": [
+        "HOUR",
+        "DAY"
+      ],
+      "timeWindow": {
+        "type": "CALENDAR",
+        "unit": "DAY",
+        "count": 1,
+        "offset": -1
+      }
+    }
+  }
+}

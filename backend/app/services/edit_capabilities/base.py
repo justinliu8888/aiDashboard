@@ -223,7 +223,24 @@ def _is_list_field(annotation: Any) -> bool:
     origin = get_origin(annotation)
     if origin is list:
         return True
+    if origin is dict:
+        # ``dict[str, list[...]]`` 是**对象**（键 → 值列表），不是列表。
+        # 把它当列表会把 ``{"deviceId": ["dev_001"]}`` 拆成
+        # ``["dev_001"]`` —— 范围选择器就是这么坏的。
+        return False
     return any(get_origin(arg) is list for arg in get_args(annotation))
+
+
+def _is_dict_field(annotation: Any) -> bool:
+    """这个字段是不是**对象**（``dict[...]``）。
+
+    模型常把对象字段写成 JSON 字符串（``"format": "{\"precision\": 2}"``）
+    —— 归一那一层要能无损还原。
+    """
+    origin = get_origin(annotation)
+    if origin is dict:
+        return True
+    return any(get_origin(arg) is dict for arg in get_args(annotation))
 
 
 def _is_optional_list_field(annotation: Any) -> bool:
@@ -270,6 +287,19 @@ def tolerate_params(schema: Any, params: Any) -> Any:
                 continue
             if text in _FALSE_WORDS:
                 out[name] = False
+                continue
+        if isinstance(value, str) and _is_dict_field(annotation):
+            # **对象字段写成 JSON 字符串**（模型常犯）：``"format":
+            # "{\"kind\": \"NUMBER\", \"precision\": 2}"`` —— 无损可还原，
+            # 还原不了就保持原样，交给契约报错（不猜、不放水）。
+            text = value.strip()
+            if text.startswith("{") and text.endswith("}"):
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    out[name] = parsed
                 continue
         if isinstance(value, str) and _is_list_field(annotation):
             text = value.strip()
@@ -348,6 +378,12 @@ class OperationContext:
     preview_context: dict[str, Any] = field(default_factory=dict)
     step: int = 0
     op: str = ""
+    #: 这一轮**用户原话**（模型提交的 ``originalRequest``，缺省用服务端记的
+    #: 这一轮用户消息兜底）。
+    #:
+    #: 能力要不要**猜**用户的意图，看它 —— 空的表示「没有原话可看」，
+    #: 这时能力只按自己拿到的参数判断，不猜。
+    original_request: str = ""
     #: 当前这一步的目标（由调用方在执行前填好）。
     current_target: Any = None
     #: 同一个位置锚点已经插过几块（保证多次插入的先后顺序）。
@@ -813,6 +849,17 @@ def _params_error(capability: EditCapability, exc: ValidationError) -> Capabilit
     )
 
 
+#: 第七批的**顶层能力**（与 ``blocks.EXTENDED_TOPLEVEL_CAPABILITY_OPS``
+#: 同一份清单；这里独立成常量避免 blocks↔base 的循环导入）。
+_EXTENDED_TOPLEVEL_OPS: frozenset[str] = frozenset({
+    "SET_MAP_STYLE",
+    "SET_GANTT_TASK_DISPLAY",
+    "SET_DIAGRAM_FORM",
+    "SET_PLUGIN_CONFIG",
+    "SET_INTERACTION",
+})
+
+
 def _check_package_payload(capability: EditCapability, validated: BaseModel) -> None:
     """包装能力的载荷：**形状**按共享契约预检一遍。
 
@@ -827,6 +874,21 @@ def _check_package_payload(capability: EditCapability, validated: BaseModel) -> 
         return
     payload = getattr(validated, package.payload_field, None)
     if payload is None:
+        return
+    # **第七批顶层能力混装放行**：模型会把 SET_MAP_STYLE 这类顶层能力
+    # 塞进展示包。它们不是展示操作，形状预检（op 白名单 / 参数键）对
+    # 它们不适用 —— 这里跳过，交给 SET_PRESENTATION 执行器里的
+    # ``_split_toplevel_capabilities`` 摘出来走能力层（拒绝会让用户
+    # 白耗一轮澄清；run9 第 4 步色阶被拒的第二个卡点）。
+    payload = [
+        item for item in payload
+        if not (
+            isinstance(item, dict)
+            and str(item.get("op") or "").strip().upper()
+            in _EXTENDED_TOPLEVEL_OPS
+        )
+    ]
+    if not payload:
         return
     problems = shared.check_package_members(package, payload)
     if not problems:

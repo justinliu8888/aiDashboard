@@ -488,18 +488,19 @@ def test_candidate_input_does_not_override_effective_combination() -> None:
         effective = combination_of_definition(definition)
         assert effective["inputVersion"] == 1
 
-        # 报表已就绪时输入被菜单锁住：贴数据不会生效，也不会写库。
+        # 报表已就绪（用户编辑态）：贴新数据会收下并另存**候选输入**，
+        # 但**不会**覆盖已生效的输入与映射。
         locked = harness.send(f"数据 B {_json_text(_rows(5))}")
-        assert "请先" in (locked.get("reply") or "") or locked.get("questions")
-        assert len(_stored_input_rows(harness)) == 1
+        assert "已收到你的 JSON 数据并保存" in (locked.get("reply") or "")
+        assert len(_stored_input_rows(harness)) == 2
 
-        # 用户先选「修改」进入可输入状态，再贴新数据 → 新版本。
-        harness.send("修改")
+        # 再贴一次同一份数据 → 又存一版候选输入（v3）；生效组合不动。
         harness.send(f"数据 B {_json_text(_rows(5))}")
         stored = _stored_input_rows(harness)
-        assert len(stored) == 2
-        assert stored[0]["input_id"] == stored[1]["input_id"]
+        assert len(stored) == 3
+        assert stored[0]["input_id"] == stored[1]["input_id"] == stored[2]["input_id"]
         assert stored[1]["input_version"] == 2
+        assert stored[2]["input_version"] == 3
 
         # **没有确认**：生效组合仍然指向第一版（旧生效组合原样保留）。
         session = harness.read_session()

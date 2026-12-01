@@ -163,7 +163,10 @@ def test_edit_request_inside_edit_step_still_produces_candidate(post_chat) -> No
     assert accepted.get("error") is None, accepted.get("error")
     plan = (accepted["domainObjects"] or {}).get("pendingEditPlan")
     assert plan is not None, "合法的修改要求必须仍然能产出候选"
-    assert plan["operations"][0]["operation"]["presentationOperations"]
+    # 20261123 重构：统一 operations 格式 —— 展示细节是
+    # SET_PRESENTATION 包装能力的 params.operations 子操作清单。
+    assert plan["operations"][0]["op"] == "SET_PRESENTATION"
+    assert plan["operations"][0]["params"]["operations"]
 
 
 # ==========================================================================

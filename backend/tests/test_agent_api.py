@@ -189,11 +189,10 @@ def test_agentscope_generation_uses_locked_confirmation_contract(
         }).json()
         assert selected["state"] == expected_state
 
-        # 自由输入不能越过待确认菜单：草稿与版本没动，
-        # 服务端仍然挂着待决项 —— 要么是草稿级菜单（同意 / 修改 / 重新开始），
-        # 要么是被收敛成的**受限修改输入**这一步（仍然只允许一种合法动作）。
-        # 这是第二批的设计：菜单上的「其他」输入框就是合法入口，
-        # 所以这里守的是「**没有未经接受的写入**」。
+        # 自由输入写不进任何东西：草稿与版本没动（守的仍然是
+        # 「**没有未经接受的写入**」）。20261123 重构后旧的「同意/修改/
+        # 重新开始」菜单与受限输入步骤都已下线 —— 自由输入不再是
+        # 「绕过菜单」，就是统一编辑态的正常入口，也没有待决项挂着。
         bypass = client.post("/api/agent/chat", json={
             **body, "state": "WAITING_USER_CONFIRM",
             "message": "直接修改标题", "snapshots": snapshots,
@@ -202,8 +201,15 @@ def test_agentscope_generation_uses_locked_confirmation_contract(
         bypass_draft = bypass["domainObjects"].get("reportDefinitionDraft") or {}
         assert (bypass_draft.get("metadata") or {}).get("revision", 0) == 0
         pending = client.get(f"/api/sessions/{body['conversationId']}").json()["pendingChoice"]
-        assert pending is not None
-        assert pending["question"]["id"] in {"template_edit_confirm", "template_edit_request"}
+        if choice == "修改":
+            # 框架确认链路里「修改」进入**受限修改输入**这一步：步骤身份
+            # 落库，下一轮提交要带上它（这条链路的既有契约不变）。
+            assert pending is not None
+            assert pending["question"]["id"] == "template_edit_request"
+        else:
+            # 「同意」/「重新开始」：保存走工具请求、流程交回前端驱动，
+            # 没有待决项挂着。
+            assert pending is None
 
 
 def test_confirm_dropdown_save_and_restart(client, base_context):
@@ -470,14 +476,13 @@ def test_readonly_visualization_query_does_not_lock_input_but_edit_plan_does(cli
     result = client.post("/api/agent/chat", json={
         **body, "message": "设备耗电排名可以怎么展示？"
     }).json()
-    # 只读作答：随响应带回**草稿级合法菜单**（第二批新契约），
-    # 但没有候选计划、没有变更集。
-    assert len(result["questions"]) == 1
-    assert result["questions"][0]["id"] == "template_edit_confirm"
-    assert [o["value"] for o in result["questions"][0]["options"]] == ["同意", "修改", "重新开始"]
+    # 只读作答：20261123 重构后不再随响应挂「草稿级合法菜单」——
+    # 统一编辑态，聊天直接可用；没有候选计划、没有变更集。
+    assert result["questions"] == []
     assert "柱状图" in result["reply"] and "表格" in result["reply"]
     assert result["domainObjects"]["pendingEditPlan"] is None
     assert result["domainObjects"]["changeSet"] is None
+    assert client.get("/api/sessions/conv_required_dropdown").json()["pendingChoice"] is None
 
     chosen = client.post("/api/agent/chat", json={
         **body, "message": "把设备耗电排名改成柱状图"

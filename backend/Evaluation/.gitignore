@@ -1,0 +1,6 @@
+# 评测运行期产物不进版本库（README 记录了目录含义）
+.venv/
+.deepeval/
+run_artifacts/
+__pycache__/
+*.pyc

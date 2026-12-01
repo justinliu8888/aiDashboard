@@ -445,6 +445,37 @@ def test_summary_does_not_claim_position_when_moved(draft, preview_context):
 # 工具层：试做失败不写提交槽
 # --------------------------------------------------------------------------
 
+
+def _browse_for(operations):
+    """按新版提交契约先展开能力树：本轮要用的操作都过一遍参数契约。
+
+    展开记录落在**本轮工具上下文**里（与生产一致）；测试没绑上下文时
+    先绑一个最小上下文，让记录有地方落。
+    """
+    from app.schemas.agent import AgentState
+    from app.tools.browse_edit_capabilities_tool import run as browse
+    from app.tools.context import ToolContext, bind_tool_context, current_tool_context
+
+    if current_tool_context() is None:
+        bind_tool_context(ToolContext(state=AgentState.USER_EDITING_TEMPLATE))
+
+    names = set()
+    for step in operations or []:
+        op = str((step or {}).get("op") or "").strip().upper()
+        names.add(op)
+        if op == "SET_PRESENTATION":
+            for sub in ((step or {}).get("params") or {}).get("operations") or []:
+                sub_op = str((sub or {}).get("op") or "").strip().upper()
+                if sub_op:
+                    names.add(f"SET_PRESENTATION:{sub_op}")
+    for name in sorted(names):
+        if ":" in name:
+            browse(branchId="SET_PRESENTATION")
+            browse(op=name.split(":", 1)[1])
+        else:
+            browse(op=name)
+
+
 def _store_definition(draft, session_id="conv_test"):
     """把草稿写进**服务端会话快照**，并绑定本轮会话标识。
 
@@ -464,15 +495,15 @@ def test_submit_tool_failure_leaves_submission_slot_empty(draft):
     _store_definition(draft)
     bind_submission()
     try:
-        result = registry.get_runner("submit_edit_plan")(
-            operations=[
-                {
-                    "op": "ADD_SECTION",
-                    "target": {},
-                    "params": {"title": "缺类型的图", "dimension": "告警等级"},
-                }
-            ]
-        )
+        ops = [
+            {
+                "op": "ADD_SECTION",
+                "target": {},
+                "params": {"title": "缺类型的图", "dimension": "告警等级"},
+            }
+        ]
+        _browse_for(ops)
+        result = registry.get_runner("submit_edit_plan")(operations=ops)
         assert result["accepted"] is False
         assert result["errors"]
         assert "chartKind" in result["error"]
@@ -486,9 +517,9 @@ def test_submit_tool_success_records_checked_candidate(draft):
     _store_definition(draft)
     bind_submission()
     try:
-        result = registry.get_runner("submit_edit_plan")(
-            operations=_replace_ops()
-        )
+        ops = _replace_ops()
+        _browse_for(ops)
+        result = registry.get_runner("submit_edit_plan")(operations=ops)
         assert result["accepted"] is True
         assert result["checked"] is True
         assert "告警等级分布" in result["summary"]
@@ -517,7 +548,10 @@ def test_submit_tool_fills_readable_step_summaries(draft):
     _store_definition(draft)
     bind_submission()
     try:
-        result = registry.get_runner("submit_edit_plan")(operations=_replace_ops())
+        ops = _replace_ops()
+        # 提交契约：本轮要用的操作必须先过一遍参数契约（浏览闸门）。
+        _browse_for(ops)
+        result = registry.get_runner("submit_edit_plan")(operations=ops)
         assert result["accepted"] is True
         payload = peek_submission()["payload"]
     finally:
@@ -535,6 +569,8 @@ def test_submit_tool_stores_operations_on_the_item(draft):
     _store_definition(draft)
     bind_submission()
     try:
+        _browse_for(_replace_ops())
+
         result = registry.get_runner("submit_edit_plan")(
             operations=_replace_ops(),
             originalRequest="将告警列表改成告警等级分布和告警区域分布",
@@ -553,30 +589,30 @@ def test_submit_tool_rejects_duplicate_refs(draft):
     _store_definition(draft)
     bind_submission()
     try:
-        result = registry.get_runner("submit_edit_plan")(
-            operations=[
-                {
-                    "op": "ADD_SECTION",
-                    "target": {},
-                    "params": {
-                        "title": "A",
-                        "chartKind": "PIE",
-                        "dimension": "告警等级",
-                        "ref": "same",
-                    },
+        ops = [
+            {
+                "op": "ADD_SECTION",
+                "target": {},
+                "params": {
+                    "title": "A",
+                    "chartKind": "PIE",
+                    "dimension": "告警等级",
+                    "ref": "same",
                 },
-                {
-                    "op": "ADD_SECTION",
-                    "target": {},
-                    "params": {
-                        "title": "B",
-                        "chartKind": "PIE",
-                        "dimension": "告警区域",
-                        "ref": "same",
-                    },
+            },
+            {
+                "op": "ADD_SECTION",
+                "target": {},
+                "params": {
+                    "title": "B",
+                    "chartKind": "PIE",
+                    "dimension": "告警区域",
+                    "ref": "same",
                 },
-            ]
-        )
+            },
+        ]
+        _browse_for(ops)
+        result = registry.get_runner("submit_edit_plan")(operations=ops)
         assert result["accepted"] is False
         assert "已经被这次修改用过了" in result["error"]
     finally:
@@ -588,14 +624,16 @@ def test_trial_failure_keeps_item_context(draft):
     _store_definition(draft)
     bind_submission()
     try:
+        ops = [
+            {
+                "op": "ADD_SECTION",
+                "target": {},
+                "params": {"title": "缺类型的图", "dimension": "告警等级"},
+            }
+        ]
+        _browse_for(ops)
         result = registry.get_runner("submit_edit_plan")(
-            operations=[
-                {
-                    "op": "ADD_SECTION",
-                    "target": {},
-                    "params": {"title": "缺类型的图", "dimension": "告警等级"},
-                }
-            ],
+            operations=ops,
             originalRequest="将告警列表改成两张分布图",
         )
         assert result["accepted"] is False

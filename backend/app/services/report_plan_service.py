@@ -205,6 +205,45 @@ def _build_sections(
                 ),
                 selectionReason=selection.selection_reason if selection else None,
                 columns=columns,
+                # 纯说明板块的正文原样带下来（用户写的那句话就是正文）。
+                description=(
+                    candidate_section.description
+                    if isinstance(candidate_section.description, str)
+                    and candidate_section.description.strip()
+                    else None
+                ),
+                # **隐藏声明**原样带下来（定稿层不替用户决定露不露）。
+                hidden=(
+                    candidate_section.hidden
+                    if isinstance(candidate_section.hidden, bool)
+                    else None
+                ),
+                # 第四批新组件的字段绑定声明原样带下来（定稿层不猜、
+                # 不改写 —— 转换层按登记处核对）。
+                fieldBindings=(
+                    dict(candidate_section.fieldBindings)
+                    if isinstance(candidate_section.fieldBindings, dict)
+                    else None
+                ),
+                # 第五批：参数定义与条件样式同样原样带下来。
+                # 参数定义属于**模板**：定稿层不替用户改默认值、
+                # 不替用户改类型 —— 转换层按协议核对。
+                parameters=(
+                    [dict(item) for item in candidate_section.parameters]
+                    if isinstance(candidate_section.parameters, list)
+                    else None
+                ),
+                conditionalStyles=(
+                    [dict(item) for item in candidate_section.conditionalStyles]
+                    if isinstance(candidate_section.conditionalStyles, list)
+                    else None
+                ),
+                # 第五批：比较周期声明同样原样带下来（转换层按协议核对）。
+                comparisons=(
+                    [dict(item) for item in candidate_section.comparisons]
+                    if isinstance(candidate_section.comparisons, list)
+                    else None
+                ),
             )
         )
     return sections
@@ -682,7 +721,12 @@ def _select_component_type(
         explicit_hit=explicit,
         display_intent=display_intent,
         model_component_type=model_type,
-        context=RuleContext(intent_source=intent_source),
+        context=RuleContext(
+            intent_source=intent_source,
+            # 映射规则的禁用条件（模型已选第七批扩展类型时不再改写）
+            # 要在上下文里读模型类型 —— 不带的话那条禁用条件永远不成立。
+            model_component_type=model_type,
+        ),
     )
 
 
@@ -1115,7 +1159,9 @@ def _build_assumptions(
         and not text.startswith(GRAIN_NOTE_PREFIX)
     ]
     for section, selection in zip(sections, resolution.selections):
-        label = COMPONENT_TYPE_LABEL[selection.componentType]
+        label = COMPONENT_TYPE_LABEL.get(
+            selection.componentType, selection.componentType.value,
+        )
         kept.append(
             f"{SELECTION_REASON_PREFIX}「{section.title}」采用{label}（{selection.reason}）。"
         )

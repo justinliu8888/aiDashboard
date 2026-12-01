@@ -41,6 +41,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone as dt_timezone
+from collections.abc import Mapping
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -62,6 +63,7 @@ from app.services.chart_dimension_service import (
 )
 from app.services.display_binding_service import simulated_field
 from app.services.edit_time_resolver import DEFAULT_TIMEZONE
+from app.services.parameter_service import ALL_PARAMETER_VALUES, is_all_parameter_value
 from app.services.mock_data_service import (
     ROOM_A_DEVICES,
     build_snapshot,
@@ -72,8 +74,14 @@ from app.services.mock_data_service import (
 )
 from app.services.report_presentation_service import (
     format_display_value,
+    is_repeater as is_repeater_region,
     region_authoritative_format,
 )
+from app.services import report_component_payload_service
+from app.services import extended_chart_payload_service, extended_component_service
+from app.services.extended_contract import is_extended_chart_kind as _is_extended_chart_kind
+from app.services.extended_contract import GRAIN_ALIGNMENTS as _CONTRACT_GRAIN_ALIGNMENTS
+from app.services.extended_contract import STATISTICS_GRAINS
 from app.services.simulated_field_semantics import (
     BINDING_KIND_SIMULATED,
     SEMANTIC_KIND_ALARMS,
@@ -109,6 +117,29 @@ SIMULATED_ELECTRICITY_PRICE_PER_KWH = 0.7
 #: 告警列表行数（约 5 条，需求稿 4.5）。
 ALARM_ROW_COUNT = 5
 
+#: **固定的模拟事件时间**（第七批 G07）。
+#:
+#: 事件相对窗口（``EVENT_RELATIVE``）需要一个**确定**的事件时间锚点。
+#: 模拟数据里给了一个固定事件：``2026-11-01T10:00:00+08:00`` 的一次告警。
+#:
+#: 锚点解析优先级：**运行时上下文 → 运行参数 → 事件字段 → 这个字面量兜底**。
+#: 四处都没有 → **明确失败**（``missing_event_anchor``），绝不退回「现在」。
+SIMULATED_EVENT_TIME = "2026-11-01T10:00:00+08:00"
+
+#: **两期对象集合**的固定差异（第七批 G07）。
+#:
+#: ``PER_PERIOD_OBJECT_SET`` 要求两期**各用自己的对象集合**，所以模拟样例里
+#: 放了一台**本期新增**的设备与一台**上期退出**的设备：
+#:
+#: * ``CURRENT_PERIOD_NEW_DEVICE_ID`` —— ``ups_01``（UPS-01 不间断）：
+#:   **本期新增**，上期没有；
+#: * ``PREVIOUS_PERIOD_EXITED_DEVICE_ID`` —— ``crac_02``（CRAC-02 空调）：
+#:   **上期退出**，本期没有。
+#:
+#: 两个集合都**固定且可核对**（不随机），注释里写明是哪两台设备。
+CURRENT_PERIOD_NEW_DEVICE_ID = "ups_01"
+PREVIOUS_PERIOD_EXITED_DEVICE_ID = "crac_02"
+
 #: 区域量身份（``previewSpec.kind`` / ``metrics[].kind``）。
 #:
 #: 语义类别集中在 ``simulated_field_semantics``（模拟字段描述契约），
@@ -131,8 +162,24 @@ KNOWN_KINDS = (
     KIND_GENERIC,
 )
 
-#: 支持的趋势粒度。目录里分钟粒度只有 EAS 源支持，但**出数**不挑数据源。
-SUPPORTED_GRAINS = ("MINUTE", "HOUR", "DAY")
+#: 支持的趋势粒度。**取值域只从契约读**（``extended_contract.STATISTICS_GRAINS``）——
+#: 这里不另抄一份，抄一份就会漂（第七批 G07）。
+SUPPORTED_GRAINS: tuple[str, ...] = tuple(STATISTICS_GRAINS.keys())
+
+#: 粒度对齐方式（契约 ``GRAIN_ALIGNMENTS``）。
+GRAIN_ALIGNMENTS: tuple[str, ...] = tuple(_CONTRACT_GRAIN_ALIGNMENTS)
+
+#: **固定步长**粒度（秒 / 分 / 时）—— 它们按步长分段，不按自然历法分桶。
+FIXED_STEP_GRAINS: tuple[str, ...] = ("SECOND", "MINUTE", "HOUR")
+
+#: **自然历法**粒度（日 / 周 / 月 / 季 / 年）—— 按历法边界分桶。
+CALENDAR_GRAINS: tuple[str, ...] = ("DAY", "WEEK", "MONTH", "QUARTER", "YEAR")
+
+#: 固定步长粒度的单位秒数。
+_GRAIN_UNIT_SECONDS: dict[str, int] = {"SECOND": 1, "MINUTE": 60, "HOUR": 3600}
+
+#: 一个本地自然日里有多少个该粒度的单位（历法对齐时用它画网格）。
+_GRAIN_UNITS_PER_DAY: dict[str, int] = {"SECOND": 86400, "MINUTE": 1440, "HOUR": 24}
 
 #: 标题区域不产出数据载荷（规格：覆盖所有**非标题**区域）。
 TITLE_ROLES = ("REPORT_TITLE",)
@@ -212,6 +259,27 @@ class _Context:
     definition_id: str
     definition_version: str
     generator_version: str
+    #: 锚点（窗口是相对它推导的）—— 区域级窗口用同一个锚点推导。
+    anchor: datetime | None = None
+    #: **运行参数**的当前生效值（模板默认值 + 面板上应用过的值）。
+    #:
+    #: 面板要显示的是「当前生效值」，不是模板默认值 —— 两者在页面上
+    #: 是分开的两栏，用户得看清自己改的是哪一个。
+    parameter_values: dict[str, Any] = field(default_factory=dict)
+    #: 粒度的**步长**（正整数）与**对齐**（``CALENDAR`` / ``WINDOW_START``）。
+    grain_step: int = 1
+    grain_alignment: str = "CALENDAR"
+    #: **运行时上下文**（事件相对窗口的锚点可以从这里取）。
+    runtime_context: dict[str, Any] = field(default_factory=dict)
+    #: **事件字段**（事件相对窗口的锚点可以从这里取）。
+    event_fields: dict[str, Any] = field(default_factory=dict)
+    #: 实际窗口的**类型**（``CALENDAR`` / ``ROLLING`` / ``ABSOLUTE`` /
+    #: ``EVENT_RELATIVE``）—— 随载荷带出去，页面能显示「实际窗口」。
+    window_type: str = ""
+    #: 事件相对窗口的**锚点**（ISO 串）；不是事件相对窗口就是空串。
+    event_anchor: str = ""
+    #: 事件锚点的**来源**（``LITERAL`` / ``CONTEXT`` / ``PARAMETER`` / ``FIELD``）。
+    event_anchor_source: str = ""
 
     @property
     def seed_scope(self) -> str:
@@ -372,6 +440,10 @@ def _normalize_grain(value: Any) -> str | None:
 
     **不支持的粒度必须明确失败**（而不是悄悄换成天）：方案里按周 / 按月
     是用户确认过的口径，造不出来就要说清楚造不出来、为什么、改成什么。
+
+    取值域只从契约读（``extended_contract.STATISTICS_GRAINS``）——
+    第七批起是**九种**粒度：RAW / SECOND / MINUTE / HOUR / DAY / WEEK /
+    MONTH / QUARTER / YEAR。
     """
     if value is None or str(value).strip() == "":
         return None
@@ -392,38 +464,151 @@ def _definition_grain(definition: dict[str, Any]) -> str | None:
     return _normalize_grain(value.get("unit"))
 
 
-def _region_grain(region: dict[str, Any]) -> str | None:
+def _grain_value(raw: Any) -> dict[str, Any]:
+    """``{mode, value:{unit, step, alignment}}`` 形状里的粒度取值。"""
+    if not isinstance(raw, dict):
+        return {}
+    value = raw.get("value")
+    return dict(value) if isinstance(value, dict) else dict(raw)
+
+
+def _normalize_grain_step(raw: Any, *, unit: str) -> int:
+    """步长：**正整数**；``RAW`` 不分桶，只能是 1。"""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return int(STATISTICS_GRAINS[unit].get("stepDefault") or 1)
+    try:
+        step = int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise SimulatedDataError(
+            "INVALID_CONTEXT", f"时间粒度的步长必须是正整数：{raw!r}"
+        ) from exc
+    if step <= 0:
+        raise SimulatedDataError(
+            "INVALID_CONTEXT", f"时间粒度的步长必须是正整数（现在 {step}）。"
+        )
+    if unit == "RAW" and step > 1:
+        raise SimulatedDataError(
+            "INVALID_CONTEXT",
+            f"原始记录粒度（RAW）不分桶，步长只能是 1（现在 {step}）。",
+        )
+    return step
+
+
+def _normalize_grain_alignment(raw: Any) -> str:
+    """对齐方式：``CALENDAR`` / ``WINDOW_START``。"""
+    text = str(raw or "CALENDAR").strip().upper()
+    if text not in GRAIN_ALIGNMENTS:
+        raise SimulatedDataError(
+            "INVALID_CONTEXT",
+            f"粒度对齐方式 {text!r} 不支持；合法取值为 {' / '.join(GRAIN_ALIGNMENTS)}。",
+        )
+    return text
+
+
+def _region_grain_spec(region: dict[str, Any]) -> tuple[str, int, str] | None:
+    """区域**自己声明**的统计粒度（单位 / 步长 / 对齐）。
+
+    ``mode=INHERIT`` → 沿用报表默认粒度（返回 ``None``）。
+    ``mode=REPLACE`` → 区域自己的粒度。
+    """
     context = region.get("context") if isinstance(region.get("context"), dict) else {}
     grain = context.get("grain") or {}
-    value = grain.get("value") if isinstance(grain.get("value"), dict) else grain
-    return _normalize_grain(value.get("unit"))
+    if not isinstance(grain, dict):
+        return None
+    mode = str(grain.get("mode") or "INHERIT").upper()
+    if mode != "REPLACE":
+        return None
+    value = _grain_value(grain)
+    unit = _normalize_grain(value.get("unit"))
+    if unit is None:
+        return None
+    step = _normalize_grain_step(value.get("step"), unit=unit)
+    alignment = _normalize_grain_alignment(value.get("alignment"))
+    return unit, step, alignment
 
 
-def _window_from_calendar(
-    definition: dict[str, Any], anchor: datetime, tz: ZoneInfo
-) -> tuple[datetime, datetime] | None:
-    """上下文没给绝对窗口时，用**定义里既有的日历窗口** + 锚点推导。
+def _region_grain(region: dict[str, Any]) -> str | None:
+    """区域**自己声明**的统计粒度（只要单位）。"""
+    spec = _region_grain_spec(region)
+    return spec[0] if spec else None
 
-    口径与预览层一致：``offset = -1`` 是「昨天」，``offset = -7, count = 7``
-    是「过去 7 个完整自然日」。
-    """
+
+def _report_window_type(definition: dict[str, Any]) -> str:
+    """报表默认统计窗口的**类型**（``CALENDAR`` / ``ROLLING`` / …）。"""
     defaults = definition.get("defaults") or {}
     window = defaults.get("timeWindow") or {}
     value = window.get("value") if isinstance(window.get("value"), dict) else window
-    if str(value.get("type") or "").upper() != "CALENDAR":
+    if not isinstance(value, dict):
+        return ""
+    return str(value.get("type") or "").strip().upper()
+
+
+def _window_from_calendar(
+    definition: dict[str, Any],
+    anchor: datetime,
+    tz: ZoneInfo,
+    *,
+    runtime_context: dict[str, Any] | None = None,
+    parameters: dict[str, Any] | None = None,
+    event_fields: dict[str, Any] | None = None,
+) -> Any | None:
+    """上下文没给绝对窗口时，用**定义里既有的统计窗口** + 锚点推导。
+
+    口径与预览层一致：``offset = -1`` 是「昨天」，``offset = -7, count = 7``
+    是「过去 7 个完整自然日」。
+
+    第五批：自然周期 / 滚动 / 绝对三种都走**统一解析**
+    （``report_context_service.resolve_window``）—— 报表默认窗口换了类型，
+    取数窗口必须跟着换，不能还停在自然日上。
+
+    第七批：**事件相对窗口**（``EVENT_RELATIVE``）也走同一套解析 ——
+    锚点解析不出来 → **明确失败**（不退回「现在」）。
+
+    返回**已解析**的窗口（``ResolvedWindow``）；推不出来就是 ``None``。
+    """
+    from app.services.report_context_service import ReportContextError, resolve_window
+
+    defaults = definition.get("defaults") or {}
+    window = defaults.get("timeWindow") or {}
+    value = window.get("value") if isinstance(window.get("value"), dict) else window
+    if not isinstance(value, dict) or not value:
         return None
-    unit = str(value.get("unit") or "DAY").upper()
-    if unit != "DAY":
+    spec = dict(value)
+    spec.setdefault("timezone", tz.key)
+    is_event_window = str(spec.get("type") or "").strip().upper() == "EVENT_RELATIVE"
+    if is_event_window:
+        spec = _resolve_event_window_spec(
+            spec,
+            _Context(
+                timezone=tz.key,
+                tz=tz,
+                start=anchor,
+                end=anchor,
+                grain="DAY",
+                definition_id="",
+                definition_version="",
+                generator_version="",
+                runtime_context=dict(runtime_context or {}),
+                event_fields=dict(event_fields or {}),
+                parameter_values=dict(parameters or {}),
+            ),
+        )
+    try:
+        resolved = resolve_window(
+            spec,
+            anchor=anchor,
+            timezone=tz.key,
+            field_path="defaults.timeWindow",
+            context=runtime_context,
+            parameters=parameters,
+            event_fields=event_fields,
+        )
+    except ReportContextError as exc:
+        if is_event_window:
+            # 事件相对窗口解析不出来 → **明确失败**。
+            raise SimulatedDataError("INVALID_CONTEXT", str(exc)) from exc
         return None
-    count = max(1, int(value.get("count") or 1))
-    offset = int(value.get("offset") if value.get("offset") is not None else -1)
-    anchor_date = anchor.astimezone(tz).date()
-    start_date = anchor_date + timedelta(days=offset)
-    end_date = start_date + timedelta(days=count)
-    return (
-        datetime.combine(start_date, time(0, 0), tzinfo=tz),
-        datetime.combine(end_date, time(0, 0), tzinfo=tz),
-    )
+    return resolved
 
 
 def _build_context(
@@ -441,11 +626,32 @@ def _build_context(
         preview_context.get("timezone") or definition_timezone(definition)
     )
 
+    metadata = definition.get("metadata") or {}
+    # 第五批：运行参数跟着上下文走 —— 面板要显示**当前生效值**
+    # （模板默认值 + 面板上应用过的值），不是只看模板默认值。
+    parameter_values: dict[str, Any] = {}
+    try:
+        from app.services.parameter_service import effective_parameter_values
+
+        runtime = preview_context.get("parameterValues")
+        parameter_values = effective_parameter_values(
+            definition, runtime if isinstance(runtime, dict) else {}
+        )
+    except Exception:  # noqa: BLE001 — 参数读不出来不影响出数
+        parameter_values = {}
+    runtime_context = dict(preview_context.get("runtimeContext") or {})
+    event_fields = dict(preview_context.get("eventFields") or {})
+
     start_raw = preview_context.get("windowStart")
     end_raw = preview_context.get("windowEnd")
+    window_type = ""
+    event_anchor = ""
+    event_anchor_source = ""
     if start_raw and end_raw:
         start = _parse_iso(start_raw, tz)
         end = _parse_iso(end_raw, tz)
+        # 窗口**类型**来自报表默认窗口规格（上下文只给了起止）。
+        window_type = _report_window_type(definition)
     else:
         anchor_raw = preview_context.get("anchorTime")
         if not anchor_raw:
@@ -454,13 +660,23 @@ def _build_context(
                 "previewContext 必须提供 windowStart / windowEnd（时间窗左闭右开）。",
             )
         anchor = _parse_iso(anchor_raw, tz)
-        derived = _window_from_calendar(definition, anchor, tz)
+        derived = _window_from_calendar(
+            definition,
+            anchor,
+            tz,
+            runtime_context=runtime_context,
+            parameters=parameter_values,
+            event_fields=event_fields,
+        )
         if derived is None:
             raise SimulatedDataError(
                 "INVALID_CONTEXT",
                 "previewContext 缺少 windowStart / windowEnd，且定义里没有可推导的日历窗口。",
             )
-        start, end = derived
+        start, end = derived.start, derived.end
+        window_type = derived.type
+        event_anchor = derived.event_anchor
+        event_anchor_source = derived.event_anchor_source
 
     if end <= start:
         raise SimulatedDataError(
@@ -473,8 +689,20 @@ def _build_context(
         or _definition_grain(definition)
         or "HOUR"
     )
+    # 第七批：粒度的**步长**与**对齐**也是口径 —— 报表默认粒度里声明的
+    # 步长 / 对齐要真的生效（预览上下文也可以覆盖）。
+    default_grain_value = _grain_value((definition.get("defaults") or {}).get("grain"))
+    grain_step = _normalize_grain_step(
+        preview_context.get("grainStep")
+        if preview_context.get("grainStep") is not None
+        else default_grain_value.get("step"),
+        unit=grain,
+    )
+    grain_alignment = _normalize_grain_alignment(
+        preview_context.get("grainAlignment")
+        or default_grain_value.get("alignment")
+    )
 
-    metadata = definition.get("metadata") or {}
     return _Context(
         timezone=timezone,
         tz=tz,
@@ -490,6 +718,138 @@ def _build_context(
             or "1"
         ),
         generator_version=str(preview_context.get("generatorVersion") or GENERATOR_VERSION),
+        anchor=_parse_iso(preview_context["anchorTime"], tz)
+        if preview_context.get("anchorTime")
+        else end,
+        parameter_values=parameter_values,
+        grain_step=grain_step,
+        grain_alignment=grain_alignment,
+        runtime_context=runtime_context,
+        event_fields=event_fields,
+        window_type=window_type,
+        event_anchor=event_anchor,
+        event_anchor_source=event_anchor_source,
+    )
+
+
+def _resolve_event_window_spec(
+    spec: dict[str, Any], ctx: _Context
+) -> dict[str, Any]:
+    """事件相对窗口（``EVENT_RELATIVE``）：把锚点**解析成确定值**。
+
+    规格里没写 ``anchor`` 时，按**固定优先级**找事件时间：
+    **运行时上下文 → 运行参数 → 事件字段 → 固定模拟事件**
+    （``SIMULATED_EVENT_TIME``）。四处都没有 → **明确失败**
+    （``missing_event_anchor``）—— 绝不退回「现在」。
+    """
+    from app.services.report_context_service import (
+        ReportContextError,
+        resolve_event_anchor,
+    )
+
+    resolved = dict(spec)
+    if resolved.get("anchor"):
+        return resolved
+    try:
+        anchor, source = resolve_event_anchor(
+            context=ctx.runtime_context,
+            parameters=ctx.parameter_values,
+            event_fields=ctx.event_fields,
+            literal=SIMULATED_EVENT_TIME,
+            timezone=ctx.timezone,
+        )
+    except ReportContextError as exc:
+        raise SimulatedDataError("INVALID_CONTEXT", str(exc)) from exc
+    resolved["anchor"] = {"type": "LITERAL", "value": anchor.isoformat()}
+    resolved["anchorSource"] = source
+    return resolved
+
+
+def _region_window_bounds(
+    ctx: _Context, region: dict[str, Any]
+) -> Any | None:
+    """区域**自己声明**的统计窗口（协议 ``RegionContext.timeWindow``）。
+
+    走**统一的口径解析**（``report_context_service``）：自然周期（DAY /
+    WEEK / MONTH）、滚动窗口（固定时长）、绝对窗口（左闭右开）、
+    **事件相对窗口**（锚点由受控表达式解析）都认。
+
+    区域没有声明 / 声明的是 ``INHERIT`` → 返回 ``None``（**沿用报表窗口**，
+    不自己猜一个窗口）。
+
+    返回的是**已解析**的窗口（``ResolvedWindow``）—— 窗口类型与事件锚点
+    随它带出去。
+    """
+    from app.services.report_context_service import ReportContextError, resolve_window
+
+    context = region.get("context") if isinstance(region, dict) else None
+    if not isinstance(context, dict):
+        return None
+    window = context.get("timeWindow")
+    if not isinstance(window, dict):
+        return None
+    if str(window.get("mode") or "INHERIT").upper() != "REPLACE":
+        return None
+    value = window.get("value") if isinstance(window.get("value"), dict) else window
+    spec = dict(value)
+    spec.setdefault("timezone", ctx.timezone)
+    is_event_window = str(spec.get("type") or "").strip().upper() == "EVENT_RELATIVE"
+    if is_event_window:
+        spec = _resolve_event_window_spec(spec, ctx)
+    try:
+        resolved = resolve_window(
+            spec,
+            anchor=ctx.anchor or ctx.end,
+            timezone=ctx.timezone,
+            field_path="context.timeWindow.value",
+            context=ctx.runtime_context,
+            parameters=ctx.parameter_values,
+            event_fields=ctx.event_fields,
+        )
+    except ReportContextError as exc:
+        if is_event_window:
+            # 事件相对窗口解析不出来 → **明确失败**，不偷偷退回报表窗口。
+            raise SimulatedDataError("INVALID_CONTEXT", str(exc)) from exc
+        return None
+    except Exception:  # noqa: BLE001 - 窗口不合法时沿用报表窗口，不让整份报表崩
+        return None
+    return resolved
+
+
+def _region_context(ctx: _Context, region: dict[str, Any]) -> _Context:
+    """区域级上下文：区域声明了自己的窗口就按它推导，否则沿用报表上下文。
+
+    **只换窗口**（起点 / 终点）；粒度、身份与生成器版本一律沿用 ——
+    区域改窗口不该顺带改出数口径。
+    """
+    resolved = _region_window_bounds(ctx, region)
+    if resolved is None:
+        return ctx
+    start, end = resolved.start, resolved.end
+    if (
+        start == ctx.start
+        and end == ctx.end
+        and resolved.type == ctx.window_type
+    ):
+        return ctx
+    return _Context(
+        timezone=ctx.timezone,
+        tz=ctx.tz,
+        start=start,
+        end=end,
+        grain=ctx.grain,
+        definition_id=ctx.definition_id,
+        definition_version=ctx.definition_version,
+        generator_version=ctx.generator_version,
+        anchor=ctx.anchor,
+        parameter_values=dict(ctx.parameter_values),
+        grain_step=ctx.grain_step,
+        grain_alignment=ctx.grain_alignment,
+        runtime_context=dict(ctx.runtime_context),
+        event_fields=dict(ctx.event_fields),
+        window_type=resolved.type,
+        event_anchor=resolved.event_anchor,
+        event_anchor_source=resolved.event_anchor_source,
     )
 
 
@@ -531,13 +891,922 @@ def _day_entries(
     return entries
 
 
+def _parameter_panel_payload(
+    region: dict[str, Any], *, definition: dict[str, Any], ctx: "_Context | None" = None
+) -> dict[str, Any]:
+    """参数面板的载荷（第五批 P01）。
+
+    载荷给出**面板要展示什么**：参数定义、**当前生效值**、模板默认值、
+    应用方式与目标区域。
+
+    **默认值与当前值分开展示**：用户要能看清「我改的是本次运行的取值，
+    还是模板的默认值」。
+
+    **当前值取的是运行值**（模板默认值 + 面板上应用过的值）——
+    只显示默认值的话，用户刚点完「应用」，面板还写着旧值，
+    与报表实际用的口径对不上。
+    """
+    from app.services.parameter_service import (
+        definition_parameters,
+        effective_parameter_values,
+        option_values,
+    )
+
+    component = region.get("component") or {}
+    parameters = definition_parameters(definition)
+    runtime = (
+        dict(ctx.parameter_values)
+        if ctx is not None and getattr(ctx, "parameter_values", None)
+        else effective_parameter_values(definition, {})
+    )
+    refs = [str(item) for item in (component.get("parameterRefs") or []) if str(item)]
+    if not refs:
+        refs = list(parameters)
+    items: list[dict[str, Any]] = []
+    for name in refs:
+        spec = parameters.get(name)
+        if not isinstance(spec, dict):
+            continue
+        entry = {
+            "name": name,
+            "label": str(spec.get("label") or name),
+            "type": str(spec.get("type") or "STRING"),
+            "required": bool(spec.get("required")),
+            "editable": bool(spec.get("editable", True)),
+            "defaultValue": spec.get("defaultValue"),
+            "currentValue": runtime.get(name),
+            "constraints": dict(spec.get("constraints") or {}),
+        }
+        source = str(spec.get("optionSourceRef") or "")
+        if source:
+            entry["optionSourceRef"] = source
+            entry["optionValues"] = option_values(source)
+        items.append(entry)
+    return {
+        "parameters": items,
+        "applyMode": str(component.get("applyMode") or "ON_SUBMIT"),
+        "targetRegionIds": list(component.get("targetRegionIds") or []),
+        "dataSource": "simulated",
+    }
+
+
+def _current_value_from_payload(payload: dict[str, Any]) -> Any:
+    """这一块**当前期**的数值（从它自己的载荷里读）。
+
+    * 指标卡 / 指标组：主指标的值；
+    * 图表：时间桶（对象对比时是各对象）那一列的合计 —— 也就是
+      **这一块在当前窗口里的总量**；
+    * 表格：数值列的合计。
+
+    读不到就返回 ``None`` —— 调用方据此写「当前期没有可用数值」，
+    **不拿别的口径的数字顶上**（那会让比较值对不上它自己声称的口径）。
+    """
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("value")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    metrics = payload.get("metrics")
+    if isinstance(metrics, list):
+        for item in metrics:
+            if isinstance(item, dict):
+                candidate = item.get("value")
+                if isinstance(candidate, (int, float)) and not isinstance(candidate, bool):
+                    return candidate
+    points = payload.get("points")
+    if isinstance(points, list) and points:
+        total = 0.0
+        seen = False
+        for point in points:
+            if not isinstance(point, dict):
+                continue
+            for key, item in point.items():
+                if key in ("x", "xValue", "timestamp", "deviceName", "label", "name"):
+                    continue
+                if isinstance(item, (int, float)) and not isinstance(item, bool):
+                    total += float(item)
+                    seen = True
+                    break
+        if seen:
+            return round(total, 1)
+    rows = payload.get("rows")
+    if isinstance(rows, list) and rows:
+        total = 0.0
+        seen = False
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for key, item in row.items():
+                if not isinstance(item, (int, float)) or isinstance(item, bool):
+                    continue
+                total += float(item)
+                seen = True
+                break
+        if seen:
+            return round(total, 1)
+    return None
+
+
+#: **两期对象集合**的固定成员（第七批 G07）。
+#:
+#: 默认集合 = 设备全集；本期集合 = 默认集合去掉「上期退出」的那台
+#: （``crac_02`` / CRAC-02 空调）；上期集合 = 默认集合去掉「本期新增」
+#: 的那台（``ups_01`` / UPS-01 不间断）。两期集合因此**确实不同**。
+def _default_object_set() -> list[str]:
+    """设备全集（默认对象集合）。"""
+    return [str(d["deviceId"]) for d in ROOM_A_DEVICES]
+
+
+def _current_period_object_set() -> list[str]:
+    """**本期**的对象集合 = 设备全集去掉「上期退出」的那台。"""
+    return [
+        device_id
+        for device_id in _default_object_set()
+        if device_id != PREVIOUS_PERIOD_EXITED_DEVICE_ID
+    ]
+
+
+def _previous_period_object_set() -> list[str]:
+    """**上期**的对象集合 = 设备全集去掉「本期新增」的那台。"""
+    return [
+        device_id
+        for device_id in _default_object_set()
+        if device_id != CURRENT_PERIOD_NEW_DEVICE_ID
+    ]
+
+
+def _device_name_of(device_id: str) -> str:
+    for device in ROOM_A_DEVICES:
+        if str(device.get("deviceId")) == str(device_id):
+            return str(device.get("deviceName") or device_id)
+    return str(device_id)
+
+
+def _object_set_note(
+    current_ids: list[str], previous_ids: list[str]
+) -> str:
+    """两期对象集合的人话说明（哪台设备不在其中）。"""
+    default_ids = _default_object_set()
+    missing_current = [
+        device_id for device_id in default_ids if device_id not in current_ids
+    ]
+    missing_previous = [
+        device_id for device_id in default_ids if device_id not in previous_ids
+    ]
+    current_text = f"本期 {len(current_ids)} 台设备"
+    if missing_current:
+        current_text += "（不含 " + "、".join(
+            _device_name_of(device_id) for device_id in missing_current
+        ) + "）"
+    previous_text = f"上期 {len(previous_ids)} 台设备"
+    if missing_previous:
+        previous_text += "（不含 " + "、".join(
+            _device_name_of(device_id) for device_id in missing_previous
+        ) + "）"
+    return f"{previous_text}，{current_text}"
+
+
+def _comparison_cohort_of(region: dict[str, Any]) -> str:
+    """区域声明的**两期对象口径**（第一个比较项的 cohort）。"""
+    context = region.get("context") if isinstance(region.get("context"), dict) else {}
+    comparisons = context.get("comparisons")
+    if not isinstance(comparisons, list):
+        return "SAME_OBJECT_SET"
+    for item in comparisons:
+        if isinstance(item, dict):
+            return str(item.get("cohort") or "SAME_OBJECT_SET").strip().upper()
+    return "SAME_OBJECT_SET"
+
+
+def _region_object_set(region: dict[str, Any]) -> list[str] | None:
+    """区域声明 ``PER_PERIOD_OBJECT_SET`` 时，**本期**用本期自己的对象集合。"""
+    if _comparison_cohort_of(region) != "PER_PERIOD_OBJECT_SET":
+        return None
+    return _current_period_object_set()
+
+
+# ---------------------------------------------------------------- 运行参数收窄
+#
+# 第七批 G06 的 ``FILTER_PARAMETER``：点设备后**明细表要真的只剩那台设备**。
+# 参数值进的是**对象集合**（设备层），与 ``scope.selectors`` 同一套口径：
+# 同一字段值集合内 OR，不同字段（= 不同参数）之间 AND。
+#
+# **参数的生效范围**由参数面板声明：``PARAMETER_PANEL`` 组件上的
+# ``parameterRefs``（哪些参数）与 ``targetRegionIds``（作用到哪些区域，
+# 空 = 整份报表）。
+
+#: 会**收窄对象集合**的参数类型（协议 ``ParameterSpec.type``）。
+OBJECT_SET_PARAMETER_TYPES: tuple[str, ...] = ("OBJECT_SET", "MULTI_ENUM")
+
+#: 「全部」的取值 —— 默认是全部时**不收窄**（空列表 / ``ALL`` / 未设置）。
+#: 与 ``parameter_service`` 的 ``is_all_parameter_value`` 同一份判定（那里归一
+#: 「默认全部」的定义写法；这里认运行值里的「全部」—— 单一来源，不漂移）。
+_ALL_PARAMETER_VALUES: frozenset[str] = ALL_PARAMETER_VALUES
+
+#: 参数值里可能是**对象**（带标识字段的字典）—— 这些键按顺序认。
+_OBJECT_ID_KEYS: tuple[str, ...] = (
+    "deviceId",
+    "objectId",
+    "objectRef",
+    "id",
+    "deviceName",
+    "name",
+)
+
+
+def _object_identifiers(value: Any) -> list[str]:
+    """参数取值里的**对象标识**列表（设备 id 或设备名）。
+
+    取值可能是：字符串、字符串列表、对象列表（带 ``deviceId`` /
+    ``deviceName`` 的字典）、或「对象 → 属性」的映射。
+    """
+    if value is None:
+        return []
+    if isinstance(value, Mapping):
+        for key in ("ids", "deviceIds", "objectIds", "values", "selected"):
+            inner = value.get(key)
+            if isinstance(inner, (list, tuple)):
+                return _object_identifiers(inner)
+        return [str(item) for item in value.keys() if str(item)]
+    if isinstance(value, (list, tuple, set)):
+        found: list[str] = []
+        for item in value:
+            if isinstance(item, Mapping):
+                for key in _OBJECT_ID_KEYS:
+                    if item.get(key):
+                        found.append(str(item[key]))
+                        break
+            elif str(item).strip():
+                found.append(str(item).strip())
+        return found
+    text = str(value).strip()
+    return [text] if text else []
+
+
+def _parameter_panels(definition: dict[str, Any]) -> list[dict[str, Any]]:
+    """定义里的**参数面板**区域（连容器里的也一并找）。"""
+
+    def walk(regions: Any) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        for region in regions or []:
+            if not isinstance(region, dict):
+                continue
+            component = region.get("component") or {}
+            if str(component.get("type") or "").upper() == "PARAMETER_PANEL":
+                found.append(region)
+            found.extend(walk(region.get("children")))
+        return found
+
+    return walk((definition or {}).get("regions"))
+
+
+def _applicable_parameter_names(
+    definition: dict[str, Any], region_id: str
+) -> list[str]:
+    """某个区域**受哪些参数**影响（按参数面板声明的作用范围）。
+
+    ``targetRegionIds`` 里模型常写**板块标题**（「设备明细」）而不是
+    region id（``region_2``）—— 两种写法都认：id 精确匹配 + 标题匹配
+    该区域当前的 ``name``。只认 id 的话，名称声明的面板永远收窄不到
+    任何区域（run10 第 8 步实测：参数收窄了、明细表纹丝不动）。
+    """
+    from app.services.parameter_service import definition_parameters
+
+    parameters = definition_parameters(definition)
+
+    # 这个区域自己的名字（标题匹配用）。
+    region_name = ""
+    for region in definition.get("regions") or []:
+        if isinstance(region, dict) and str(region.get("id") or "") == str(region_id):
+            region_name = str(region.get("name") or "")
+            break
+
+    names: list[str] = []
+    for panel in _parameter_panels(definition):
+        component = panel.get("component") or {}
+        targets = [
+            str(item) for item in (component.get("targetRegionIds") or []) if str(item)
+        ]
+        if targets:
+            hit = str(region_id) in targets or (
+                region_name and region_name in targets
+            )
+            if not hit:
+                continue
+        refs = [
+            str(item) for item in (component.get("parameterRefs") or []) if str(item)
+        ]
+        if not refs:
+            # 面板没点名参数 → 它管的是报表登记的全部参数。
+            refs = list(parameters)
+        for ref in refs:
+            if ref in parameters and ref not in names:
+                names.append(ref)
+    return names
+
+
+def _parameter_narrowing(
+    definition: dict[str, Any],
+    region_id: str,
+    parameter_values: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """运行参数对**对象集合**的收窄（设备层）。
+
+    返回 ``{"groups": [[标识, ...], ...], "parameters": [{name, value}]}``；
+    没有可收窄的参数就是 ``None``（不收窄）。
+
+    * 参数类型必须是 ``OBJECT_SET`` / ``MULTI_ENUM``；
+    * 取值为空 / ``ALL`` / 未设置 → **不收窄**（默认就是「全部」）；
+    * 多个参数之间 **AND**（与 ``scope.selectors`` 不同字段之间 AND 一致）。
+    """
+    from app.services.parameter_service import definition_parameters
+
+    parameters = definition_parameters(definition)
+    applied: list[dict[str, Any]] = []
+    groups: list[list[str]] = []
+    for name in _applicable_parameter_names(definition, region_id):
+        spec = parameters.get(name)
+        if not isinstance(spec, Mapping):
+            continue
+        param_type = str(spec.get("type") or "").strip().upper()
+        if param_type not in OBJECT_SET_PARAMETER_TYPES:
+            continue
+        value = (parameter_values or {}).get(name)
+        identifiers = _object_identifiers(value)
+        if not identifiers:
+            continue
+        if all(
+            is_all_parameter_value(identifier)
+            for identifier in identifiers
+        ):
+            continue
+        groups.append(identifiers)
+        applied.append({"name": name, "identifiers": list(identifiers)})
+    if not applied:
+        return None
+    return {"groups": groups, "parameters": applied}
+
+
+def _applied_scope_facts(
+    region_base: _Base, parameter_filter: dict[str, Any] | None
+) -> dict[str, Any]:
+    """载荷里**可核对**的收窄事实（``appliedScope``）。"""
+    if not parameter_filter:
+        return {}
+    parameters = parameter_filter.get("parameters") or []
+    names = [str(item.get("name") or "") for item in parameters]
+    values = {
+        str(item.get("name") or ""): "、".join(
+            str(identifier) for identifier in (item.get("identifiers") or [])[:3]
+        )
+        + ("…" if len(item.get("identifiers") or []) > 3 else "")
+        for item in parameters
+    }
+    device_ids = [str(row.get("deviceId")) for row in region_base.devices]
+    note = (
+        f"按运行参数 {'、'.join(names)} 收窄对象集合："
+        f"共 {len(device_ids)} 台设备"
+    )
+    return {
+        "parameters": names,
+        "values": values,
+        "objectCount": len(device_ids),
+        "objectIds": device_ids,
+        "note": note,
+    }
+
+
+def _comparison_payload(
+    region: dict[str, Any],
+    *,
+    definition: dict[str, Any],
+    current_base: _Base,
+    current_ctx: _Context,
+    scope: dict[str, Any],
+    current_value: Any,
+    room_name: str,
+    parameter_filter: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """按区域的**比较周期**算出比较期结果（协议 ``ComparisonSpec``）。
+
+    比较期用**同一套对象范围**（``SAME_OBJECT_SET``）重算同一段量纲，
+    于是「当前值 / 比较值 / 差值 / 变化率」都能核对到真实的两段窗口。
+
+    ``PER_PERIOD_OBJECT_SET``（两期各用自己的对象集合）时，比较期用
+    **它自己那期的对象集合**重算 —— 两期的对象集合确实不同，
+    ``objectSet`` / ``objectSetNote`` 随结果带出去，可以核对。
+
+    **比较值缺失或为 0 时变化率是 ``None``** —— 如实说「算不出来」，
+    不伪造百分比。
+    """
+    from app.services.report_context_service import ResolvedWindow, resolve_comparisons
+
+    current_window = ResolvedWindow(
+        type="ABSOLUTE",
+        timezone=current_ctx.timezone,
+        start=current_ctx.start,
+        end=current_ctx.end,
+        unit="DAY",
+        offset=-1,
+        count=max(1, (current_ctx.end.date() - current_ctx.start.date()).days),
+        label=current_base.window_label,
+    )
+    try:
+        comparisons = resolve_comparisons(
+            definition, region, current=current_window, anchor=current_ctx.anchor
+        )
+    except Exception:  # noqa: BLE001 — 比较口径不合法时不编比较值
+        return None
+    if not comparisons:
+        return None
+    comparison = comparisons[0]
+    window = comparison.window
+    comparison_ctx = _Context(
+        timezone=current_ctx.timezone,
+        tz=current_ctx.tz,
+        start=window.start,
+        end=window.end,
+        grain=current_ctx.grain,
+        definition_id=current_ctx.definition_id,
+        definition_version=current_ctx.definition_version,
+        generator_version=current_ctx.generator_version,
+        anchor=current_ctx.anchor,
+        parameter_values=dict(current_ctx.parameter_values),
+        grain_step=current_ctx.grain_step,
+        grain_alignment=current_ctx.grain_alignment,
+        runtime_context=dict(current_ctx.runtime_context),
+        event_fields=dict(current_ctx.event_fields),
+    )
+    # 第七批：两期对象集合口径。
+    #
+    # * ``SAME_OBJECT_SET`` —— 两期用**同一批对象**（现状）；
+    # * ``PER_PERIOD_OBJECT_SET`` —— 比较期用**它自己那期的对象集合**，
+    #   本期用本期自己的 —— 两期集合因此确实不同。
+    per_period = comparison.cohort == "PER_PERIOD_OBJECT_SET"
+    current_ids = _current_period_object_set() if per_period else [
+        str(row.get("deviceId")) for row in current_base.devices
+    ]
+    previous_ids = _previous_period_object_set() if per_period else list(current_ids)
+    if per_period:
+        current_base = _build_base(
+            definition,
+            current_ctx,
+            scope=scope,
+            object_set=current_ids,
+            parameter_filter=parameter_filter,
+        )
+        comparison_base = _build_base(
+            definition,
+            comparison_ctx,
+            scope=scope,
+            object_set=previous_ids,
+            parameter_filter=parameter_filter,
+        )
+    else:
+        comparison_base = _build_base(
+            definition, comparison_ctx, scope=scope, parameter_filter=parameter_filter
+        )
+    comparison_total = float(comparison_base.total_kwh)
+    current_total = float(current_base.total_kwh)
+    ratio = 1.0
+    if current_total > 0 and isinstance(current_value, (int, float)):
+        ratio = float(current_value) / current_total
+    comparison_value = round(comparison_total * ratio, 1)
+    difference: float | None = None
+    change_rate: float | None = None
+    note = ""
+    if isinstance(current_value, (int, float)) and not isinstance(current_value, bool):
+        difference = round(float(current_value) - comparison_value, 1)
+        if comparison_value > 0:
+            change_rate = round(difference / comparison_value * 100, 1)
+        else:
+            note = "比较期为 0，无法计算变化率。"
+    else:
+        note = "当前期没有可用数值，无法比较。"
+    object_set_note = (
+        _object_set_note(current_ids, previous_ids)
+        if per_period
+        else f"两期使用同一批对象（共 {len(current_ids)} 台设备）。"
+    )
+    return {
+        "id": comparison.id,
+        "kind": comparison.kind,
+        "label": comparison.label,
+        "alignment": comparison.alignment,
+        "cohort": comparison.cohort,
+        "objectSetMode": comparison.object_set_mode or comparison.cohort,
+        # 比较期**自己那期**的对象 id 列表（可核对）。
+        "objectSet": list(previous_ids),
+        # 本期的对象 id 列表（两期是否真的不同，看这两个列表）。
+        "currentObjectSet": list(current_ids),
+        "objectSetNote": object_set_note,
+        "currentWindow": {
+            "start": current_ctx.start.isoformat(),
+            "end": current_ctx.end.isoformat(),
+            "timezone": current_ctx.timezone,
+            "label": current_base.window_label,
+        },
+        "comparisonWindow": window.to_dict(),
+        "currentValue": current_value,
+        "comparisonValue": comparison_value,
+        "difference": difference,
+        "changeRate": change_rate,
+        "changeRateAvailable": change_rate is not None,
+        "note": note,
+    }
+
+
+def _apply_unit_conversion_to_payload(
+    region: dict[str, Any], payload: dict[str, Any]
+) -> None:
+    """把**已登记的单位转换**落到载荷上（数值真的变）。
+
+    * 指标卡：主指标值按系数换算，单位标签跟着换；
+    * 表格 / 图表：指定列（或数值列）按系数换算。
+
+    没有登记的换算不会走到这里 —— 能力层已经明确拒绝过了。
+    """
+    data = region.get("data") or {}
+    conversion = data.get("unitConversion")
+    if not isinstance(conversion, dict):
+        return
+    from app.services.compute_config_service import apply_unit_conversion
+
+    column_id = str(conversion.get("columnId") or "").strip()
+    component = region.get("component") or {}
+    ctype = str(component.get("type") or "")
+
+    if ctype == "METRIC_CARD":
+        metrics = payload.get("metrics")
+        if isinstance(metrics, list) and metrics:
+            for item in metrics:
+                if not isinstance(item, dict):
+                    continue
+                item["value"] = apply_unit_conversion(item.get("value"), conversion)
+                item["unit"] = str(conversion.get("to") or item.get("unit") or "")
+                fmt = item.get("format") if isinstance(item.get("format"), dict) else {}
+                fmt["unitLabel"] = str(conversion.get("to") or fmt.get("unitLabel") or "")
+                item["format"] = fmt
+            # 顶层主量**与**清单里的主量是同一个数 —— 两个都要换。
+            primary = next(
+                (
+                    item
+                    for item in metrics
+                    if isinstance(item, dict) and item.get("value") is not None
+                ),
+                None,
+            )
+            if primary is not None:
+                payload["value"] = primary.get("value")
+                payload["unit"] = str(conversion.get("to") or payload.get("unit") or "")
+        else:
+            payload["value"] = apply_unit_conversion(payload.get("value"), conversion)
+            payload["unit"] = str(conversion.get("to") or payload.get("unit") or "")
+        return
+
+    field_ref = ""
+    for column in component.get("columns") or []:
+        if not isinstance(column, dict):
+            continue
+        if column_id and str(column.get("id") or column.get("fieldRef") or "") == column_id:
+            field_ref = str(column.get("fieldRef") or "")
+            fmt = column.get("format") if isinstance(column.get("format"), dict) else {}
+            fmt["unitLabel"] = str(conversion.get("to") or fmt.get("unitLabel") or "")
+            column["format"] = fmt
+            break
+    if not field_ref and not column_id:
+        for column in component.get("columns") or []:
+            if isinstance(column, dict) and str(column.get("fieldRef") or "").endswith("Kwh"):
+                field_ref = str(column.get("fieldRef") or "")
+                fmt = column.get("format") if isinstance(column.get("format"), dict) else {}
+                fmt["unitLabel"] = str(conversion.get("to") or fmt.get("unitLabel") or "")
+                column["format"] = fmt
+                break
+    if not field_ref:
+        return
+    # 载荷里**这一列自己的格式**也要跟着换：表格逐格按列级格式优先，
+    # 列上还是旧单位的话，页面显示的是「换算后的数 + 旧单位」。
+    target_unit = str(conversion.get("to") or "")
+    for column in payload.get("columns") or []:
+        if not isinstance(column, dict):
+            continue
+        if str(column.get("fieldRef") or "") != field_ref:
+            continue
+        fmt = column.get("format") if isinstance(column.get("format"), dict) else {}
+        fmt["unitLabel"] = target_unit or fmt.get("unitLabel") or ""
+        column["format"] = fmt
+        break
+    for row in payload.get("rows") or []:
+        if isinstance(row, dict) and field_ref in row:
+            row[field_ref] = apply_unit_conversion(row.get(field_ref), conversion)
+
+
+def _canonical_field_aliases(region: dict[str, Any]) -> dict[str, str]:
+    """产品口径名 → 这一列的取值键。
+
+    公式写的是**产品口径名**（``energyKwh``），表格的行却是**按列的取值键**
+    拼的（``section_4.col_2``）。不搭这座桥，公式永远算不出东西 ——
+    算出来是 null，看着却像「算过了」。
+
+    口径名与列的对应关系来自**产品自己的词表**
+    （``PRODUCT_COLUMN_VOCABULARY``：产品措辞 → 口径），不是猜的。
+    """
+    from app.services.simulated_field_semantics import PRODUCT_COLUMN_VOCABULARY
+
+    component = region.get("component") if isinstance(region, dict) else {}
+    aliases: dict[str, str] = {}
+    for column in (component or {}).get("columns") or []:
+        if not isinstance(column, dict):
+            continue
+        label = str(column.get("label") or "").strip()
+        field_ref = str(column.get("fieldRef") or "").strip()
+        canonical = PRODUCT_COLUMN_VOCABULARY.get(label)
+        if label and field_ref and canonical:
+            aliases.setdefault(str(canonical), field_ref)
+    return aliases
+
+
+def _apply_formulas_to_payload(
+    region: dict[str, Any], payload: dict[str, Any]
+) -> None:
+    """执行**受控公式**（受限 AST 求值），给表格产出派生列。"""
+    data = region.get("data") or {}
+    formulas = data.get("formulas")
+    if not isinstance(formulas, list) or not formulas:
+        return
+    from app.services.compute_config_service import evaluate_formula
+
+    rows = payload.get("rows")
+    if not isinstance(rows, list):
+        return
+    aliases = _canonical_field_aliases(region)
+    for formula in formulas:
+        if not isinstance(formula, dict):
+            continue
+        output_field = str(formula.get("outputField") or "").strip()
+        if not output_field:
+            continue
+        # 结果落到哪一列：写的是口径名就落到那一列的取值键上，
+        # 写的是新名字就作为新的一列进载荷。
+        target_key = aliases.get(output_field, output_field)
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            scope: dict[str, Any] = dict(row)
+            for canonical, column_key in aliases.items():
+                if canonical not in scope and column_key in row:
+                    scope[canonical] = row[column_key]
+            row[target_key] = evaluate_formula(formula, scope)
+
+
+def _apply_computation_to_payload(
+    region: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    computation: Mapping[str, Any] | None = None,
+    source: str = "",
+) -> None:
+    """把**计算策略**落到载荷上（舍入 / 缺失合并）。
+
+    除零返回 ``null`` 时**不伪造 0**。
+
+    ``computation`` 传进来的是**生效的策略**：区域自己有就用自己的，
+    没有就用报表默认（``defaults.computation``）—— 报表默认不是摆着看的。
+    """
+    data = region.get("data") or {}
+    if computation is None:
+        computation = data.get("computation")
+    if not isinstance(computation, dict):
+        return
+    from app.services.compute_config_service import apply_rounding
+
+    rounding = str(computation.get("rounding") or "").strip().upper()
+    merge = str(computation.get("missingMerge") or "KEEP_NULL").strip().upper()
+    if not rounding and merge == "KEEP_NULL":
+        return
+    for rows_key in ("rows", "points"):
+        for row in payload.get(rows_key) or []:
+            if not isinstance(row, dict):
+                continue
+            for key, value in list(row.items()):
+                if value is None:
+                    if merge == "SUM_AS_ZERO":
+                        row[key] = 0
+                    continue
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
+                    continue
+                if rounding:
+                    row[key] = apply_rounding(float(value), rounding)
+    metrics = payload.get("metrics")
+    if isinstance(metrics, list):
+        for item in metrics:
+            if not isinstance(item, dict):
+                continue
+            value = item.get("value")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and rounding:
+                item["value"] = apply_rounding(float(value), rounding)
+    payload["computation"] = {"policy": dict(computation), "source": source}
+
+
+def _effective_quality_policy(
+    definition: dict[str, Any], region: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str]:
+    """这个区域**生效**的质量策略。
+
+    区域自己有就用自己的（区域覆盖不被报表默认改写）；没有就继承
+    **报表默认**（``defaults.quality``）。返回 ``(策略, 来源)``。
+    """
+    from app.services.compute_config_service import QUALITY_REPORT_KEY
+
+    data = region.get("data") or {}
+    policy = data.get(QUALITY_REPORT_KEY)
+    if isinstance(policy, dict) and policy:
+        return policy, "REGION"
+    defaults = definition.get("defaults") or {}
+    policy = defaults.get(QUALITY_REPORT_KEY)
+    if isinstance(policy, dict) and policy:
+        return policy, "REPORT_DEFAULT"
+    return None, ""
+
+
+def _effective_computation_policy(
+    definition: dict[str, Any], region: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str]:
+    """这个区域**生效**的计算策略（区域优先，其次报表默认）。"""
+    data = region.get("data") or {}
+    policy = data.get("computation")
+    if isinstance(policy, dict) and policy:
+        return policy, "REGION"
+    defaults = definition.get("defaults") or {}
+    policy = defaults.get("computation")
+    if isinstance(policy, dict) and policy:
+        return policy, "REPORT_DEFAULT"
+    return None, ""
+
+
+def _apply_quality_policy_to_payload(
+    region: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    policy: Mapping[str, Any],
+    source: str,
+) -> bool:
+    """按**生效的质量策略**处理载荷里的记录，返回**记录有没有变**。
+
+    策略是真的在处理数据（丢行、填格、剔重复、判覆盖率），不是把一个
+    字段存下来就算数。执行报告挂在 ``payload["quality"]`` 上。
+    """
+    from app.services.compute_config_service import (
+        IDENTITY_VALUE_TYPES,
+        NUMERIC_VALUE_TYPES,
+        QUALITY_REPORT_KEY,
+        apply_quality_policy,
+    )
+
+    component = region.get("component") or {}
+    ctype = str(component.get("type") or "")
+    if ctype not in ("TABLE", "CHART"):
+        return False
+    rows_key = "rows" if ctype == "TABLE" else "points"
+    rows = payload.get(rows_key)
+    if not isinstance(rows, list):
+        return False
+
+    key_fields: list[str] = []
+    numeric_fields: list[str] = []
+    try:
+        columns = _columns_of(region, _preview_spec(region))
+    except Exception:  # noqa: BLE001 - 列解析不了就不猜字段类型
+        columns = []
+    for column, value_type in zip(columns, _column_value_types(columns)):
+        if not isinstance(column, dict):
+            continue
+        field_ref = str(column.get("fieldRef") or "")
+        if not field_ref:
+            continue
+        if value_type in IDENTITY_VALUE_TYPES:
+            key_fields.append(field_ref)
+        if value_type in NUMERIC_VALUE_TYPES:
+            numeric_fields.append(field_ref)
+
+    processed, report = apply_quality_policy(
+        rows,
+        policy,
+        key_fields=tuple(key_fields),
+        numeric_fields=tuple(numeric_fields),
+    )
+    report["source"] = source
+    payload[QUALITY_REPORT_KEY] = report
+    if report.get("decision") == "FAILED":
+        raise SimulatedDataError(
+            "QUALITY_FAILED",
+            str(report.get("note") or "质量策略判定本次不出结果。"),
+        )
+    if len(processed) == len(rows) and processed == rows:
+        return False
+    payload[rows_key] = processed
+    return True
+
+
+def _resolve_report_scope(definition: dict[str, Any]) -> dict[str, Any]:
+    """报表默认对象范围（协议 ``ReportDefaults.scope``）。"""
+    from app.services.report_context_service import report_scope
+
+    return report_scope(definition)
+
+
+def _resolve_region_scope(
+    definition: dict[str, Any], region: dict[str, Any]
+) -> dict[str, Any]:
+    """区域**生效**的对象范围（报表默认 + 区域收窄）。
+
+    收窄不合法（扩大）时**沿用报表默认范围**并把问题记在诊断里 ——
+    取数层不能因为口径写错就取不到数。
+    """
+    from app.services.report_context_service import ReportContextError, resolve_scope
+
+    try:
+        return resolve_scope(definition, region)
+    except ReportContextError:
+        return _resolve_report_scope(definition)
+
+
+def _result_filters(region: dict[str, Any]) -> list[dict[str, Any]]:
+    """区域的**计算结果过滤**（协议 ``data.resultFilters``）。
+
+    与原始数据过滤（取数前）与展示过滤（渲染时）是**三件不同的事**：
+    这一层在**计算之后**作用于指定输出，形成该区域的最终结果。
+    """
+    data = region.get("data") or {}
+    result_filters = data.get("resultFilters") or {}
+    if not isinstance(result_filters, dict):
+        return []
+    for output_ref in ("main",):
+        conditions = result_filters.get(output_ref)
+        if isinstance(conditions, list):
+            return [c for c in conditions if isinstance(c, dict)]
+    for conditions in result_filters.values():
+        if isinstance(conditions, list):
+            return [c for c in conditions if isinstance(c, dict)]
+    return []
+
+
+def _apply_result_filter(
+    rows: list[dict[str, Any]], conditions: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """按**计算结果过滤**裁剪结果行（计算之后才发生）。"""
+    if not conditions:
+        return rows
+    return [
+        row
+        for row in rows
+        if all(_matches_condition(row, condition) for condition in conditions)
+    ]
+
+
+def _week_start_of(definition: dict[str, Any], region: dict[str, Any]) -> str:
+    """自然周的**首日**（区域窗口规格优先，否则报表默认；默认周一）。"""
+    for source in (region, definition):
+        context = source.get("context") if isinstance(source, dict) else None
+        if not isinstance(context, dict):
+            context = {}
+        window = context.get("timeWindow")
+        if not isinstance(window, dict):
+            defaults = source.get("defaults") if isinstance(source, dict) else None
+            window = (defaults or {}).get("timeWindow") if isinstance(defaults, dict) else None
+        if not isinstance(window, dict):
+            continue
+        value = window.get("value") if isinstance(window.get("value"), dict) else window
+        if isinstance(value, dict) and value.get("weekStart"):
+            return str(value["weekStart"]).strip().upper()
+    return "MONDAY"
+
+
 def _build_base(
-    definition: dict[str, Any], ctx: _Context
+    definition: dict[str, Any],
+    ctx: _Context,
+    *,
+    scope: dict[str, Any] | None = None,
+    object_set: list[str] | None = None,
+    parameter_filter: dict[str, Any] | None = None,
 ) -> _Base:
     """同一对象范围 + 同一时间窗的**共同基础数据**。
 
     能耗总量、设备明细按同一份日快照累加，再统一舍入——所以卡片、表格、
     趋势用的是同一套数，不会各造各的。
+
+    ``scope`` 是**生效的对象范围**（报表默认 + 区域收窄）：
+    范围收窄与原始数据过滤一样，缩小**对象集合** —— 卡片、设备表、趋势
+    一起缩小，三者的和才不会各算各的。
+
+    ``object_set`` 是**这一期自己的对象集合**（协议 ``ComparisonSpec.cohort``
+    = ``PER_PERIOD_OBJECT_SET``）：两期各用自己的对象集合时，比较期要传
+    它自己那一份 —— 否则两期算的是同一批对象，口径名存实亡。
+
+    ``parameter_filter`` 是**运行参数**的对象集合收窄（``FILTER_PARAMETER``
+    的业务效果）：参数值里的设备 id / 设备名真的把设备集合收窄 ——
+    与 ``scope`` 收窄走**同一条路径**（设备层过滤 + 合计跟着收窄 +
+    趋势按同一比例缩放），所以卡片合计与设备表求和始终相等。
     """
     room_id = room_id_of_definition(definition)
     room_name = resolve_room_name(room_id)
@@ -574,12 +1843,46 @@ def _build_base(
     # 报表口径的过滤：缩小**对象范围**。卡片、设备表、趋势一起缩小，
     # 三者的和才不会各算各的。
     room_total = total
+    # 第七批：**这一期自己的对象集合**。它同样缩小对象集合，合计跟着缩小。
+    if object_set is not None:
+        allowed = {str(item) for item in object_set}
+        devices = [
+            row for row in devices if str(row.get("deviceId")) in allowed
+        ]
+        total = round(sum(row["energyKwh"] for row in devices), 1)
+    # 第七批：**运行参数**收窄对象集合（``FILTER_PARAMETER``）。
+    #
+    # 标识既可能是 ``deviceId`` 也可能是 ``deviceName`` —— 先按 id 认，
+    # 再按名字认。多个参数之间 **AND**（与范围选择器同一套语义）。
+    if parameter_filter is not None:
+        groups = parameter_filter.get("groups") or []
+        if groups:
+            devices = [
+                row
+                for row in devices
+                if all(
+                    str(row.get("deviceId")) in group
+                    or str(row.get("deviceName")) in group
+                    for group in groups
+                )
+            ]
+            total = round(sum(row["energyKwh"] for row in devices), 1)
     filters = _report_filters(definition)
     if filters:
         devices = [
             row
             for row in devices
             if all(_matches_condition(row, condition) for condition in filters)
+        ]
+        total = round(sum(row["energyKwh"] for row in devices), 1)
+    # 第五批：**生效的对象范围**（协议 §7.1）。范围收窄同样是收窄对象集合，
+    # 合计跟着收窄 —— 不是只藏表格行。
+    effective_scope = scope if isinstance(scope, dict) else {}
+    if effective_scope.get("selectors"):
+        from app.services.report_context_service import scope_matches
+
+        devices = [
+            row for row in devices if scope_matches(effective_scope, row)
         ]
         total = round(sum(row["energyKwh"] for row in devices), 1)
     scale = (total / room_total) if room_total > 0 else 0.0
@@ -621,79 +1924,342 @@ def _segments(
     return segments
 
 
-def _buckets_for_grain(
-    ctx: _Context, base: _Base, grain: str
-) -> list[_Bucket]:
-    """按粒度切桶。
+#: 每周首日的**星期序号**（``date.weekday()``：周一 = 0）。
+_WEEK_START_INDEX: dict[str, int] = {
+    "MONDAY": 0,
+    "TUESDAY": 1,
+    "WEDNESDAY": 2,
+    "THURSDAY": 3,
+    "FRIDAY": 4,
+    "SATURDAY": 5,
+    "SUNDAY": 6,
+}
 
-    - ``HOUR``：每**实际小时**一个桶（单日正常 24 个；夏令时日 23/25 个）。
-    - ``DAY``：每个报表本地自然日一个桶。
-    - ``MINUTE``：每实际分钟一个桶。
+#: 周期序号的原点日（1970-01-01 是星期四）。
+_PERIOD_ORIGIN = date(1970, 1, 1)
+
+
+def _week_start_index(week_start: str) -> int:
+    return _WEEK_START_INDEX.get(str(week_start or "MONDAY").strip().upper(), 0)
+
+
+def _period_index(day: date, unit: str, week_start: str) -> int:
+    """某个自然日落在**第几个周期**里（周期序号可跨年比较）。"""
+    if unit == "WEEK":
+        shift = (_PERIOD_ORIGIN.weekday() - _week_start_index(week_start)) % 7
+        return ((day - _PERIOD_ORIGIN).days + shift) // 7
+    if unit == "MONTH":
+        return day.year * 12 + (day.month - 1)
+    if unit == "QUARTER":
+        return day.year * 4 + ((day.month - 1) // 3)
+    if unit == "YEAR":
+        return day.year
+    raise SimulatedDataError(
+        "UNRESOLVED_GRAIN", f"不支持的自然周期粒度：{unit!r}"
+    )
+
+
+def _period_bounds(index: int, unit: str, week_start: str) -> tuple[date, date]:
+    """第 ``index`` 个自然周期的 ``[start, end)`` 日期边界（真实历法边界）。
+
+    闰月 / 跨年都按真实日历走：2 月桶的结束是 3 月 1 日（闰年 29 天），
+    年桶的结束是次年 1 月 1 日。
+    """
+    if unit == "WEEK":
+        shift = (_PERIOD_ORIGIN.weekday() - _week_start_index(week_start)) % 7
+        start = _PERIOD_ORIGIN + timedelta(days=index * 7 - shift)
+        return start, start + timedelta(days=7)
+    if unit == "MONTH":
+        year, month = divmod(index, 12)
+        start = date(year, month + 1, 1)
+        next_year, next_month = divmod(index + 1, 12)
+        return start, date(next_year, next_month + 1, 1)
+    if unit == "QUARTER":
+        year, quarter = divmod(index, 4)
+        start = date(year, quarter * 3 + 1, 1)
+        next_year, next_quarter = divmod(index + 1, 4)
+        return start, date(next_year, next_quarter * 3 + 1, 1)
+    if unit == "YEAR":
+        return date(index, 1, 1), date(index + 1, 1, 1)
+    raise SimulatedDataError(
+        "UNRESOLVED_GRAIN", f"不支持的自然周期粒度：{unit!r}"
+    )
+
+
+def _day_spans(ctx: _Context, base: _Base) -> list[tuple[datetime, datetime]]:
+    """窗口覆盖到的每个本地自然日的边界。"""
+    tz = ctx.tz
+    spans: list[tuple[datetime, datetime]] = []
+    for entry in base.days:
+        day_start = datetime.combine(entry.day, time(0, 0), tzinfo=tz)
+        day_end = datetime.combine(
+            entry.day + timedelta(days=1), time(0, 0), tzinfo=tz
+        )
+        spans.append((day_start, day_end))
+    return spans
+
+
+def _day_buckets(ctx: _Context, base: _Base) -> list[_Bucket]:
+    """``DAY`` 粒度：每个本地自然日一个桶（**现状保留**）。
+
+    桶的边界是**真实自然日**（不是窗口起点）；窗口没覆盖满的那一天，
+    数值按覆盖比例折算。
     """
     tz = ctx.tz
-    if grain == "DAY":
-        raw: list[float] = []
-        spans: list[tuple[datetime, datetime, float]] = []
+    raw: list[float] = []
+    spans: list[tuple[datetime, datetime, float]] = []
+    for entry in base.days:
+        day_start = datetime.combine(entry.day, time(0, 0), tzinfo=tz)
+        day_end = datetime.combine(
+            entry.day + timedelta(days=1), time(0, 0), tzinfo=tz
+        )
+        raw.append(entry.snapshot.totalEnergyKwh * entry.fraction)
+        spans.append((day_start, day_end, entry.fraction))
+    values = _round_to_total(
+        [value * base.scale for value in raw], base.total_kwh, ndigits=1
+    )
+    return [
+        _Bucket(start=start, end=min(end, ctx.end), hours=_hours_between(start, min(end, ctx.end)),
+                energy=value)
+        for (start, end, _fraction), value in zip(spans, values)
+    ]
+
+
+def _fixed_step_spans(
+    ctx: _Context, unit: str, *, step: int, alignment: str
+) -> list[tuple[datetime, datetime]]:
+    """**固定步长**粒度（秒 / 分 / 时）的桶边界。
+
+    * ``CALENDAR``：桶边界对齐到**历法单位边界**（15 分钟桶对齐到
+      00 / 15 / 30 / 45；网格以**本地自然日**为零点，逐日重画）。
+    * ``WINDOW_START``：桶边界**从窗口起点**开始对齐（``ctx.start``
+      就是第一桶的起点），之后按步长等分。
+    """
+    tz = ctx.tz
+    unit_seconds = _GRAIN_UNIT_SECONDS[unit]
+    if alignment == "WINDOW_START":
+        return _segments(
+            ctx.start, ctx.end, timedelta(seconds=unit_seconds * step), tz
+        )
+    units_per_day = _GRAIN_UNITS_PER_DAY[unit]
+    spans: list[tuple[datetime, datetime]] = []
+    day = ctx.start.astimezone(tz).date()
+    last_day = (ctx.end - timedelta(microseconds=1)).astimezone(tz).date()
+    while day <= last_day:
+        day_start = datetime.combine(day, time(0, 0), tzinfo=tz)
+        next_day = day + timedelta(days=1)
+        day_end = datetime.combine(next_day, time(0, 0), tzinfo=tz)
+        boundaries = [
+            day_start + timedelta(seconds=index * step * unit_seconds)
+            for index in range(0, units_per_day // step)
+        ]
+        boundaries.append(day_end)
+        for left, right in zip(boundaries, boundaries[1:]):
+            if right > ctx.start and left < ctx.end:
+                spans.append((left, right))
+        day = next_day
+    return spans
+
+
+def _shape_energy(entry: _DayEntry, start: datetime, end: datetime, tz: ZoneInfo) -> float:
+    """按**小时形状**积分出一段时间的能耗（kWh）。
+
+    小时形状是「每个本地钟点的整点能耗」；这里按**真实时长**积分，
+    所以半个钟点只算一半 —— 桶的数值与它的时长严格对应。
+    """
+    shape = [point.energyKwh for point in entry.snapshot.hourlyTrend]
+    if not shape:
+        return 0.0
+    total = 0.0
+    cursor = start.astimezone(dt_timezone.utc)
+    stop = end.astimezone(dt_timezone.utc)
+    while cursor < stop:
+        local = cursor.astimezone(tz)
+        index = min(23, max(0, local.hour))
+        # **fold 必须跟着带上**（夏令时结束日本地 1:00 出现两次）：
+        # 丢掉 fold 的话，第二次 1:00（-05:00）会被构造成第一次 1:00
+        # （-04:00）——换算回 UTC 后 ``hour_end <= cursor``，光标倒退，
+        # 这里就死循环了（实测：美国纽约 2026-11-01 挂死）。
+        # ``datetime.combine`` 不收 fold 参数 → 先 combine 再 replace。
+        hour_start = datetime.combine(local.date(), time(local.hour, 0), tzinfo=tz)
+        if local.fold:
+            hour_start = hour_start.replace(fold=local.fold)
+        hour_end = hour_start.astimezone(dt_timezone.utc) + timedelta(hours=1)
+        segment_end = min(stop, hour_end)
+        if segment_end <= cursor:
+            # 兜底：任何情况下光标都必须前进。
+            segment_end = min(stop, cursor + timedelta(minutes=30))
+        hours = (segment_end - cursor).total_seconds() / 3600.0
+        total += shape[index] * hours
+        cursor = segment_end
+    return total
+
+
+def _fixed_step_buckets(
+    ctx: _Context, base: _Base, spans: list[tuple[datetime, datetime]]
+) -> list[_Bucket]:
+    """固定步长桶的数值：按小时形状积分，再归一到总量。"""
+    tz = ctx.tz
+    raw_values: list[float] = []
+    for left, right in spans:
+        covered_start = max(left, ctx.start)
+        covered_end = min(right, ctx.end)
+        if covered_end <= covered_start:
+            raw_values.append(0.0)
+            continue
+        value = 0.0
         for entry in base.days:
             day_start = datetime.combine(entry.day, time(0, 0), tzinfo=tz)
             day_end = datetime.combine(
                 entry.day + timedelta(days=1), time(0, 0), tzinfo=tz
             )
-            raw.append(entry.snapshot.totalEnergyKwh * entry.fraction)
-            spans.append((day_start, day_end, entry.fraction))
-        values = _round_to_total(
-            [value * base.scale for value in raw], base.total_kwh, ndigits=1
-        )
-        return [
-            _Bucket(start=start, end=end, hours=_hours_between(start, end),
-                    energy=value)
-            for (start, end, _fraction), value in zip(spans, values)
-        ]
-
-    step = timedelta(hours=1) if grain == "HOUR" else timedelta(minutes=1)
-    raw_values: list[float] = []
-    spans: list[tuple[datetime, datetime]] = []
-    for entry in base.days:
-        shape = [point.energyKwh for point in entry.snapshot.hourlyTrend]
-        if not shape:
-            continue
-        day_start = datetime.combine(entry.day, time(0, 0), tzinfo=tz)
-        day_end = datetime.combine(
-            entry.day + timedelta(days=1), time(0, 0), tzinfo=tz
-        )
-        segments = _segments(day_start, day_end, step, tz)
-        covered = [
-            seg
-            for seg in segments
-            if seg[1] > ctx.start and seg[0] < ctx.end
-        ]
-        if not covered:
-            continue
-        # 该日的桶按**本地钟点**取小时形状；夏令时重复的那一小时会取到同一条形状。
-        day_raw = [
-            shape[min(23, max(0, seg[0].astimezone(tz).hour))]
-            / (60 if grain == "MINUTE" else 1)
-            for seg in covered
-        ]
-        day_target = entry.snapshot.totalEnergyKwh * entry.fraction
-        day_sum = sum(day_raw)
-        scale = (day_target / day_sum) if day_sum > 0 else 0.0
-        for seg, value in zip(covered, day_raw):
-            raw_values.append(value * scale)
-            spans.append(seg)
-
+            overlap_start = max(covered_start, day_start)
+            overlap_end = min(covered_end, day_end)
+            if overlap_end <= overlap_start:
+                continue
+            value += _shape_energy(entry, overlap_start, overlap_end, tz)
+        raw_values.append(value)
     values = _round_to_total(
         [value * base.scale for value in raw_values], base.total_kwh, ndigits=1
     )
-    return [
-        _Bucket(
-            start=start,
-            end=end,
-            hours=_hours_between(start, end),
-            energy=value,
+    buckets: list[_Bucket] = []
+    for (left, right), value in zip(spans, values):
+        end = min(right, ctx.end)
+        buckets.append(
+            _Bucket(
+                start=left,
+                end=end,
+                hours=_hours_between(left, end),
+                energy=value,
+            )
         )
-        for (start, end), value in zip(spans, values)
+    return buckets
+
+
+def _calendar_period_spans(
+    ctx: _Context, unit: str, *, step: int, week_start: str
+) -> list[tuple[datetime, datetime]]:
+    """自然历法周期桶的边界（WEEK / MONTH / QUARTER / YEAR）。
+
+    桶的边界是**真实历法边界**（周一 / 1 号 / 季度首月 1 号 / 1 月 1 日）；
+    ``step`` 表示**几个连续周期**合成一个桶。
+    """
+    tz = ctx.tz
+    start_date = ctx.start.astimezone(tz).date()
+    index = _period_index(start_date, unit, week_start)
+    spans: list[tuple[datetime, datetime]] = []
+    while True:
+        group_start, _ = _period_bounds(index, unit, week_start)
+        next_index = index + max(1, step)
+        # 这一组的**结束** = 下一组的开始（真实历法边界）。
+        group_end, _ = _period_bounds(next_index, unit, week_start)
+        left = datetime.combine(group_start, time(0, 0), tzinfo=tz)
+        right = datetime.combine(group_end, time(0, 0), tzinfo=tz)
+        if left >= ctx.end:
+            break
+        spans.append((left, right))
+        index = next_index
+    return spans
+
+
+def _aggregate_day_buckets(
+    ctx: _Context,
+    base: _Base,
+    day_buckets: list[_Bucket],
+    spans: list[tuple[datetime, datetime]],
+) -> list[_Bucket]:
+    """把**日桶**聚合成周期桶（自然历法）。"""
+    buckets: list[_Bucket] = []
+    for left, right in spans:
+        end = min(right, ctx.end)
+        energy = 0.0
+        for bucket in day_buckets:
+            if bucket.start < end and bucket.end > left:
+                energy += bucket.energy
+        buckets.append(
+            _Bucket(start=left, end=end, hours=_hours_between(left, end), energy=energy)
+        )
+    values = _round_to_total(
+        [bucket.energy for bucket in buckets], base.total_kwh, ndigits=1
+    )
+    return [
+        _Bucket(start=bucket.start, end=bucket.end, hours=bucket.hours, energy=value)
+        for bucket, value in zip(buckets, values)
     ]
+
+
+def _group_day_buckets(
+    ctx: _Context, base: _Base, day_buckets: list[_Bucket], *, step: int
+) -> list[_Bucket]:
+    """``DAY`` 粒度的步长：每 ``step`` 个自然日一个桶。"""
+    if step <= 1:
+        return day_buckets
+    spans: list[tuple[datetime, datetime]] = []
+    for index in range(0, len(day_buckets), step):
+        group = day_buckets[index : index + step]
+        if not group:
+            break
+        spans.append((group[0].start, group[-1].end))
+    return _aggregate_day_buckets(ctx, base, day_buckets, spans)
+
+
+def _buckets_for_grain(
+    ctx: _Context,
+    base: _Base,
+    grain: str,
+    *,
+    step: int = 1,
+    alignment: str = "CALENDAR",
+    week_start: str = "MONDAY",
+) -> list[_Bucket]:
+    """按粒度切桶（**九种粒度** + 步长 + 对齐）。
+
+    粒度规则（取值域只从契约读）：
+
+    ======  ========================================================
+    粒度    分桶规则
+    ======  ========================================================
+    RAW     **不造时间桶**（返回空列表）—— 上层走「原始记录」路径。
+    SECOND  固定步长（``step`` 秒），按 ``alignment`` 决定首桶对齐。
+    MINUTE  固定步长（``step`` 分钟），按 ``alignment`` 决定首桶对齐。
+    HOUR    固定步长（``step`` 小时），按 ``alignment`` 决定首桶对齐。
+    DAY     每个**本地自然日**一个桶（步长 = 几个自然日）。
+    WEEK    自然周（周首日与 ``week_start`` 一致，默认周一）。
+    MONTH   自然月（闰月按真实日历，2 月桶 28/29 天）。
+    QUARTER 自然季度（一年 4 个）。
+    YEAR    自然年（跨年正确）。
+    ======  ========================================================
+
+    **对齐**只对固定步长粒度有意义：
+
+    * ``CALENDAR`` —— 桶边界对齐到**历法单位边界**（15 分钟桶 →
+      00 / 15 / 30 / 45）；网格以本地自然日为零点。
+    * ``WINDOW_START`` —— 桶边界**从窗口起点**开始（``ctx.start`` 就是
+      第一桶起点），之后按步长等分。
+
+    窗口是**左闭右开** ``[start, end)``；桶**不得越过窗口右端**
+    （最后一个桶的 end 会截到 ``ctx.end``）。
+    """
+    unit = _normalize_grain(grain) or "DAY"
+    if unit == "RAW":
+        # 原始记录粒度**不造时间桶**：上层（图表等）走「原始记录」路径。
+        return []
+    step_value = max(1, int(step or 1))
+    alignment_value = str(alignment or "CALENDAR").strip().upper()
+
+    if unit in FIXED_STEP_GRAINS:
+        spans = _fixed_step_spans(
+            ctx, unit, step=step_value, alignment=alignment_value
+        )
+        return _fixed_step_buckets(ctx, base, spans)
+
+    day_buckets = _day_buckets(ctx, base)
+    if unit == "DAY":
+        return _group_day_buckets(ctx, base, day_buckets, step=step_value)
+    spans = _calendar_period_spans(
+        ctx, unit, step=step_value, week_start=week_start
+    )
+    return _aggregate_day_buckets(ctx, base, day_buckets, spans)
 
 
 def _bucket_powers(base: _Base, buckets: list[_Bucket], seed: str = "") -> list[float]:
@@ -854,6 +2420,16 @@ def _attach_authoritative_format(
     前端按同一个字段读，不用猜有没有。
     """
     fmt = region_authoritative_format(region)
+    # 单位转换后，显示串的单位标签必须**跟着换**（实测缺陷，run9 第 14 步）：
+    # 数值已经按系数换算（15947.8 kWh → 15.9），但显示串还挂着定义里的
+    # 「kWh」——页面显示「15.9 kWh」，数字与单位对不上。
+    # 换算的目标单位就是这一区域此刻该用的单位。
+    conversion = (region.get("data") or {}).get("unitConversion")
+    target_unit = ""
+    if isinstance(conversion, dict):
+        target_unit = str(conversion.get("to") or "").strip()
+        if target_unit:
+            fmt = {**fmt, "unitLabel": target_unit}
     payload["format"] = fmt
 
     # 指标卡与图表横轴**只有区域级**格式可用（没有列的概念）。
@@ -865,12 +2441,19 @@ def _attach_authoritative_format(
         metrics = payload.get("metrics")
         if isinstance(metrics, list):
             for item in metrics:
-                if isinstance(item, dict) and "value" in item:
-                    item["displayValue"] = format_display_value(
-                        item.get("value"),
-                        _item_format(fmt, item),
-                        unit=str(item.get("unit") or ""),
-                    )
+                if not isinstance(item, dict) or "value" not in item:
+                    continue
+                if target_unit:
+                    # 这一项自己的单位标签也换过来：载荷里不能一个字段说
+                    # MWh、另一个字段还写 kWh。
+                    item_format = item.get("format") if isinstance(item.get("format"), dict) else {}
+                    item_format["unitLabel"] = target_unit
+                    item["format"] = item_format
+                item["displayValue"] = format_display_value(
+                    item.get("value"),
+                    _item_format(fmt, item),
+                    unit=str(item.get("unit") or ""),
+                )
     rows = payload.get("rows")
     if isinstance(rows, list):
         column_formats = _column_formats(payload)
@@ -902,6 +2485,10 @@ def _iter_leaf_regions(regions: Any) -> Any:
 
     容器（分组）本身跳过，递归它的 ``children``；老平面定义没有
     ``children`` 时，产出结果与改造前**逐条一致**。
+
+    **重复区（REPEATER）自己是一个叶子**（它产出一组载荷）；
+    它的 ``children`` 是**子模板** —— 每一组各渲染一次，
+    不是独立区域，所以**不单独造数**。
     """
     if not isinstance(regions, list):
         return
@@ -912,6 +2499,9 @@ def _iter_leaf_regions(regions: Any) -> Any:
             )
         if is_container_region(region):
             yield from _iter_leaf_regions(region.get("children"))
+            continue
+        if is_repeater_region(region):
+            yield region
             continue
         yield region
 
@@ -941,27 +2531,62 @@ def _region_filters(region: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _report_filters(definition: dict[str, Any]) -> list[dict[str, Any]]:
-    """报表口径的过滤条件。
+    """报表口径的过滤条件（**原始数据过滤**，取数之前生效）。
 
-    定义里的过滤是**报表级**的（每个区域都带同一份 FILTER 节点），
-    所以取一份统一套用：卡片、设备表、趋势才会落在同一个对象范围上。
+    两个来源**合并**：
+
+    * 定义级 ``defaults.preFilters``（协议 ``ReportDefaults.preFilters``）；
+    * 区域管道里的 ``FILTER`` 节点（历史定义把过滤写在管道里）。
+
+    两者都是「取数前」的口径：缩小**参与统计的原始数据**，卡片、表格、
+    趋势一起缩小 —— 所以三者的和不会各算各的。
     """
+    merged: list[dict[str, Any]] = []
+    for condition in (definition.get("defaults") or {}).get("preFilters") or []:
+        if isinstance(condition, dict):
+            merged.append(dict(condition))
     for region in definition.get("regions") or []:
         if not isinstance(region, dict):
             continue
         conditions = _region_filters(region)
         if conditions:
-            return conditions
-    return []
+            merged.extend(dict(item) for item in conditions)
+            break
+    return merged
 
 
 def _matches_condition(row: dict[str, Any], condition: dict[str, Any]) -> bool:
-    """过滤条件是否命中一行（口径与既有预览层一致）。"""
+    """过滤条件是否命中一行（口径与既有预览层一致）。
+
+    认应用内的规范形状 ``{fieldRef, op, values}``，也认协议形状
+    ``{left, operator, operands}`` —— 同一件事两种口径会让「过滤已设置，
+    但表格还是十行」这种假成功溜过去。
+    """
+    if not isinstance(condition, dict):
+        return True
     field_ref = condition.get("fieldRef")
+    operator = condition.get("op")
+    values = condition.get("values")
+    if not field_ref:
+        # 协议形状 → 规范形状（执行端只认一种）。
+        left = condition.get("left")
+        if isinstance(left, dict):
+            field_ref = left.get("fieldRef")
+        operator = condition.get("operator") or operator
+        if values is None and isinstance(condition.get("operands"), list):
+            values = []
+            for operand in condition["operands"]:
+                if isinstance(operand, dict):
+                    values.append(operand.get("value"))
+                else:
+                    values.append(operand)
     if not field_ref:
         return True
-    values = condition.get("values") or []
-    op = str(condition.get("op") or "IN").upper().replace(" ", "_").replace("-", "_")
+    if values is None:
+        values = []
+    if not isinstance(values, list):
+        values = [values]
+    op = str(operator or "IN").upper().replace(" ", "_").replace("-", "_")
     actual = row.get(field_ref)
     if op == "IN":
         return str(actual) in {str(v) for v in values}
@@ -978,11 +2603,11 @@ def _matches_condition(row: dict[str, Any], condition: dict[str, Any]) -> bool:
         return True
     if op == "GT":
         return left > right
-    if op == "GTE":
+    if op in ("GTE", "GE"):
         return left >= right
     if op == "LT":
         return left < right
-    if op == "LTE":
+    if op in ("LTE", "LE"):
         return left <= right
     return True
 
@@ -1370,6 +2995,15 @@ def _money_range(unit: str) -> tuple[float, float] | None:
     return None
 
 
+#: **维度列**的值形态：维度不是指标，不该被当成「目录外指标」。
+#:
+#: 维度列取的是**数据里的真实对象**（设备名、设备号、时间），不是通用
+#: 示意值 —— 这一列标着「设备名称」，就该显示设备名。
+_DIMENSION_VALUE_TYPES: frozenset[str] = frozenset(
+    {"device_id", "device_name", "device_type", "time"}
+)
+
+
 def _simulated_value(value_type: str, unit: str, seed: str) -> float:
     """目录外列的**通用示意数值**。
 
@@ -1381,6 +3015,9 @@ def _simulated_value(value_type: str, unit: str, seed: str) -> float:
     列上记的 ``valueType`` 是**口径判定**的结果（目录外列认不出口径 →
     ``text``）；**值本身**按单位给一个示意数值 —— 认不出口径不等于没有值
     （值形态取值域里没有「通用数值」这一项，所以按单位定形状）。
+
+    **维度列不走这里**：设备名 / 设备号 / 时间不是指标，取的是数据里的
+    真实对象（见 :func:`_simulated_column_flags`）。
     """
     text = str(unit or "").strip()
     if value_type == VALUE_TYPE_PERCENT:
@@ -1784,6 +3421,13 @@ def _simulated_column_flags(
         if str(column.get("bindingKind") or "") == BINDING_KIND_SIMULATED:
             flags.append(True)
             continue
+        # 维度列（设备名 / 设备号 / 设备类型 / 时间）**不是指标**：它们取的是
+        # 数据里的真实对象，不该被当成「目录外指标」给通用示意数值
+        # （那会让「设备名称」列显示 270.8）。
+        value_type = str(description_of(column).valueType or "").strip().lower()
+        if value_type in _DIMENSION_VALUE_TYPES:
+            flags.append(False)
+            continue
         field_ref = str(column.get("fieldRef") or "").strip()
         label = str(column.get("label") or "").strip()
         flags.append(
@@ -1817,8 +3461,13 @@ def _row_value(
     hours: float,
     simulated: bool = False,
     unit: str = "",
+    record_energy: float | None = None,
 ) -> Any:
-    """一列在一个具体行里的值。"""
+    """一列在一个具体行里的值。
+
+    ``record_energy`` 是**记录级明细**那一行的能耗（设备 × 时刻）。
+    给了它就用它 —— 设备级汇总值是「整窗合计」，不能直接当某条记录的取值。
+    """
     if simulated:
         # 目录外的列：**通用示意数值**（口径待确认也要有数）。
         return _simulated_value(value_kind, unit, seed)
@@ -1829,6 +3478,8 @@ def _row_value(
     if value_kind == "device_type":
         return (device or {}).get("deviceType", "")
     if value_kind == "energy":
+        if record_energy is not None:
+            return record_energy
         if device is not None:
             return device["energyKwh"]
         if bucket is not None:
@@ -1836,16 +3487,24 @@ def _row_value(
         return 0.0
     if value_kind == "cost":
         amount = (
-            device["energyKwh"]
-            if device is not None
-            else (bucket.energy if bucket is not None else 0.0)
+            record_energy
+            if record_energy is not None
+            else (
+                device["energyKwh"]
+                if device is not None
+                else (bucket.energy if bucket is not None else 0.0)
+            )
         )
         return round(amount * SIMULATED_ELECTRICITY_PRICE_PER_KWH, 2)
     if value_kind == "power":
         amount = (
-            device["energyKwh"]
-            if device is not None
-            else (bucket.energy if bucket is not None else 0.0)
+            record_energy
+            if record_energy is not None
+            else (
+                device["energyKwh"]
+                if device is not None
+                else (bucket.energy if bucket is not None else 0.0)
+            )
         )
         return round(amount / hours if hours > 0 else 0.0, 2)
     if value_kind == "time":
@@ -1863,6 +3522,61 @@ def _row_value(
         ]
         return issue
     return _generic_value(value_kind, seed)
+
+
+def _is_record_level_region(region: dict[str, Any]) -> bool:
+    """这块表格是不是**明细区域**（协议 role=DETAIL）。
+
+    协议的 ``role`` 把区域分得很清楚：
+
+    * ``DETAIL`` —— **明细**：一行一条记录（设备 × 时刻）；
+    * ``TREND``  —— **趋势**：一行一个对象（设备），时间列取「取数时刻」。
+
+    两者不是同一张表的两种画法，**粒度必须分开**：明细表出记录级行，
+    趋势表出设备级行（第二批的契约：趋势表每台设备一行、时间列有值）。
+    """
+    return str(region.get("role") or "").strip().upper() == "DETAIL"
+
+
+def _record_energy(
+    bucket: _Bucket, device: dict[str, Any], device_total: float
+) -> float:
+    """一条记录的能耗（设备 × 时刻）。
+
+    「该时刻整房能耗 × 这台设备在窗口内的占比」——
+    同一台设备在不同时刻取值不同，同一时刻不同设备取值也不同；
+    逐条相加回到整房逐时能耗，逐设备相加回到该设备的窗口内合计。
+    """
+    share = 0.0
+    if device_total > 0:
+        share = float(device.get("energyKwh") or 0.0) / device_total
+    return round(float(bucket.energy) * share, 2)
+
+
+def _inject_zero_and_missing(
+    rows: list[dict[str, Any]],
+    plans: list[tuple[dict[str, Any], str, bool, str]],
+) -> None:
+    """明细表里**稳定地**放一个 0 值和一条缺失值（就地改）。
+
+    **为什么要有**：报表里最容易被糊弄过去的就是「0 和缺失」——
+    缺的那格如果被当成 0 填上，数字看着对，含义是错的。
+    模拟明细里固定留出这两种情形，导出、打印、表格软件里都能被核对。
+
+    位置按行序取（ thirds ），**不按随机数**：同一份定义重复出数，
+    这两行的位置和取值都不变，用户核对得准。
+    """
+    energy_field = ""
+    for column, value_kind, simulated, _unit in plans:
+        if value_kind == "energy" and not simulated:
+            energy_field = str(column.get("fieldRef") or "")
+            break
+    if not energy_field or len(rows) < 3:
+        return
+    zero_index = len(rows) // 3
+    missing_index = (2 * len(rows)) // 3
+    rows[zero_index][energy_field] = 0.0
+    rows[missing_index][energy_field] = None
 
 
 def _table_payload(
@@ -1900,6 +3614,9 @@ def _table_payload(
     has_device = any(k in kinds for k in ("device_name", "device_id", "device_type"))
     has_time = "time" in kinds
     has_energy = "energy" in kinds
+    #: 明细区域（协议 role=DETAIL）出**记录级**行；趋势区域（role=TREND）
+    #: 出**设备级**行 —— 两者是协议里写明的两种区域语义，不是同一张表。
+    record_level = _is_record_level_region(region)
 
     window_hours = _window_hours(buckets)
 
@@ -1944,6 +3661,46 @@ def _table_payload(
                     hours=window_hours, simulated=simulated, unit=unit,
                 )
             rows.append(row)
+    elif has_device and has_time and record_level:
+        # **记录级明细**：既有设备列、又有时间列，且这块是**明细区域** ——
+        # 每台设备每个时间桶一行。
+        #
+        # 只有设备列的是「设备汇总表」（每台设备一行，窗口内合计）；
+        # 一旦带上时间列，它就是「明细 / 流水表」：一行代表某台设备在某个
+        # 时刻的一条记录。粒度要分清，否则「设备耗电明细」这种表只会出
+        # 十来行汇总，既撑不起分页，也谈不上「完整记录」。
+        #
+        # 行的取值按「设备 + 时刻 + 列」取种子 —— **每行都是自己的值**，
+        # 不是同一行复制多份。能耗按「该时刻整房能耗 × 这台设备的占比」
+        # 算：同一台设备在不同时刻也不同，同一时刻不同设备也不同，
+        # 且逐条相加仍等于整房与整窗的总量（口径自洽）。
+        device_total = sum(float(row.get("energyKwh") or 0.0) for row in base.devices)
+        for bucket in buckets:
+            for device in base.devices:
+                record_energy = _record_energy(bucket, device, device_total)
+                row: dict[str, Any] = {}
+                for column, value_kind, simulated, unit in plans:
+                    if _is_placeholder_only(column):
+                        continue
+                    seed = (
+                        f"record/{seed_scope}/{device['deviceId']}"
+                        f"/{bucket.start.isoformat()}/{column['fieldRef']}"
+                    )
+                    if value_kind in ("device_name", "device_id", "device_type") and device:
+                        row[column["fieldRef"]] = _row_value(
+                            value_kind, seed=seed, device=device, bucket=bucket,
+                            hours=window_hours, simulated=simulated, unit=unit,
+                        )
+                    elif value_kind == "time":
+                        row[column["fieldRef"]] = bucket.start.isoformat()
+                    else:
+                        row[column["fieldRef"]] = _row_value(
+                            value_kind, seed=seed, device=device, bucket=bucket,
+                            hours=window_hours, simulated=simulated, unit=unit,
+                            record_energy=record_energy,
+                        )
+                rows.append(row)
+        _inject_zero_and_missing(rows, plans)
     elif has_device:
         # 设备粒度：每台设备一行。**时间列也要有值** —— 一张「设备 + 时间 +
         # 数值」的明细表里，时间列空着会让用户以为产品坏了。
@@ -2022,7 +3779,11 @@ def _moment_in_window(ctx: _Context, index: int, seed: str = "") -> datetime:
 
 
 def _axis_labels(buckets: list[_Bucket], grain: str, multi_day: bool) -> list[str]:
-    """横轴标签：与点数一一对应，且能看出是哪一天。"""
+    """横轴标签：与点数一一对应，且能看出是哪一天。
+
+    标签跟着**实际粒度**走：月桶写「2026-11」、季桶写「2026-Q4」、
+    年桶写「2026」—— 桶的粒度换了，标签也必须换（否则月图上写着「00:00」）。
+    """
     labels: list[str] = []
     for bucket in buckets:
         stamp = bucket.start
@@ -2032,11 +3793,48 @@ def _axis_labels(buckets: list[_Bucket], grain: str, multi_day: bool) -> list[st
             labels.append(
                 stamp.strftime("%m-%d %H:%M") if multi_day else stamp.strftime("%H:%M")
             )
+        elif grain == "SECOND":
+            labels.append(
+                stamp.strftime("%m-%d %H:%M:%S")
+                if multi_day
+                else stamp.strftime("%H:%M:%S")
+            )
+        elif grain == "WEEK":
+            labels.append(stamp.strftime("%m-%d"))
+        elif grain == "MONTH":
+            labels.append(stamp.strftime("%Y-%m"))
+        elif grain == "QUARTER":
+            labels.append(f"{stamp.year}-Q{(stamp.month - 1) // 3 + 1}")
+        elif grain == "YEAR":
+            labels.append(stamp.strftime("%Y"))
         else:
             labels.append(
                 stamp.strftime("%m-%d %H:00") if multi_day else stamp.strftime("%H:%M")
             )
     return labels
+
+
+def _fine_buckets_for_chart(
+    ctx: _Context,
+    base: _Base,
+    buckets: list[_Bucket],
+    chart_kind: str,
+) -> list[_Bucket]:
+    """**底座原生分辨率（小时）**的桶 —— 给需要多个时间点的新图型用。
+
+    什么时候给：
+
+    * 图型需要多个时间点（堆叠面积 / 组合 / 瀑布 / 箱线 / 直方）；
+    * 且声明粒度在本窗口里**不足 3 个桶**（1 个桶 = 一根柱子，箱线的
+      五数概括也就不是五数）。
+
+    其余情况给空列表 —— 图型照常用声明粒度出数，统计口径不变。
+    """
+    if chart_kind not in extended_chart_payload_service.TIME_POINT_CHART_KINDS:
+        return []
+    if len(buckets) >= extended_chart_payload_service.MIN_TIME_POINTS:
+        return []
+    return _buckets_for_grain(ctx, base, "HOUR", step=1, alignment="CALENDAR")
 
 
 def _chart_payload(
@@ -2055,19 +3853,45 @@ def _chart_payload(
     component = region.get("component") or {}
     role = str(region.get("role") or "").upper()
     encodings = component.get("encodings") or []
+    chart_kind = str(component.get("chartKind") or "LINE").strip().upper()
+    # 第七批：九种**形状各异**的新图型（散点/气泡/直方/箱线/热力/雷达/
+    # 仪表/瀑布/组合）以及堆叠面积各有自己的载荷契约，不能拿
+    # 「xLabels + yValues」那套折线载荷冒充。交给
+    # ``extended_chart_payload_service`` 按契约生成。
+    if _is_extended_chart_kind(chart_kind):
+        return extended_chart_payload_service.build_extended_chart_payload(
+            region,
+            metrics=metrics,
+            base=base,
+            buckets=buckets,
+            ctx=ctx,
+            seed_scope=seed_scope,
+            fine_buckets=_fine_buckets_for_chart(ctx, base, buckets, chart_kind),
+        )
     declared_x = next(
         (e.get("fieldRef") for e in encodings if e.get("channel") == "X"), None
     )
     declared_y = next(
         (e.get("fieldRef") for e in encodings if e.get("channel") == "Y"), None
     )
-    grain = _region_grain(region) or ctx.grain
+    region_grain_spec = _region_grain_spec(region)
+    grain = region_grain_spec[0] if region_grain_spec else ctx.grain
+    grain_step = region_grain_spec[1] if region_grain_spec else ctx.grain_step
+    grain_alignment = region_grain_spec[2] if region_grain_spec else ctx.grain_alignment
     multi_day = len({b.start.date() for b in buckets}) > 1
+    # 窗口时长（小时）：设备级功率换算要用它。RAW 粒度没有时间桶，
+    # 所以退回窗口本身的长度。
+    window_hours = _window_hours(buckets) or _hours_between(ctx.start, ctx.end)
     # 横轴绑了**设备维度**字段时，这一块按设备出数（不是时间桶）——
     # 验收 11-01：用户说「横轴保持用设备名称」，这里原先把声明的
     # ``deviceName`` 强行改回 ``timestamp``，图上还是 0–23 的小时序号，
     # 「设备名称」反而被当成一条数值系列。
     x_is_device = is_device_dimension(str(declared_x or ""))
+    # 第七批：**原始记录粒度（RAW）不造时间桶** —— 这一块按**设备级原始记录**
+    # 出数（每个设备一条），横轴是设备字段。**不是**把日汇总换个标签。
+    raw_records = grain == "RAW"
+    if raw_records:
+        x_is_device = True
 
     def _y_field_for(metric_kind: str) -> str:
         return _CHART_Y_FIELDS.get(metric_kind, "value")
@@ -2211,7 +4035,11 @@ def _chart_payload(
     if declared_y and y_field == "value":
         # 量身份认不出来时，认定义里声明的纵轴字段。
         y_field = declared_y
-    x_field = declared_x or ("timestamp" if role == "TREND" else "deviceName")
+    if raw_records:
+        # 原始记录：横轴是**设备字段**（每个设备一条原始记录）。
+        x_field = declared_x if is_device_dimension(str(declared_x or "")) else "deviceName"
+    else:
+        x_field = declared_x or ("timestamp" if role == "TREND" else "deviceName")
 
     points = [
         {x_field: x_value, y_field: value}
@@ -2228,6 +4056,10 @@ def _chart_payload(
     payload: dict[str, Any] = {
         "chartKind": str(component.get("chartKind") or "LINE"),
         "grain": grain,
+        # 第七批：实际生效的**步长**与**对齐**随载荷带出去 ——
+        # 载荷里能看出**实际**用的粒度口径，不只是定义里写了什么。
+        "grainStep": grain_step,
+        "grainAlignment": grain_alignment,
         "xField": x_field,
         "yField": y_field,
         "unit": unit,
@@ -2236,6 +4068,10 @@ def _chart_payload(
         "points": points,
         "dataSource": "simulated",
     }
+    if raw_records:
+        # 原始记录路径：点就是**设备级原始记录**（不是时间桶）。
+        payload["rawRecords"] = True
+        payload["recordCount"] = len(points)
     if len(visible) > 1:
         series = []
         for index, item in enumerate(visible):
@@ -2318,15 +4154,24 @@ def _window_hours(buckets: list[_Bucket]) -> float:
 
 
 def _data_quality_payload(base: _Base) -> dict[str, Any]:
-    """数据质量载荷：取窗口内最后一天的快照质量（确定性）。"""
+    """数据质量载荷：取窗口内最后一天的快照质量（确定性）。
+
+    **六项质量指标**（协议 ``DataQualityComponent.fields`` 的取值域）：
+    覆盖率 / 缺失 / 重复 / 非法值 / 新鲜度 / 来源状态。
+
+    取不到就是 ``None``（**未知**）—— 不拿 0 冒充「没有缺失」。
+    """
     quality: dict[str, Any] = {}
     if base.days:
         quality = base.days[-1].snapshot.quality or {}
     return {
         "coverage": quality.get("coverage"),
         "missing": quality.get("missing"),
-        "duplicates": quality.get("duplicates", 0),
+        "duplicates": quality.get("duplicates"),
+        "invalid": quality.get("invalid"),
         "freshnessSeconds": quality.get("freshnessSeconds"),
+        "sourceStatus": quality.get("sourceStatus"),
+        "sourceStatusCode": quality.get("sourceStatusCode"),
         "dataSource": "simulated",
     }
 
@@ -2373,11 +4218,19 @@ def _metric_group_payload(
     comparison_values: dict[str, Any],
     base: _Base,
     ctx: _Context,
+    buckets: list[_Bucket] | None = None,
+    powers: list[float] | None = None,
+    seed_scope: str = "",
 ) -> dict[str, Any]:
     """多指标组的基础载荷：一个区域里的**指标项列表**。
 
     指标组的每一项绑定一个**已声明的单值字段**（模拟字段目录），值来自
     本区域的受控模拟供给 —— **不凭空造数**、不自动聚合、不生成子卡片。
+
+    带 ``metricKey`` 身份、没绑 fieldRef 的项（能力待接通：只改排版时从
+    指标卡**原样保留**过来的）按**指标卡同一套确定性口径**出同一个数
+    （同一 seed、同一精度缺省）—— 排版转换前后，每项的身份与数值
+    一个都不变。
     """
     component = region.get("component") or {}
     items = component.get("metrics")
@@ -2385,6 +4238,37 @@ def _metric_group_payload(
     metrics: list[dict[str, Any]] = []
     for item in items:
         field_ref = str(item.get("fieldRef") or "")
+        metric_key = str(item.get("metricKey") or "").strip()
+        if not field_ref and metric_key:
+            kind = str(item.get("kind") or KIND_GENERIC).strip().lower() or KIND_GENERIC
+            unit = str(item.get("unit") or "")
+            raw_value = _metric_value(
+                kind,
+                base=base,
+                buckets=buckets or [],
+                powers=powers or [],
+                seed=f"{seed_scope}|{metric_key}",
+                unit=unit,
+            )
+            precision = 2 if kind in (KIND_COST, KIND_PUE) else 1
+            if kind == KIND_COST:
+                precision = max(precision, 2)
+            entry: dict[str, Any] = {
+                "metricKey": metric_key,
+                "id": str(item.get("id") or ""),
+                "label": str(item.get("label") or metric_key),
+                "kind": kind,
+                "unit": unit,
+                "value": round(float(raw_value), int(precision)),
+                "precision": int(precision),
+                "capabilityPending": bool(item.get("capabilityPending")),
+                "pendingReason": item.get("pendingReason"),
+            }
+            for key in ("bindingKind", "simulatedId"):
+                if item.get(key) is not None:
+                    entry[key] = item[key]
+            metrics.append(entry)
+            continue
         value = field_values.get(field_ref)
         declared = simulated_field(field_ref)
         metrics.append(
@@ -2866,7 +4750,14 @@ def generate_simulated_data(
     ctx = _build_context(definition, preview_context)
     base = _build_base(definition, ctx)
     room_name = resolve_room_name(room_id_of_definition(definition))
-    buckets = _buckets_for_grain(ctx, base, ctx.grain)
+    buckets = _buckets_for_grain(
+        ctx,
+        base,
+        ctx.grain,
+        step=ctx.grain_step,
+        alignment=ctx.grain_alignment,
+        week_start=_week_start_of(definition, {}),
+    )
 
     result: dict[str, dict[str, Any]] = {}
     for region in _iter_leaf_regions(regions):
@@ -2886,47 +4777,187 @@ def generate_simulated_data(
         # 列先算一遍：指标清单（目录外指标）与表格 / 图表都用同一份列。
         columns = _columns_of(region, spec)
         metrics = _resolve_metrics(region, spec, kind, columns=columns)
+        # 区域级窗口：区域自己声明了统计窗口就按它推导（趋势区常见「近 7 天」，
+        # 报表默认可能只有一天）；**没声明就沿用报表窗口** —— 不自己猜一个窗口。
+        region_ctx = _region_context(ctx, region)
+        # 第五批：**区域粒度**也要跟窗口一起换（粒度决定区间内怎么分桶）。
+        # 第七批：**步长**与**对齐**也跟着换 —— 它们同样是分桶口径。
+        region_grain_spec = _region_grain_spec(region)
+        region_grain = region_grain_spec[0] if region_grain_spec else region_ctx.grain
+        region_grain_step = (
+            region_grain_spec[1] if region_grain_spec else region_ctx.grain_step
+        )
+        region_grain_alignment = (
+            region_grain_spec[2] if region_grain_spec else region_ctx.grain_alignment
+        )
+        if (
+            region_grain != region_ctx.grain
+            or region_grain_step != region_ctx.grain_step
+            or region_grain_alignment != region_ctx.grain_alignment
+        ):
+            region_ctx = _Context(
+                timezone=region_ctx.timezone,
+                tz=region_ctx.tz,
+                start=region_ctx.start,
+                end=region_ctx.end,
+                grain=region_grain,
+                definition_id=region_ctx.definition_id,
+                definition_version=region_ctx.definition_version,
+                generator_version=region_ctx.generator_version,
+                anchor=region_ctx.anchor,
+                parameter_values=dict(region_ctx.parameter_values),
+                grain_step=region_grain_step,
+                grain_alignment=region_grain_alignment,
+                runtime_context=dict(region_ctx.runtime_context),
+                event_fields=dict(region_ctx.event_fields),
+            )
+        # 第五批：**生效的对象范围**（报表默认 + 区域收窄）。
+        region_scope = _resolve_region_scope(definition, region)
+        report_scope_value = _resolve_report_scope(definition)
+        scope_changed = bool(
+            region_scope.get("selectors")
+            and region_scope.get("selectors") != report_scope_value.get("selectors")
+        )
+        # 第七批：``PER_PERIOD_OBJECT_SET`` —— **本期**用本期自己的对象集合。
+        region_object_set = _region_object_set(region)
+        # 第七批 G06：**运行参数**收窄对象集合（``FILTER_PARAMETER``）。
+        # 参数只作用于**它声明作用范围的区域**（参数面板的 targetRegionIds）。
+        parameter_filter = _parameter_narrowing(
+            definition, region_id, region_ctx.parameter_values
+        )
+        if (
+            region_ctx is ctx
+            and not scope_changed
+            and region_object_set is None
+            and parameter_filter is None
+        ):
+            region_base = base
+            region_default_buckets = buckets
+        else:
+            region_base = _build_base(
+                definition,
+                region_ctx,
+                scope=region_scope,
+                object_set=region_object_set,
+                parameter_filter=parameter_filter,
+            )
+            region_default_buckets = _buckets_for_grain(
+                region_ctx,
+                region_base,
+                region_ctx.grain,
+                step=region_ctx.grain_step,
+                alignment=region_ctx.grain_alignment,
+                week_start=_week_start_of(definition, region),
+            )
         # 区域级种子材料：报表级种子 + **数据身份**（不是展示 id）。
         # 移动 / 成组 / 改样式 → 身份不变 → 数值不漂；
         # 复制 → 展示 id 换新的、身份沿用源的 → 复制件数值与源件一致。
-        seed_scope = ctx.identity_seed_scope(effective_simulation_identity(region) or region_id)
-        region_grain = _region_grain(region) or ctx.grain
+        seed_scope = region_ctx.identity_seed_scope(
+            effective_simulation_identity(region) or region_id
+        )
         region_buckets = (
-            buckets if region_grain == ctx.grain else _buckets_for_grain(ctx, base, region_grain)
+            region_default_buckets
+            if region_grain == region_ctx.grain
+            else _buckets_for_grain(
+                region_ctx,
+                region_base,
+                region_grain,
+                step=region_grain_step,
+                alignment=region_grain_alignment,
+                week_start=_week_start_of(definition, region),
+            )
         )
         # 功率桶的噪声也带区域：两个功率趋势板块不该给出同一组点。
-        region_powers = _bucket_powers(base, region_buckets, seed_scope)
+        region_powers = _bucket_powers(region_base, region_buckets, seed_scope)
+
+        # -- 第二批：受控模拟单值 + 展示裁剪 + 汇总取值 -------------------
+        # 本区域的**字段单值 / 对照值**先算（验收 08 后第 2 项）：它们是
+        # 区域展示数据的**输入** —— METRIC_GROUP 分支要用。原先排在载荷
+        # 分派**之后**：指标组当第一个出数区域时读到未赋值名字直接崩；
+        # 排在别的区域后面则读到**上一个区域**的值。
+        field_values = _simulated_field_values(
+            region_base, region_ctx, region, seed_scope, room_name
+        )
+        comparison_values = _comparison_field_values(field_values, seed_scope)
 
         if ctype == "METRIC_CARD":
             payload = _metric_card_payload(
                 region, spec, kind, metrics,
-                base=base, buckets=region_buckets, powers=region_powers,
-                ctx=ctx, seed_scope=seed_scope,
+                base=region_base, buckets=region_buckets, powers=region_powers,
+                ctx=region_ctx, seed_scope=seed_scope,
             )
         elif ctype == "METRIC_GROUP":
             payload = _metric_group_payload(
                 region, spec,
                 field_values=field_values,
                 comparison_values=comparison_values,
-                base=base, ctx=ctx,
+                base=region_base, ctx=region_ctx,
+                buckets=region_buckets, powers=region_powers,
+                seed_scope=seed_scope,
             )
         elif ctype == "TABLE":
             payload = _table_payload(
-                region, spec, kind, base=base, buckets=region_buckets, ctx=ctx,
+                region, spec, kind, base=region_base, buckets=region_buckets, ctx=region_ctx,
                 seed_scope=seed_scope, columns=columns, metrics=metrics,
             )
         elif ctype == "CHART":
             payload = _chart_payload(
                 region, spec, kind, metrics,
-                base=base, buckets=region_buckets, powers=region_powers, ctx=ctx,
+                base=region_base, buckets=region_buckets, powers=region_powers, ctx=region_ctx,
                 seed_scope=seed_scope,
             )
+        elif ctype in ("MAP", "GANTT", "DIAGRAM", "PLUGIN"):
+            # 第七批：地图 / 甘特 / 关系图 / 注册插件。
+            # 载荷由 ``extended_component_service`` 按登记处生成（确定性模拟结果）。
+            payload = extended_component_service.build_extended_payload(
+                region,
+                timezone=str(region_ctx.timezone or "Asia/Shanghai"),
+                logical_date=str(region_base.window_label or ""),
+            )
         elif ctype == "DATA_QUALITY":
-            payload = _data_quality_payload(base)
+            payload = _data_quality_payload(region_base)
         elif ctype == "ANALYSIS":
-            payload = _analysis_payload(region, base=base, buckets=region_buckets, ctx=ctx)
+            payload = _analysis_payload(
+                region, base=region_base, buckets=region_buckets, ctx=region_ctx
+            )
         elif ctype == "TEXT":
-            payload = _text_payload(region, ctx, room_name)
+            payload = _text_payload(region, region_ctx, room_name)
+        elif ctype == "IMAGE":
+            payload = report_component_payload_service.build_image_payload(region)
+        elif ctype == "LEGEND":
+            payload = report_component_payload_service.build_legend_payload(region)
+        elif ctype == "DIVIDER":
+            payload = report_component_payload_service.build_divider_payload(region)
+        elif ctype == "SPACER":
+            payload = report_component_payload_service.build_spacer_payload(region)
+        elif ctype == "REPEATER":
+            payload = report_component_payload_service.build_repeater_payload(
+                region,
+                child_regions=[
+                    child for child in (region.get("children") or [])
+                    if isinstance(child, dict)
+                ],
+                room_name=room_name,
+                logical_date=str(region_base.window_label or ""),
+            )
+        elif ctype == "TIMELINE":
+            payload = report_component_payload_service.build_timeline_payload(
+                region, timezone=str(region_ctx.timezone or "Asia/Shanghai"),
+            )
+        elif ctype == "MATRIX":
+            payload = report_component_payload_service.build_matrix_payload(region)
+        elif ctype == "PIVOT_TABLE":
+            payload = report_component_payload_service.build_pivot_payload(region)
+        elif ctype == "PARAMETER_PANEL":
+            payload = _parameter_panel_payload(region, definition=definition, ctx=region_ctx)
+        elif ctype == "PAGE_HEADER":
+            payload = report_component_payload_service.build_page_header_payload(region)
+        elif ctype == "PAGE_FOOTER":
+            payload = report_component_payload_service.build_page_footer_payload(region)
+        elif ctype == "TOC":
+            payload = report_component_payload_service.build_toc_payload(region)
+        elif ctype == "PAGE_BREAK":
+            payload = report_component_payload_service.build_page_break_payload(region)
         else:
             raise SimulatedDataError(
                 "UNSUPPORTED_COMPONENT",
@@ -2939,11 +4970,13 @@ def generate_simulated_data(
         payload[SOURCE_MODE_KEY] = _source_mode_of_region(region, definition_mode).mode
         # 该区域的**权威格式**随载荷带出去（显示格式走权威格式）。
         _attach_authoritative_format(payload, region)
+        # 第七批 G06：运行参数收窄了对象集合时，把**可核对的收窄事实**
+        # （appliedScope）随载荷带出去 —— 页面与测试都能对上「这次真的收窄了」。
+        if parameter_filter:
+            payload["appliedScope"] = _applied_scope_facts(region_base, parameter_filter)
         # -- 第二批：受控模拟单值 + 展示裁剪 + 汇总取值 -------------------
-        field_values = _simulated_field_values(
-            base, ctx, region, seed_scope, room_name
-        )
-        comparison_values = _comparison_field_values(field_values, seed_scope)
+        # （field_values / comparison_values 已在本区域**载荷分派前**算好，
+        #   见上方 —— 每个区域用自己的，不读别的区域残留。）
         full_rows: list[dict[str, Any]] = []
         visible_rows: list[dict[str, Any]] = []
         if ctype == "TABLE":
@@ -2966,6 +4999,89 @@ def generate_simulated_data(
             visible_rows=visible_rows,
             field_values=field_values,
         )
+        # -- 第五批：计算结果过滤（计算**之后**才裁剪最终结果） ------------
+        #
+        # 这一层与原始数据过滤（取数前）、展示过滤（渲染时）是三件事：
+        # 结果过滤形成该区域的**最终计算结果**。
+        result_filter_conditions = _result_filters(region)
+        if result_filter_conditions:
+            if ctype == "TABLE":
+                payload["rows"] = _apply_result_filter(
+                    [row for row in (payload.get("rows") or []) if isinstance(row, dict)],
+                    result_filter_conditions,
+                )
+                full_rows = [
+                    row for row in (payload.get("rows") or []) if isinstance(row, dict)
+                ]
+                visible_rows = _display_pipeline_rows(region, full_rows)
+                summary_values = _summary_values(
+                    region,
+                    full_rows=full_rows,
+                    visible_rows=visible_rows,
+                    field_values=field_values,
+                )
+            elif ctype == "CHART":
+                payload["points"] = _apply_result_filter(
+                    [row for row in (payload.get("points") or []) if isinstance(row, dict)],
+                    result_filter_conditions,
+                )
+                full_rows = [
+                    row for row in (payload.get("points") or []) if isinstance(row, dict)
+                ]
+                visible_rows = _display_pipeline_rows(region, full_rows)
+        # -- 第五批：质量策略（区域自己的优先，否则继承报表默认） ------------
+        #
+        # 质量策略在**结果出来之后**处理：丢行、填格、剔重复、判覆盖率。
+        # 顺序很要紧：它排在计算结果过滤**之后**、单位转换与公式**之前**，
+        # 这样公式看到的是**干净**的数据。
+        quality_policy, quality_source = _effective_quality_policy(definition, region)
+        if quality_policy:
+            changed = _apply_quality_policy_to_payload(
+                region, payload, policy=quality_policy, source=quality_source
+            )
+            if changed:
+                if ctype == "TABLE":
+                    full_rows = [
+                        row for row in (payload.get("rows") or []) if isinstance(row, dict)
+                    ]
+                    visible_rows = _display_pipeline_rows(region, full_rows)
+                elif ctype == "CHART":
+                    full_rows = [
+                        row for row in (payload.get("points") or []) if isinstance(row, dict)
+                    ]
+                    visible_rows = _display_pipeline_rows(
+                        region, full_rows, allow_sort_and_topn=False
+                    )
+                summary_values = _summary_values(
+                    region,
+                    full_rows=full_rows,
+                    visible_rows=visible_rows,
+                    field_values=field_values,
+                )
+        # -- 第五批：单位转换 / 受控公式 / 计算策略 -------------------------
+        _apply_unit_conversion_to_payload(region, payload)
+        _apply_formulas_to_payload(region, payload)
+        computation_policy, computation_source = _effective_computation_policy(
+            definition, region
+        )
+        _apply_computation_to_payload(
+            region, payload, computation=computation_policy, source=computation_source
+        )
+        # -- 第五批：比较周期（当前值 / 比较值 / 差值 / 变化率） ------------
+        if (region.get("context") or {}).get("comparisons"):
+            current_value = _current_value_from_payload(payload)
+            comparison = _comparison_payload(
+                region,
+                definition=definition,
+                current_base=region_base,
+                current_ctx=region_ctx,
+                scope=region_scope,
+                current_value=current_value,
+                room_name=room_name,
+                parameter_filter=parameter_filter,
+            )
+            if comparison is not None:
+                payload["comparison"] = comparison
         # -- 第二批：组件专属的载荷接线（文本 / 指标 / 表格 / 图表） --------
         payload = _decorate_component_payload(
             region, payload,
@@ -2974,10 +5090,30 @@ def generate_simulated_data(
             full_rows=full_rows,
             visible_rows=visible_rows,
             summary_values=summary_values,
-            base=base,
-            ctx=ctx,
+            base=region_base,
+            ctx=region_ctx,
             seed_scope=seed_scope,
             room_name=room_name,
         )
+        # -- 第三批：区域**实际统计窗口**随载荷带出去 ----------------------
+        #
+        # 区域自己声明了窗口就按它算（趋势区常是「近 7 天」，报表默认可能只
+        # 有一天）；没声明就沿用报表窗口。**这是解析出来的真窗口**，
+        # 不是模板标签。
+        payload["window"] = {
+            "start": region_ctx.start.isoformat(),
+            "end": region_ctx.end.isoformat(),
+            "timezone": region_ctx.timezone,
+            "label": region_base.window_label,
+            "known": True,
+            # 第七批：窗口**类型**与**事件锚点**（事件相对窗口才有锚点）。
+            "type": region_ctx.window_type,
+            "eventAnchor": region_ctx.event_anchor,
+            "eventAnchorSource": region_ctx.event_anchor_source,
+        }
+        # 第七批：实际生效的**粒度口径**随载荷带出去（不只留在定义里）。
+        payload.setdefault("grain", region_grain)
+        payload["grainStep"] = region_grain_step
+        payload["grainAlignment"] = region_grain_alignment
         result[region_id] = payload
     return result
